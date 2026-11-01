@@ -25,6 +25,9 @@ Set-TcTarget -AmsNetId <id> [-Platform <name>] (平台由 target 決定:UmRT / B
 Build-TcProject [-ExpectedProject <PLC>]
       │  BUILD_FAILED → 看 data.errorItems(Error List 明細);BUILD_TIMEOUT → 看 dialog
       │  data.projects[] / coverageComplete;PLC project 沒在 Build 清單 → PROJECT_SKIPPED_BY_CONFIGURATION
+      │  不是完整成功(LIBRARY_UNRESOLVED、BUILD_FAILED、completeBuild = false…)→ 記下 BUILD_REQUIRED(#56),
+      │  之後 Enable-TcConfig / Enter-TcPlcOnline 回 BUILD_REQUIRED,直到一次完整成功的 Build
+      │  完整 Build 之後再 Write-TcPouCode / Add-TcPou / ... 改程式碼 → 同樣記下(code-changed,#65),要再 Build
       ▼
 Enable-TcConfig -Force [-Platform <name>]
   ├─ platform check(先於 deadline):solution platform vs target(TARGETINFO)/ -Platform
@@ -73,6 +76,9 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
   - 不同:(1) 實測 4026 XAE 在 Activate 時檢查 solution platform 與 target platform 是否一致,不一致 → `ACTIVATE_FAILED`(A 組 4024 XAE 沒觀察到這個檢查;這是觀察紀錄,不是選平台的規則:平台一律由 target 決定,UmRT(Usermode Runtime)是 `TwinCAT OS (x64)`)。(2) VS2022 的 `SolutionBuild.Build($true)`(等待)永遠不返回,模組改 `Build($false)` + 輪詢 `BuildState`(`Clean` 同理)。(3) VS2022 的訊息框是 WPF(見「已知 modal dialog」)。(4) zh-TW VS2022 的 Error List 視窗名 `錯誤清單`、預設 scope `目前專案` 會藏其他專案的列,模組自動切到 `整個方案`。
   - VS2022 時間參考:`Connect-TcIde` 自啟 1.5~2.3 s、含開 solution 總計 25~63 s;solution-match 重連 1~1.5 s;`Reset-TcSolution` 8~11 s。
 - 實測紀錄(smoke / MCP / multi-ide 的 B 組結果)見「驗證紀錄」的「B 組 2026-10-20/21」。
+- **真機測試預設專案(2026-10-28 起)**:取代舊 A 組 Festo(`C:\Temp\Verify-f7e-a`)與舊 B 組 Robust(`C:\Temp\Verify-f7e-b`),舊的只留歷史紀錄;共同規則與細節見 `docs/agent-brief-realmachine.md`「環境」。
+  - 4024 組:`TcXaeShell.DTE.15.0`,`C:\Temp\Verify-4024-bfh\BFH-1650.sln`。solution platform 只有 `CE7 (ARMV7)` / `OS (ARMT2)` / `RT (x64)` / `RT (x86)`,`-Platform 'TwinCAT OS (x64)'` → `PLATFORM_NOT_FOUND`,不帶 `-Platform` → `PLATFORM_UNKNOWN`。把 EtherCAT Device 1 / 5 設成 Disabled 後(2026-10-28 11:16),`-NoPlatformSwitch`(平台維持 `TwinCAT RT (x64)`)全 lifecycle PASS:Build → `Enable-TcConfig -Force`(851 Run、bootPackage match、platformCheck skipped 0x702)→ `Connect-TcAds` → `Read-TcVariable`,`_TaskInfo[1].CycleCount` 持續增加。**觀察(實測,未查到 InfoSys 出處,只是這個 4024 專案,不是通則):** 4024 的 `TwinCAT RT (x64)` 在 UmRT 上 Activate 成功、沒有 `ACTIVATE_FAILED`,與 4026 要用 `TwinCAT OS (x64)` 不同。歷史:Device 未 Disabled 時 `Enable-TcConfig` 在 IO 階段被 CCAT PCI INIT→PREOP 0x98110700 擋下(`IDE_MODAL_DIALOG`、bridge 重啟)。(實測 2026-10-28)
+  - 4026 組:`TcXaeShell.DTE.17.0` 與 `VisualStudio.DTE.17.0` 輪流用 `C:\Temp\Verify-4026-axis\AxisInterface_Type01_Library.sln`,`'TwinCAT OS (x64)'` 全 lifecycle PASS(Build → `Enable-TcConfig -Force` → `Connect-TcAds` → `Read-TcVariable`)。(實測 2026-10-28,本機 UmRT)
 - **Solution platform ≠ project platform**(專案設定,與 XAE 版本無關):平台由目標對象決定(UmRT / TwinCAT/BSD = `TwinCAT OS (x64)`,Windows RT = `TwinCAT RT (x64)`,CX ARM = 對應的 ARM 平台;[InfoSys TARGETINFO](https://infosys.beckhoff.com/content/1033/tc170x_tc3_usermode_runtime/11687997963.html)),但 solution platform 名稱可以對到別的 project platform。A 組 Festo .sln 的 solution `Release|TwinCAT OS (x64)` 底下 .tsproj 與 .plcproj 都對到 project platform `TwinCAT OS (ARMT2)` 且沒有 `Build.0`(ShouldBuild=False),選它什麼都不 build(實測:Build 1.4 s「成功」、Activate 不回 `ACTIVATE_FAILED`,851 維持 Invalid `PLC_NOT_LOADED`)。target platform 決定 configuration 編給哪種 target,Configuration Manager 決定子專案是否參與 build([InfoSys「Setting the TwinCAT target platform」](https://infosys.beckhoff.com/content/1033/tc3_automationinterface/650882187.html))。模組切換前檢查 .tsproj 的 project platform,不符就回 `PLATFORM_PROJECT_MISMATCH`(`data.platformMap`),見該節。
 - `Connect-TcIde` 嘗試順序:`TcXaeShell.DTE.15.0` → `TcXaeShell.DTE.17.0` → `VisualStudio.DTE.17.0`;多實例時依 `-SolutionPath` 挑:只接已開該 sln 的實例(`data.selectedBy=solution-match`),沒有就啟動新實例(`launched`);別人開的空 IDE 或開著其他 sln 的 IDE 一律不碰,`Disconnect-TcIde -Quit` 也只關自己連上的那個 pid。`data.candidates[]` 列出所有看到的實例,`data.ideProcessId` 是連上的 IDE pid(`Get-TcIdeModalDialog` 只掃這個 pid 的視窗)。真機驗證:`tests/Integration/multi-ide.ps1`。ROT 裡正在關閉的舊實例(讀 `Version` / `Solution` 回 0x800706BA / 0x80004005)會被跳過。
 - `Connect-TcIde` 自行啟動 IDE 時:`CreateInstance` 後**不碰** `MainWindow.Visible`(此時會丟 property not found),改輪詢 `Version` + `Solution`(500 ms,最長 60 s),就緒後設 `UserControl = $true` 讓 IDE 可見且不隨 COM 釋放關閉;逾時則 `Quit()` 並 kill 啟動時刻之後出現的 `TcXaeShell.exe` / `devenv.exe`,回 `IDE_LAUNCH_FAILED`。
@@ -104,7 +110,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 ## 磁碟改檔的正確做法(.TcPOU / .TcGVL / .plcproj 直接改檔案)
 
-`Write-TcPouCode` / `Add-TcPou` 走 COM(`ITcSmTreeItem.DeclarationText` / `ImplementationText`)寫進 IDE 的編輯 buffer,**不會**跳框,優先用它;但磁碟檔案**不會**立刻更新(真機:mtime/hash 不變、`Document.Saved = false`),要到存檔或 Build 的 Save all before build 才落地,要讓磁碟同步就接著 `Build-TcProject`。AI 或其他工具直接改磁碟上的檔案時,決定一切的是「該檔案有沒有開在 XAE 的文件視窗」(2026-10-20 `tests/Integration/reload-experiment.ps1`,4024 32-bit XAE,log 在 `tests/Integration/logs/reload-S*.log`):
+`Write-TcPouCode` / `Add-TcPou` 走 COM(`ITcSmTreeItem.DeclarationText` / `ImplementationText`)寫進 IDE,**不會**跳框,優先用它。寫入當下 XAE 就把 .TcPOU 寫到磁碟:實測 2026-10-28(4026 VisualStudio.DTE.17.0,`C:\Temp\Verify-repro-axis`)`WritePouCode` 後不 Build,磁碟 .TcPOU 的 LastWriteTime 與 `WritePouCode` 同一秒、檔內已有新內容,開著 editor 時也一樣([#69 實測留言](https://github.com/Lance0901/AI-TwinCAT-Skill/issues/69#issuecomment-6460378071));4024 未測。(早期 2026-10-20 在 4024 32-bit XAE 記錄過「mtime/hash 不變、要到存檔或 Build 才落地」,與 #69 的 4026 實測不同,4024 尚未重測。)新建物件的 `.plcproj` 項目則不會自己落地,見下方「新物件與 .plcproj(#76)」。AI 或其他工具直接改磁碟上的檔案時,決定一切的是「該檔案有沒有開在 XAE 的文件視窗」(2026-10-20 `tests/Integration/reload-experiment.ps1`,4024 32-bit XAE,log 在 `tests/Integration/logs/reload-S*.log`):
 
 | 情境 | XAE 行為 | 正確做法 |
 |---|---|---|
@@ -113,7 +119,20 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 | `.plcproj` 被改寫(產生器、git checkout) | 跳 modal「The project file ... has been modified outside of TwinCAT XAE. Do you want to reload the project?」(`reload-prompt`、`ReloadTarget = project`),內容相同也會跳 | 改完**立刻** `Reset-TcSolution`:它對 project 提示按 Yes,XAE 自己 reload 專案,只重連不 close/reopen,比檔案提示的流程快(`data.answeredYes = true`、`data.reopenedSolution = false`);若同時還有 .TcPOU 的檔案提示,它會接著關掉並走完整 close/reopen |
 | `Project.UnloadProject` / `ReloadProject` | 回「not available」、`GetItem` 為 null | 不可行,Automation Interface 沒有 reload 命令 |
 
-`Reset-TcSolution [-SolutionPath <sln>] [-TimeoutSec 120]` 的步驟:(1) `Get-TcIdeModalDialog`(連續出現的 reload 提示最多處理 5 個):`ReloadTarget = project` 就按 Yes(`Close-TcMessageBox -Answer Yes`,等最多 15 s 消失,`data.answeredYes = true`);`ReloadTarget = file`(或 Yes 失敗的 project 提示)就對該視窗(只接受自己 IDE pid 的)送 WM_CLOSE,等它消失(真機 2 s);兩者都設 `data.dismissedReloadPrompt = true`、`data.reloadTarget`;其他 modal 回 `IDE_MODAL_DIALOG`,因為 `Solution.Close` 也會被擋。只按過 Yes(沒有用 WM_CLOSE 關過檔案提示)時跳過 (2)~(4),直接 (5) 重連並探測 `LookupTreeItem('TIPC')`,成功就回傳(`data.reopenedSolution = false`),探測失敗才繼續 (2)~(5)。(2) `Documents.CloseAll(vsSaveChangesNo)`,`data.closedDocuments`。(3) `Solution.Close($false)`、釋放舊 `ITcSysManager`。(4) 在**同一個** `$dte` 上 `Solution.Open(<sln>)`(真機 7~9 s,`data.openSec`):`Connect-TcIde -SolutionPath` 不會接沒開 solution 的 IDE(那是別人的,見 PR #9),所以必須在手上這個實例重開。(5) `Connect-TcIde -SolutionPath <sln> -ProgId <同一個> -NoLaunch`,以 solution-match 接回同 pid、重取 `ITcSysManager`、重開 SilentMode(真機 12~13 s,`data.connectSec`);`data.sameIde` 回報。全程 `data.totalSec` 實測 22~25 s(2026-10-20 真機 10/10 PASS,含 reload 框跳著時呼叫的情境)。ADS 連線不受影響;`Enable-TcConfig` 後的 PLC 不受影響。solution 路徑由 `Connect-TcIde` / `Open-TcProject` 記住(`$script:TcSolutionPath`),`Disconnect-TcIde` 清掉。中途失敗時 `data.closed` / `data.reopened` 說明做到哪一步。
+**新物件與 .plcproj(#76)**:`CreateChild` 建的 POU / DUT / GVL 會立刻寫出自己的 .TcPOU / .TcDUT / .TcGVL,但 `.plcproj`(新物件的 `<Compile Include>`;新增 library 的 `<LibraryReference>` 也是)只改在 XAE 記憶體,要等存檔(或 Build;實測 2026-10-28 該副本的 .plcproj 最後寫入時間 = 第一次 Build,見 [#76](https://github.com/Lance0901/AI-TwinCAT-Skill/issues/76))才落地;`Reset-TcSolution` 的 `Solution.Close($false)` 之後重開,新物件就從專案消失(實測 2026-10-28,4026 VisualStudio.DTE.17.0,`C:\Temp\Verify-repro-axis`)。現在 `Add-TcPou` / `Add-TcDut` / `Add-TcGvl` / `Add-TcLibrary` 建好後會只存專案檔(有 deadline,逾時見「PROJECT_SAVE_TIMEOUT」),並從磁碟讀回 .plcproj 確認有新項目(含相對路徑,如 `POUs\FB_X.TcPOU`)才回 success(`data.projectSaved`:`verifiedFiles[].preExisting` 表示存檔前就已在、`plcprojChanged` 是存檔前後 SHA256 是否不同;失敗見「PROJECT_SAVE_FAILED」);`Reset-TcSolution` 關閉前也會比對,但預設不存(見下方步驟 (1b))。存檔用的 API(實測 2026-10-28,4026 VisualStudio.DTE.17.0):
+
+| 候選 | 結果 |
+|---|---|
+| DTE `Project.Save()`(.tsproj 那個 project;[InfoSys「Accessing TwinCAT configuration」](https://infosys.beckhoff.com/content/1033/tc3_automationinterface/242721803.html) 的 C# / PowerShell 範例呼叫 `project.Save()`,2026-10-28 核對過頁面) | 寫出 .tsproj 與巢狀的 .plcproj(新 `<Compile Include>` 出現),約 0.1-0.2 s;IDE 裡未存的一般文字文件**沒有**被存。採用 |
+| `ITcSysManager.SaveConfiguration(<tsproj>)` | 丟例外「SaveConfiguration only supported in Automation Legacy Mode!. Please use standard DTE. Solution features for Project persistance instead!」 |
+| DTE `File.SaveAll` | 也會存 .plcproj,但同時把 IDE 裡未存的文件寫到磁碟。不用 |
+| DTE `Project.Saved` / `IsDirty`、`Solution.Saved` / `IsDirty` | 未存的 `CreateChild` 之後仍是 True / False,不能拿來判斷 dirty;巢狀 PLC project 也不在 `Project.ProjectItems` 裡 |
+
+**實測 2026-10-28(4026 VisualStudio.DTE.17.0):一般文字文件不會被存;PLC editor 中未存的 POU 內容是否會被寫出未驗證**(不經 GUI 做不出 dirty 的 PLC editor buffer)。這同時適用於 `Add-*` 的自動存檔與 `Reset-TcSolution -SaveProjectChanges`。
+
+**找 .plcproj(`Get-TcPlcProjectFile`)**:讀 solution 裡每個 .tsproj 的 `<Project Name="<Plc>" PrjFilePath="...plcproj">`(4024 / 4026 實測有,路徑相對 .tsproj 所在資料夾)。多個 .tsproj 列了同名 PLC 時取第一個,`data.projectSaved.warning` / `projectCheck.plcs[].warning` 說明。PLC 存成獨立專案檔(.xti,[InfoSys「Enabling and disabling an Independent Project File」](https://infosys.beckhoff.com/content/1033/tc3_automationinterface/21842602763.html))時,InfoSys 沒寫 .xti 放哪、PrjFilePath 相對於誰;模組退而搜尋 .tsproj 資料夾下的 *.xti,PrjFilePath 先相對 .tsproj、再相對 .xti 資料夾,只接受實際存在的 .plcproj(**未驗證**,本機沒有這種專案)。仍找不到:`Reset-TcSolution` 把該 PLC 標 `checked = false` + `reason` 並跳過比對(不擋 Reset);`Add-*` 回 `PROJECT_SAVE_FAILED`,hint 請使用者在 XAE 手動存該 PLC 專案。
+
+`Reset-TcSolution [-SolutionPath <sln>] [-TimeoutSec 120] [-SaveProjectChanges | -DiscardProjectChanges]` 的步驟:(1) `Get-TcIdeModalDialog`(連續出現的 reload 提示最多處理 5 個):`ReloadTarget = project` 就按 Yes(`Close-TcMessageBox -Answer Yes`,等最多 15 s 消失,`data.answeredYes = true`);`ReloadTarget = file`(或 Yes 失敗的 project 提示)就對該視窗(只接受自己 IDE pid 的)送 WM_CLOSE,等它消失(真機 2 s);兩者都設 `data.dismissedReloadPrompt = true`、`data.reloadTarget`;其他 modal 回 `IDE_MODAL_DIALOG`,因為 `Solution.Close` 也會被擋。只按過 Yes(沒有用 WM_CLOSE 關過檔案提示)時跳過 (2)~(4),直接 (5) 重連並探測 `LookupTreeItem('TIPC')`,成功就回傳(`data.reopenedSolution = false`),探測失敗才繼續 (2)~(5)。(1b)(#76,`-DiscardProjectChanges` 跳過)比對每個 PLC 在 XAE 裡的頂層物件(POU / DUT / GVL / ITF)與磁碟 .plcproj 的 `<Compile Include>`(`data.projectCheck`:每個 PLC 的 `checked` / `reason`、`missingOnDisk[]`(`file`、`relativePath`、`fileExists`)、`extraOnDisk`(只拿有副檔名對應的物件檔名比,不拿資料夾名)、`complete`;樹走訪有 5000 節點 / 60 s 上限,超過就 `complete = false` + `reason`)。「XAE 有、磁碟 .plcproj 沒列」與「有人在磁碟上刪了物件」分不出來,所以**預設不存**:有 `missingOnDisk` → `PROJECT_UNSAVED_CHANGES`,不存、不關 solution(只有 `extraOnDisk` 不擋：重開就載入磁碟版本,XAE 不會掉東西)。`-SaveProjectChanges`(保留 XAE 版本)才只存專案檔(DTE `Project.Save()`,有 deadline)並以相對路徑讀回,`data.savedProjects` 列出;但步驟 (1) 處理過 reload 提示、`missingOnDisk` 的物件檔在它的相對路徑上不存在，或同一個 .tsproj 的任一 PLC(`Project.Save` 會寫整個 .tsproj 與其下所有 .plcproj;.tsproj 不明的也算)`checked = false`、比對不完整或 `extraOnDisk` 非空時仍拒絕存(`PROJECT_UNSAVED_CHANGES`,`data.saveRefused`)。存檔失敗回 `PROJECT_SAVE_FAILED` / `PROJECT_SAVE_TIMEOUT`,不關 solution。兩個開關同時給回 `INVALID_PARAMS`。未存的 library reference / task / I/O 變更偵測不到。(2) `Documents.CloseAll(vsSaveChangesNo)`,`data.closedDocuments`。(3) `Solution.Close($false)`、釋放舊 `ITcSysManager`。(4) 在**同一個** `$dte` 上 `Solution.Open(<sln>)`(真機 7~9 s,`data.openSec`):`Connect-TcIde -SolutionPath` 不會接沒開 solution 的 IDE(那是別人的,見 PR #9),所以必須在手上這個實例重開。(5) `Connect-TcIde -SolutionPath <sln> -ProgId <同一個> -NoLaunch`,以 solution-match 接回同 pid、重取 `ITcSysManager`、重開 SilentMode(真機 12~13 s,`data.connectSec`);`data.sameIde` 回報。全程 `data.totalSec` 實測 22~25 s(2026-10-20 真機 10/10 PASS,含 reload 框跳著時呼叫的情境)。ADS 連線不受影響;`Enable-TcConfig` 後的 PLC 不受影響。solution 路徑由 `Connect-TcIde` / `Open-TcProject` 記住(`$script:TcSolutionPath`),`Disconnect-TcIde` 清掉。中途失敗時 `data.closed` / `data.reopened` 說明做到哪一步。
 
 `Get-TcIdeModalDialog` 的結果現在多 `Kind`(`reload-prompt` / `unknown`)、`ReloadTarget`(`file` / `project` / `$null`)與 `Buttons`,`IDE_MODAL_DIALOG` 結果多 `data.dialogKind` / `data.dialogReloadTarget` / `data.dialogButtons` 與 `data.dialog`(`{title, text, kind, reloadTarget, buttons}`);MCP 的 `GetIdeModalDialog` 回 `data.dialog.kind` / `reloadTarget` / `hwnd` / `buttons`。`reload-prompt` 的 `error.hint` 直接寫這段流程。VS2022 WPF 訊息框(見上)的 `Buttons[]` 多 `automationId`,`text` 是完整內文。
 
@@ -170,7 +189,20 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 - **現象**:任何走 COM 的 cmdlet(Build、Add-TcPou、Enter-TcPlcOnline…)回 `IDE_BUSY`。
 - **為什麼**:XAE 正在顯示 modal dialog(license、「專案已修改」、build 確認)或在跑長操作,COM 回 `RPC_E_CALL_REJECTED`(0x80010001)或 `RPC_E_SERVERCALL_RETRYLATER`(0x8001010A)。模組已退避重試 1/2/4/8/16 秒(共約 31 秒)仍被拒。
-- **下一步**:切到 XAE 關掉 dialog,重跑同一個 cmdlet。IDE COM 參考仍有效,不用 `Connect-TcIde`。常見 dialog 來源:license 試用到期提示、Activate 時的「Restart TwinCAT System」(用 `-Force` 走 ADS 就不會出現)。
+- **下一步**:先 `Get-TcIdeModalDialog -ProcessId <data.ideProcessId>`(MCP `GetIdeModalDialog ProcessId=...`)看是哪個視窗(`reload-prompt` → `Reset-TcSolution`),切到 XAE 關掉 dialog,重跑同一個 cmdlet。IDE COM 參考仍有效,不用 `Connect-TcIde`。常見 dialog 來源:license 試用到期提示、Activate 時的「Restart TwinCAT System」(用 `-Force` 走 ADS 就不會出現)。
+- **`Connect-TcIde -SolutionPath` 回 `IDE_BUSY`(#29)**:開著這個 sln 的 IDE 被認出來(證據見「IDE_MODAL_DIALOG」的 #29 條目),但它拒絕 DTE 呼叫而且 UI Automation 找不到 dialog。強證據(`module-state` / `session-record` / `dialog-path`)時,沒有 dialog 也會回 `IDE_BUSY` 並 attach(`data.attached = true`);只有標題、證據矛盾、或兩個 IDE 都符合時不 attach(hint `IDE_BLOCKED_SAME_NAME`,見該節)。兩種情況都**不另開 IDE**(有沒有 `-NoLaunch` 都一樣),`data.ideProcessId` / `rotDisplayName` / `windowTitle` / `matchedBy` / `probe` / `notAttachedReason` 說明判斷依據。等它忙完(或關掉 dialog)再重跑同一個 `Connect-TcIde`;確定那不是你的 IDE 就加 `-LaunchIfBlocked` 另開。
+
+### IDE_BLOCKED_SAME_NAME
+
+- **碼與 hint**:hint key;錯誤碼是 `IDE_MODAL_DIALOG`(有 dialog)或 `IDE_BUSY`(沒有 dialog),`error.message` 以 `IDE_BLOCKED_SAME_NAME:` 開頭,`data.attached = false`。
+- **為什麼(#29)**:`Connect-TcIde -SolutionPath` 找不到開著這個 .sln 的可讀 IDE,有個被擋住的 IDE 可能開著它,但證據不夠或互相矛盾(`data.notAttachedReason`):只有主視窗標題同名、session record / module-state 與標題或 dialog 路徑矛盾,或兩個 IDE 都有強證據(見「IDE_MODAL_DIALOG」的 #29 條目)。可能就是你的 IDE,也可能是別處的同名複本(實測 2026-10-25,4024 32-bit XAE Shell:別的 agent 的 `C:\Temp\Pou-A\TwinCAT_Festo.sln` 被 runtime 的 fatal error 擋住時就這樣)。模組不另開 IDE、也不 attach。
+- **下一步**:是你的 → 關掉 `data.dialog`(`Get-TcIdeModalDialog -ProcessId <data.ideProcessId>`)後重跑同一個 `Connect-TcIde`;確定不是你的 → `Connect-TcIde -SolutionPath <sln> -LaunchIfBlocked`(MCP `ConnectIde LaunchIfBlocked=true`)另開一個。
+
+### IDE_BLOCKED_OWN
+
+- **碼與 hint**:hint key;錯誤碼是 `IDE_MODAL_DIALOG` 或 `IDE_BUSY`,情況同「IDE_BLOCKED_SAME_NAME」,但 `data.launchedBySession = true`:被擋住的 IDE 是本 session 啟動的。
+- **為什麼**:那很可能就是你的 IDE,只是證據不夠 attach;`-LaunchIfBlocked` 會再開一個 IDE 開同一個 .sln,所以這個 hint 不建議它。
+- **下一步**:處理 `data.dialog`(`Get-TcIdeModalDialog -ProcessId <data.ideProcessId>`)後重跑同一個 `Connect-TcIde`;卡死就 `Stop-Process -Id <data.ideProcessId>`(只限本 session 啟動的)再重新 `Connect-TcIde`。
 
 ### IDE_MODAL_DIALOG / IDE_MODAL_DIALOG_RELOAD
 
@@ -179,6 +211,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **為什麼**:XAE / VS 有 modal 視窗(見「已知 modal dialog」)。這類視窗不會讓 COM 回 `RPC_E_CALL_REJECTED`,而是讓 DTE 呼叫無限阻塞,retry 救不了,所以模組在每個主要 COM 步驟前先用 UI Automation 掃 IDE 程序(`data.ideProcessId`)的頂層視窗。`Build-TcProject` 輪詢 `BuildState` 期間也每輪掃,build 中跳出的 dialog 回這個碼(不再等到逾時)。
 - **下一步**:先 `Get-TcIdeModalDialog`(MCP `GetIdeModalDialog`)看 `kind`:`reload-prompt`(兩種 target 都算)→ 直接 `Reset-TcSolution`(project 提示按 Yes、檔案提示 WM_CLOSE + close/reopen);其他手動處理 dialog 後重跑同一個 cmdlet,關不掉就 `Disconnect-TcIde -Quit -Kill`(只限本 session 啟動的 IDE)或 `Stop-Process -Id <ideProcessId>`,再重新 `Connect-TcIde -SolutionPath <sln>`。除了 reload 提示,模組不會自動關閉任何視窗。
 - **限制**:已經被 modal 擋住、正在阻塞中的呼叫無法從模組中斷;偵測靠視窗的 `IsModal` / `#32770` class / 已知標題,偵測不到時仍可能卡住。
+- **`Connect-TcIde -SolutionPath` 遇到被 modal 擋住的 IDE(#29)**:以前 ROT 探測讀不到被擋住那個 IDE 的 solution,就把它跳過:帶 `-NoLaunch` 回 `IDE_NOT_FOUND`(更舊的版本回 `PROJECT_OPEN_FAILED` null-valued expression),不帶就**再開一個 IDE** 開同一個 .sln。實測 2026-10-25(4024 32-bit XAE Shell,磁碟改寫 `plc.plcproj` 觸發 XAE「The project file ... has been modified outside of TwinCAT XAE」):被擋住時 `DTE.Version` 回**空字串**(不是 `RPC_E_CALL_REJECTED`)。現在對讀不到(忙碌或回空值)、pid 已知的 ROT 項目不呼叫 COM,module-state / session-record 必須**沒有矛盾、而且有當下事實佐證**(標題以 solution 名稱開頭,或 dialog 路徑在資料夾內)才算強證據;依序看四種證據:(0) 模組自己上一次連的就是這個行程且是同一個 .sln(`module-state`);(1) session record:先前任何一次 `Connect-TcIde` 成功連上同一個行程(pid + 啟動時間)並開著這個 .sln(`%LOCALAPPDATA%\TwinCATAutomation\ide-solutions.json`,每次帶 solution 連線成功就寫;記錄是別的 .sln 就排除),`matchedBy = session-record`;(2) UI Automation 掃到的 dialog 內文路徑落在 .sln 資料夾內(`dialog-path`;路徑都在別處就排除);(3) 主視窗標題以 solution 名稱開頭(`window-title`,弱證據)。符合就回 `IDE_MODAL_DIALOG`(`data.ideProcessId`、`rotDisplayName`、`windowTitle`、`matchedBy`、`probe`、`attached`、`data.dialog`),**不另開 IDE**。(0)(1) 要有當下事實佐證(`data.corroboratedBy`:`dialog-path`,或標題以 solution 名稱開頭且沒有已知的同名 .sln 開在別處時的 `window-title`)且沒有矛盾,或是沒有矛盾的 (2),才 attach:模組連線同時指向該 IDE(`attached = true`),接著 `Get-TcIdeModalDialog` / `Reset-TcSolution` 可以直接用(reload 提示 → `Reset-TcSolution` 按 Yes 後自己重連);只有 (3) 時不 attach(`attached = false`,理由見「IDE_BUSY」);關掉 dialog 後重跑同一個 `Connect-TcIde` 就是 `solution-match`。只回空值而沒有 dialog 的 IDE 視為正在關閉,照舊跳過。 **證據互相矛盾時不 attach**:session record / module-state 可能過期(例如在 GUI 換開別的 solution),所以 dialog 內文的專案檔都在別處,或標題非空卻不以 solution 名稱開頭時,降成弱證據;`Open-TcProject` / `New-TcProject` 換 solution 時也會更新 record。module-state 比對 pid **和**啟動時間(pid 重用不算)。兩個以上 IDE 都有強證據時一個都不 attach(`data.blockedCandidates` 全列)。失敗的 `Connect-TcIde` 不會留下上一個 IDE 的連線(`TcDte` 等一律清掉),所以 hint 叫你接 `Reset-TcSolution` 時只會作用在 attach 的那個 IDE。限制:dialog 內文的路徑以文字比對(`GetFullPath` 後),8.3 短檔名與 UNC 路徑不會展開,可能比不出 `inside`。殘留風險:dialog 沒有路徑時只剩標題能佐證;已知(ROT 讀得到、或有 session record)的同名 .sln 開在別處時標題不算佐證,但若同名的另一份是在同樣被擋住、沒有記錄的 IDE 裡(例如使用者手動開的),標題分不出兩者,record 仍可能被標題佐證而 attach。
 
 ### IDE_QUIT_FAILED
 
@@ -219,6 +252,11 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **現象**:`Read-TcVariable` 等 ADS cmdlet 回 `NOT_CONNECTED`。
 - **為什麼**:從未 `Connect-TcAds`;或 `Enable-TcConfig` 重啟了 TwinCAT,自動重連也失敗(目標還沒回 Run、或 851 還不存在)。
 - **下一步**:`Get-TcSystemState` 確認 Run → `Connect-TcAds`。若反覆發生,把 `Enable-TcConfig -TimeoutSec` 調大。
+
+### NOT_CONNECTED_IDE
+
+- **現象**:`Export-TcPlcOpen`、`Import-TcPlcOpen`、`New-TcBootProject`、`Save-TcPlcLibrary`、`Save-TcArchive` 回 `NOT_CONNECTED`,hint 是這一節:還沒 `Connect-TcIde`,或 IDE 連線已斷(不是 ADS 的 `NOT_CONNECTED`)。
+- **下一步**:`Connect-TcIde`(要開特定 solution 加 `-SolutionPath <sln>`),再重跑同一個 cmdlet。
 
 ### ADS_PORT_NOT_FOUND(ADS 0x6)
 
@@ -283,6 +321,17 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **原狀態 = 目標**(Run → Run 重啟、Config → Config):送出後必須先看到 port 10000 離開該狀態(別的狀態或連不上,每 100 ms 讀,最多 10 s)才開始等目標;看不到就是 `SYSTEM_STATE_MISMATCH`(`data.leftOriginal = false`),不把舊狀態當成重啟完成。data 另有 `originalState`、`finalState`、`reached`、`held`、`latencyMs`。
 - **授權診斷**:`SYSTEM_STATE_TIMEOUT` / `SYSTEM_STATE_MISMATCH` 且狀態是 Config 時,讀 target 的授權伺服器(ADS port 30,[InfoSys AmsPort「R0_LicenseServer 30」](https://infosys.beckhoff.com/content/1033/tc3_ads.net/9408352011.html);同樣的資料 PLC 端用 [FB_GetLicenses](https://infosys.beckhoff.com/content/1031/tcplclib_tc2_utilities/1876715915.html) 讀)。有過期或無效的授權就寫進 `error.hint` 開頭,清單在 `data.licenses`(name / expires / status / valid / expired);讀不到就略過,不會變成新錯誤。index group(0x01010006 有效、0x0101000A 無效、0x0101000C 名稱)InfoSys 未記載,是實測(本機 UmRT:9 個 trial 授權,到期 2026-10-25)。
 
+### RUNTIME_CRASHED
+
+- **現象**:`Set-TcSystemState`(以及呼叫它的 `Enable-TcConfig -Force` 的 set-config / set-run)等狀態切換時，本機 UmRT 的 `TcSystemServiceUm` 行程不見了。以前會一直輪詢到 `-TimeoutSec` 才回 `SYSTEM_STATE_TIMEOUT`(message 還寫「last state: Run」);實測 2026-10-29(4026 VS2022,本機 UmRT,`tests/Integration/logs/phase0-1.7-results.md` 發現 1、2):set-config 開始約 40 s 行程就消失，之後每次都是 ADS 0x7,等滿 300 s。
+- **觸發條件**(`Wait-TcAdsState -DetectRuntimeCrash`,三個都成立才回):
+  1. target 是**本機 UmRT**:target AmsNetId 等於本機 `%ProgramData%\Beckhoff\TwinCAT\3.1\Runtimes\<name>\3.1\TcRegistry.xml` 的 `AmsNetId`(`Resolve-TcTargetBootDir` 回 `umrt:<name>`;檔案格式 InfoSys 未記載，實測 2026-10-21),而且開始等待時有命令列含 `-n "<name>"` 的 `TcSystemServiceUm.exe`(`Get-TcLocalUmRtProcess`;命令列讀不到時改用讀不到命令列的那幾個 `TcSystemServiceUm.exe`)。
+  2. port 10000 連續回 **ADS 0x7**(`ADS_TARGET_NOT_FOUND`,target machine not found)至少 10 s;中間只要有一次別的結果就重新計時。
+  3. 開始等待時記下的 pid(`data.servicePidAtStart`)全部已經不存在。
+  遠端 target、本機 XAR、開始時沒有 UmRT 行程：不偵測，行為不變(等到 `-TimeoutSec`)。
+- **data**:`lastError`(最後一次 ADS 錯誤)、`lastState`(等待中最後讀到的狀態，沒讀到就是送出前的狀態)、`servicePidAtStart`、`runtimeName`、`unreachableMs`,其餘同 `Set-TcSystemState`。`Enable-TcConfig -Force` 原樣回 code 與 hint,crash 資料在 `data.runtimeCrash`;`Invoke-TcTestCycle` 也原樣回 `RUNTIME_CRASHED`(不改成 `ACTIVATION_FAILED`),附 `data.runtimeCrash`。
+- **下一步**:不要重試同一步。行程已不在就直接重新啟動 `TcSystemServiceUm`(指令見上面 `SYSTEM_STATE_TIMEOUT` 的 UmRT 重啟指令;還有殘留行程才先 `Stop-Process`),重啟後 runtime 停在 Config,再 `Enable-TcConfig -Force`(MCP `EnableConfig Force=true`)。crash 簽名(Windows 事件 1000 的 faulting module / exception code、`%LOCALAPPDATA%\CrashDumps\TcSystemServiceUm.exe.<pid>.dmp`)對照「已知限制」的 UmRT crash(#21);簽名不同就記下 dump 開 issue。
+
 ### RUNTIME_STATE_MISMATCH
 
 - **為什麼**:`Enable-TcConfig -Force` 前面每一步都過了,最後的 `verify` 步驟讀回 port 10000 不是 Run、某個 PLC port(851、852…)不是 Run,或 IDE 有 modal dialog(`data.finalCheck = { systemState, plcs[], dialog, ok }`)。多 PLC solution 以前只看 851,852 起不來也回 success。
@@ -292,6 +341,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### BOOT_PACKAGE_MISMATCH
 
 - **為什麼**:Activate 後專案 `_Boot\<platform>` 與 target Boot 目錄的檔案不一致,代表 Activate 沒把新 configuration 寫到 target,runtime 會用舊 package 啟動。比對 `CurrentConfig.xml`、`CurrentConfig.tszip`、`CurrentConfig\*.tpzip`、`Plc\Port_*.app`(只比本機 package 有的檔;target 多出來的 tpzip 列在 `extraOnTarget`,不算不一致),`data.bootPackage.files[]` 每檔有 local / target 的 `size`、`lastWriteTime`、`sha256`。
+- **Variant 專案(#89)**:有 current variant 時本機 package 在 `_Boot\<Variant>\<platform>`(XAE 寫到那裡，自建 client 實測 2026-11-01 4026 VS2022,phase3-probe 第 18 題),這個資料夾存在時**只比它**(review S1:不能讓比較新的 `_Boot\<platform>` 蓋掉過期的 variant 包),不存在才退回 `_Boot\<platform>` 並在 `data.bootPackage.warnings` 說明;`.tsproj` 明寫 `SpecificLocalBootFolder="false"` 時只看 `_Boot\<platform>`。讀 `CurrentProjectVariant` 失敗回 `VARIANT_READ_FAILED`,不當成沒有 variant;`data.bootPackage.variant` 是比對時的 variant。修正前 variant 專案一律誤報這個碼。
 - **只對本機 runtime**:UmRT 依 `%ProgramData%\Beckhoff\TwinCAT\3.1\Runtimes\<name>\3.1\TcRegistry.xml` 的 `AmsNetId`(BIN,`C7052AFA0101` = 199.5.42.250.1.1)找到 `<name>\3.1\Boot`(InfoSys 未記載,實測);本機 XAR 是 `%ProgramData%\Beckhoff\TwinCAT\3.1\Boot`([InfoSys 4026 起的 Boot 目錄](https://infosys.beckhoff.com/content/1033/tc3_grundlagen/4291093003.html),4026 前是 `C:\TwinCAT\3.1\Boot`)。遠端 target `status = unavailable`,不阻擋流程。
 - **實測**(2026-10-21,4026 + VS2022,本機 UmRT):正常 Activate 後 6 個檔(2 個 CurrentConfig、2 個 tpzip、Port_851.app、Port_852.app)SHA-256 全相同。把 target 的 CurrentConfig 三個檔換回前一版、保留新的 Port_852.app 後 `Set-TcSystemState -State Run`:system 照樣進 Run 並停住,但 851 / 852 都是 Invalid(PLC 沒載入)→ 只看 system state 會誤判,`Enable-TcConfig -Force` 由 `verify` 擋下。
 - **下一步**:重跑 `Enable-TcConfig -Force`(Activate 會重寫 Boot);仍不一致時先備份 target Boot 目錄,再把 `_Boot\<platform>` 的上述檔案複製過去並比對 SHA-256。模組只讀不寫,不會自動覆寫 target 檔案。
@@ -334,6 +384,8 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 - **為什麼**:solution Build 只編 active solution configuration 裡勾了 Build 的 project(.sln 的 `{guid}.<Config>|<Platform>.Build.0`)。PLC project 少了這行時 XAE 默默跳過、仍顯示 Build succeeded,Port 852 的產物還是舊的(#28)。`Build-TcProject` 在 Build 前讀 DTE `Solution.SolutionBuild.ActiveConfiguration.SolutionContexts`,每個 `.plcproj` 看 `ShouldBuild`([Microsoft Learn: SolutionContext.ShouldBuild](https://learn.microsoft.com/en-us/previous-versions/visualstudio/visual-studio-2013/1a52ztxh(v=vs.120))「whether the current project is built when the solution configuration associated with this SolutionContext is selected」),不解析 .sln 文字。
 - **回傳**:`data.projects[]`(name、uniqueName、configuration、platform、shouldBuild、status = `built` / `skipped` / `failed` / `unknown`)、`data.skippedProjects[]`、`data.coverageComplete`(每個 PLC project 都是 built 才是 true)。沒帶 `-ExpectedProject`:success 照 build 結果,另外 `data.warningCode = PROJECT_SKIPPED_BY_CONFIGURATION` + `data.warning`(也會 Write-Warning)。帶 `-ExpectedProject FrameworkUnitTest` 且它被跳過:不開始 Build,直接 `success = false`、這個 code。
+- **有 project 被跳過時 `codeVerified` 不是 true(#58)**:被跳過的 PLC 程式碼沒有被編譯,Error List 乾淨也證明不了它,所以 `data.codeVerified = false`,`data.warningCodes` 是 `["PROJECT_SKIPPED_BY_CONFIGURATION", "CODE_NOT_VERIFIED"]`(全部被跳過 = 這次沒有編譯任何 PLC 程式碼,`data.warning` 的 CODE_NOT_VERIFIED 文字會寫 all skipped)。solution 裡沒有 PLC project 也是 `codeVerified = false`;PLC project 清單讀不到(`data.coverageError`)是 `codeVerified = null`。
+- **`data.solutionConfiguration` 是 solution platform(#58)**:`'<Configuration>|<solution platform>'`,讀法同 `Get-TcIdeInfo`(`Solution.Properties('ActiveConfig')`),`data.solutionPlatform` 等於 `Get-TcIdeInfo` 的 `solutionPlatform`,`data.projectPlatform` 是其下 .tsproj 的 project platform;每個 PLC project 的 project platform 在 `data.projects[].platform`。`data.platformSource` 寫 solution platform 的讀法(`ActiveConfig` / `PlatformName` / `context`);是 `context`(只讀得到 SolutionContext 的 platform,那是 project platform)時,`solutionConfiguration` 只放 configuration 名稱。以前這欄用 PLC context 的 platform 拼,會顯示 project platform(實測 2026-10-26,VisualStudio.DTE.17.0,TwinCAT_Festo 4026 複本:solution `Release|TwinCAT OS (x64)` 被顯示成 `Release|TwinCAT OS (ARMT2)`)。
 - **solution Build、單一 project Build、compiler coverage 的差別**:solution Build(`Build-TcProject`)= 只編 `ShouldBuild = true` 的 project;單一 project Build(XAE 右鍵 Build / `SolutionBuild.BuildProject`)不受 Build.0 影響;compiler coverage = 這次 Build 實際編到哪些 PLC,看 `data.projects[].status`。
 - **下一步**:XAE Configuration Manager 把該 PLC project 的 Build 勾起來並存檔(會補回 Build.0),再 `Build-TcProject -ExpectedProject <name>`。
 
@@ -345,15 +397,53 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### BUILD_FAILED / BUILD_FAILED_COMPILE
 
 - **碼與 hint**:錯誤碼是 `BUILD_FAILED`;`BUILD_FAILED_COMPILE` 是讀到 Error List 錯誤列時用的 hint key(看 `data.errorItems`)。
-- **為什麼**:成功與否依序判定:(a) `SolutionBuild.LastBuildInfo`(= build 失敗的專案數,回在 `data.failedProjects`)讀得到就用它(> 0 = 失敗);(b) 讀不到(`failedProjects = null`)就看 Error List:有任何**非 Library Manager** 的 Error(file 不像 `*Library Manager`、line > 0)就算失敗;(c) 兩者都讀不到 → `BUILD_STATUS_UNKNOWN`(見下)。TwinCAT 的 PLC 編譯訊息**不走** DTE(`ErrorList.ErrorItems.Count` 永遠 0、`OutputWindow.OutputWindowPanes` 空),所以模組用 UI Automation 讀 XAE 的 Error List 視窗(`Get-TcBuildErrors`),`data.errors` 是 Error List 的錯誤數,`data.errorItems[]` 是每筆 `{ severity, code, description, project, file, line, column }`,`data.codeErrors[]` 是其中排除 Library Manager 項目後的 PLC code 錯誤,`data.buildSucceeded` 是判定結果,`error.message` 含 codeErrors 數(括號補 Library Manager 數)與前 3 筆摘要。
-- **下一步**:看 `data.codeErrors`(file + line 直接指到 POU),改 code 後 `Build-TcProject`。不要在沒改東西的情況下重跑 Build。`data.errorListError` 出現時表示 Error List 讀不到(見 `ERRORLIST_UNAVAILABLE`),`errors` 退回 `failedProjects`。
+- **為什麼**:成功與否依序判定:(a) `SolutionBuild.LastBuildInfo`(= build 失敗的專案數,回在 `data.failedProjects`)讀得到就用它(> 0 = 失敗);(b) 讀不到(`failedProjects = null`)就看 Error List:有任何**非 Library Manager** 的 Error(file 不像 `*Library Manager`、line > 0)就算失敗;(c) 兩者都讀不到 → `BUILD_STATUS_UNKNOWN`(見下)。TwinCAT 的 PLC 編譯訊息**不走** DTE(`ErrorList.ErrorItems.Count` 永遠 0、`OutputWindow.OutputWindowPanes` 空),所以模組用 UI Automation 讀 XAE 的 Error List 視窗(`Get-TcBuildErrors`),`data.errorItems[]` 是 Error List 全部錯誤,每筆 `{ severity, code, description, project, file, line, column, category }`;`category`(#23)是 `library`(file 像 `*Library Manager` 且無 line,或無 line 的「Could not open library」訊息)、`code`(有 file)、`other`(沒有 file,例如 build 摘要列)。`data.errors` **只算 code error**(= `data.codeErrors[]` 筆數),library 項另計在 `data.libraryErrors` / `data.libraryErrorItems[]`(有 library 錯誤時見 `LIBRARY_UNRESOLVED`);`data.buildSucceeded` 是判定結果,`data.decidedBy` 說明由誰判定(`LastBuildInfo` / `ErrorList`),`error.message` 含 code error 數(括號補 library 數)與前 3 筆非 library 錯誤摘要。
+- **下一步**:看 `data.codeErrors`(file + line 直接指到 POU),改 code 後 `Build-TcProject`。不要在沒改東西的情況下重跑 Build。`data.errorListError` 出現時表示 Error List 讀不到(見 `ERRORLIST_UNAVAILABLE`),`errors` 退回 `failedProjects`、`libraryErrors` 為 null。
+
+### LIBRARY_UNRESOLVED
+
+- **`data.errors` 語意變更(#23,breaking)**:`errors` 不再含 Library Manager 列,只算 code error;library 列在 `libraryErrors` / `libraryErrorItems[]`。分類只認英文 UI 的 file `*Library Manager`(無 line)與訊息「Could not open library」/「has not been installed」(2026-10-18 英文 XAE 實測);**zh-TW 等其他語系的 Library Manager file 名稱與訊息未實測**:那些列會被分成 `code`,但沒有行號,所以 `codeVerified = false` 並回 `CODE_NOT_VERIFIED`(見下),不會被當成驗證過的成功。
+
+- **為什麼**:Error List 有 library 錯誤(`data.libraryErrorItems[]`:Library Manager 的「Could not open library」placeholder 無法解析、「has not been installed」),而 build 本來會判成功。這時 PLC 程式碼可能根本沒被編譯:**實測 2026-10-25**(TcXaeShell 4024,TwinCAT_Festo 複本,缺 7 個 library,#45)在 POU 裡寫未宣告的識別字,Build 仍是 `LastBuildInfo = 0`、Error List 沒有 C0046;同樣的改法在沒有缺 lib 的專案上是 `BUILD_FAILED` + C0046。所以 `Build-TcProject` 不再把它當成功:`success = false`、`data.buildSucceeded = null`、`data.codeVerified = false`、`data.projects[].status = unknown`。`data.codeVerified = true` 表示 Error List 讀得到且沒有 library 錯誤。
+- **下一步**:在 XAE 的 Library Manager 安裝缺的 library(名稱 / 版本在 `data.libraryErrorItems[].description`),再 `Build-TcProject`。使用者確定要接受「程式碼可能沒編譯」時才用 `Build-TcProject -AllowUnresolvedLibrary`(MCP:`BuildProject` `AllowUnresolvedLibrary: true`):回 success,`data.warningCodes[]` 含 `LIBRARY_UNRESOLVED`(`data.warningCode` 是第一個,`PROJECT_SKIPPED_BY_CONFIGURATION` 排前面)+ `data.libraryWarning`;這時 `data.projects[].status` 仍是 `built`(build 的結果),程式碼沒被證實有編譯由 `codeVerified = false` 表示。有 code error 時照常是 `BUILD_FAILED`。**#61 起這種 build 永遠不算完整**(`data.completeBuild = false`):`Build-TcProject` 記下 / 保留 BUILD_REQUIRED(unverified-build),`Enable-TcConfig` / `Enter-TcPlcOnline` 照樣拒絕 Activate / Login / Download / Run——module 記錄到 codeVerified 不是 true 的 build 之後，不會 Activate / Download / Run(範圍:只擋經 module build 或改動過的 solution；從未經 module build 的 solution 不擋，見本文件 BUILD_REQUIRED)。所以 `-AllowUnresolvedLibrary` 只適合「只想看 build 結果 / Error List」;要 Activate 就得先把 library 裝好。`Enable-TcConfig`、`Invoke-TcTestCycle`、MCP `RunLifecycle` / `RunTestCycle` 已經**沒有** `-AllowUnresolvedLibrary`(#61 移除;留著會讓人以為能放行)。
+
+### CODE_NOT_VERIFIED
+
+- **為什麼**:`Build-TcProject` 判定成功,但沒辦法證明 PLC 程式碼有被編譯:Error List 讀不到(`data.errorListError`,例如 `ERRORLIST_UNAVAILABLE`;`codeVerified = null`、`libraryErrors = null`,`errors` 退回 `failedProjects`),或 Error List 有「有 file、沒有行號」的 code 列(`codeVerified = false`;可能是分類規則不認得的語系的 Library Manager 列),或有 PLC project 被 active solution configuration 跳過(`codeVerified = false`,排在 `PROJECT_SKIPPED_BY_CONFIGURATION` 之後,#58;見上一節)。這是 warning,不是錯誤:`success = true`,`data.warningCodes[]` 含 `CODE_NOT_VERIFIED`,`data.warning` 說明原因。
+- **`data.warningCodes` 的順序與並存(#56)**:依序 `PROJECT_SKIPPED_BY_CONFIGURATION`、`LIBRARY_UNRESOLVED`(只在加了 `-AllowUnresolvedLibrary` 時)、`CODE_NOT_VERIFIED`;`data.warningCode` / `data.warning` 是第一個，每個碼都會 Write-Warning。同一次 build 同時有 library 錯誤和「沒有行號的 code 列」時，兩個都放進去:`["LIBRARY_UNRESOLVED", "CODE_NOT_VERIFIED"]`(兩個是獨立的缺口:library 錯誤讓程式碼可能沒編譯，沒行號的 code 列是分類規則不認得的列),而且 `completeBuild = false`(加了 `-AllowUnresolvedLibrary` 的 build 本來就永遠不完整,#61)。只有 library 錯誤、沒有沒行號的列時只有 `LIBRARY_UNRESOLVED`(它已經說明程式碼沒被證實);有 project 被跳過又有 library 錯誤時是 `["PROJECT_SKIPPED_BY_CONFIGURATION", "LIBRARY_UNRESOLVED"]`。沒加 `-AllowUnresolvedLibrary` 時有 library 錯誤就是 `LIBRARY_UNRESOLVED` 錯誤，不會有 warningCodes 的 CODE_NOT_VERIFIED。
+- **solution 裡沒有 `.plcproj`(只有 I/O 或 NC 設定)時，出現這個碼是預期結果**:沒有 PLC 程式碼可以驗證,`codeVerified = false`,不代表 build 有問題。
+- **下一步**:看 XAE 的 Error List;Error List 讀不到時照 `ERRORLIST_UNAVAILABLE` 處理後重跑 `Build-TcProject`;project 被跳過時照 `PROJECT_SKIPPED_BY_CONFIGURATION` 處理。在確認之前不要把它當成「程式沒問題」。
+
+### BUILD_REQUIRED
+
+- **為什麼(三種記錄，同一個狀態檔、同一個解除條件)**:
+  - **platform-switch**:solution platform 切換過(`Set-TcTarget -Platform`、`Enable-TcConfig` 的自動 platform-fix,或一次失敗且還原不回去的切換),之後還沒有一次**完整成功**的 `Build-TcProject`,編譯產物可能還是舊平台的(推論,未實測)。典型情境:platform-fix 後的 platform-fix-build 停在 `LIBRARY_UNRESOLVED`,平台已切換,再跑一次 `Enable-TcConfig` 會發現平台一致、不再 build,若不擋就會 Activate 舊平台的產物。
+  - **unverified-build(#56)**:這個 solution 最後一次 `Build-TcProject` 跑完了但不是完整成功:`LIBRARY_UNRESOLVED`(加不加 `-AllowUnresolvedLibrary` 都算,#61)、`BUILD_FAILED`、`BUILD_STATUS_UNKNOWN`、build 之後的 `BUILD_COVERAGE_UNKNOWN`、success 但 `data.completeBuild = false`,以及 build 開始後沒跑完的 `BUILD_TIMEOUT`、build 中出現的 `IDE_MODAL_DIALOG`、build 過程的例外。Activate 和 Login 會自己再編譯一次([InfoSys: Command Login](https://infosys.beckhoff.com/content/1033/tc3_plc_intro/2531393419.html)「If a PLC project has not been compiled since its last change, TwinCAT compiles the project before logging in」;[Command Download](https://infosys.beckhoff.com/content/1033/tc3_plc_intro/2531438987.html)),但沒有人檢查那次編譯的結果:**實測 2026-10-26**(registered tcauto,master f7e41a4,TcXaeShell.DTE.15.0 + 本機 UmRT,TwinCAT_Festo 複本缺 7 個 library)`BuildProject` 回 `LIBRARY_UNRESOLVED` 後 `EnableConfig Force=true` 照樣 Activate + Download + Run 並回 success,沒有任何 warning;Port_851.app 是 Enable 期間寫的(Activate 自己編譯了),而缺 lib 時程式碼可能根本沒被編譯(#45)。`Build-TcProject` 的結果裡 `data.buildRequired` 是這次記下的原因。
+  - **code-changed(#65)**:上一次完整 build 之後，模組的 cmdlet 改了 PLC 程式碼或專案內容:`Write-TcPouCode`(有寫入 declaration / implementation 時)、`Add-TcPou`、`Add-TcDut`、`Add-TcGvl`、`Add-TcLibrary`、`New-TcProject`(記在新的 .sln)、`Reset-TcSolution`(從磁碟重新載入，檔案可能被外部工具改過)。原因同上:Activate / Login 會編譯改過的程式碼([InfoSys: Command Login](https://infosys.beckhoff.com/content/1033/tc3_plc_intro/2531393419.html)),但沒人檢查結果。reason 寫是哪個 cmdlet 改了哪個物件,例如 `PLC code changed by Write-TcPouCode MAIN [implementation] | Add-TcPou FB_Axis`(改動之間用 ` | ` 分隔:`|` 不會出現在 Windows 檔名或 IEC 名稱裡，記錄時也把 `|` 換成 `/`;同一筆只列最後 8 個改動，更早的寫成 `(+N earlier)`,N 是近似值，可能偏少)。這些 cmdlet 的結果有 `data.buildRequired`(這次記下的原因);狀態檔寫不進去時另有 `data.stateWarning`(跟 `Build-TcProject` 同形狀),記錄仍留在這個 process 的記憶體裡照樣擋，不會變成「沒記」(連寫記憶體那一步都失敗時，退而在記憶體記一筆 `<unknown>`,擋所有 solution)。失敗路徑的規則:物件可能已經改了才記:
+    - `Write-TcPouCode` 某個 setter 丟例外(reason 寫已寫入的部分加 `write failed`,例如 `[declaration+write failed]`);
+    - `Add-TcPou` / `Add-TcDut` / `Add-TcGvl` 在 CreateChild 之後的 lookup / kind / language / declare 失敗，或 CreateChild 以 IDE_BUSY / IDE_CRASHED / IDE_MODAL_DIALOG / IDE_TIMEOUT 失敗(呼叫可能已在 XAE 裡執行);CreateChild 本身回錯誤(XAE 拒絕，例如 `PLC_LOGGED_IN`)不記;`Add-TcLibrary` 的 AddLibrary 失敗(沒安裝 / 已有同名 reference 不記);
+    - `New-TcProject` 在 `Solution.Create` 之後失敗:IDE 已經開著新的、沒存也沒 build 過的 solution(`$script:TcSysManager` 可能已經是它),而它的 .sln 路徑不確定，所以模組的 solution 路徑設成未知、清掉該 IDE 的 #29 session record、記在 `<unknown>`(擋所有 solution,直到一次完整 build);
+    - `Reset-TcSolution`:XAE 已經從磁碟重新載入 project(`data.answeredYes = true`)之後的任何失敗(之後的 modal、reload 提示處理、重連、solution 比對、`Documents.CloseAll`、`Solution.Close`、`Solution.Open`);`PROJECT_OPEN_FAILED` 一律記(solution 可能開到一半);`Solution.Open` 之後重連失敗。記在這次要重開的 .sln;回答 Yes 之後(成功或失敗)不確定 XAE 重新載入的是哪一個 solution,所以候選的全部都記：要重開的 .sln(`-SolutionPath`)、模組原本的 .sln、`RESET_SOLUTION_MISMATCH` 讀到 IDE 開著的那個(去掉空的，同一個 .sln 只記一次)。
+    - 還沒動到專案就停下的不記:`INVALID_PARAMS`、`POU_NOT_FOUND`、`exists`、CreateChild 前的 modal、`REFS_NOT_FOUND`、`New-TcProject` 在 `Solution.Create` 之前或當下失敗、`Reset-TcSolution` 沒有回答 Yes 時的 dialog / `RESET_SOLUTION_*` / close 失敗。
+  - 可以同時存在(同一筆的 `reasons`),message 與 hint 都列出來;hint 開頭是 `Recorded: <kind> (<reason>); ...`,所以看得出是 code-changed、哪個 cmdlet。這一筆的 `kind` 取最嚴重的那種(platform-switch > unverified-build > code-changed),之後再記 code-changed 不會蓋掉前面的語意。`Enable-TcConfig` 在 Activate 之前檢查,拒絕啟用(`data.steps` 的 `build-required` 步驟寫原因、時間與 .sln);`Enter-TcPlcOnline`(MCP `PlcLogin` / `SendPlcProgram`)在 Login 之前檢查,**每一種 LoginMode** 都擋(Regular 也可能下載:XAE 判斷要不要 download;SilentMode 下編譯錯誤時「不載入程式就登入?」的問題應該是由 XAE 用預設鈕回答，**推論，未實測**)。狀態檔讀不到(拿不到鎖)時 `Enter-TcPlcOnline` 也擋，訊息以 `STATE UNREADABLE` 開頭，跟 build 無關，重試即可。
+- **已知範圍(不擋)**:完全沒透過模組 build 過、也沒透過模組改過程式碼就直接 `Enable-TcConfig` / `Enter-TcPlcOnline`:沒有記錄，不擋,Activate / Login 會自己編譯，結果同樣沒人檢查(上面的實測情境，只是前面沒有 build)。要有保證就先跑 `Build-TcProject`。solution 裡沒有 PLC project(只有 I/O / NC)時 `Build-TcProject` 不寫 unverified-build(沒有 PLC 程式碼要驗證，寫了也永遠解不開)。在 XAE 手動 build 不會更新狀態;`Clear-TcProject` 不寫也不清。**完整 build 之後又改了程式碼**:透過模組 cmdlet 改的(`Write-TcPouCode`、`Add-TcPou` 等)**已處理**,記成 code-changed 並擋下(#65,見上)。仍然看不到的:在 XAE 編輯器手動改、或磁碟上的檔案被外部工具改了而 XAE 自己重新載入(檔案沒開在編輯器時 XAE 約 5 s 內自動載入、不跳框，**實測 2026-10-20**,4024 32-bit XAE,見 `Reset-TcSolution` 說明),沒有經過 `Reset-TcSolution` 就不會記;這種情況改完先跑 `Build-TcProject`。磁碟上已經被改過的 solution 用 `Open-TcProject` 或 `Connect-TcIde -SolutionPath` 重新開啟也不會記(模組不知道上次完整 build 之後檔案有沒有變),開完先跑 `Build-TcProject`。`New-TcTestCase` 只建一個測試定義物件、不碰 PLC 專案;`Set-TcVariableLink`(I/O 對應)、`Open-TcProject`、`Clear-TcProject`、`Invoke-TcIoScan` 不改 PLC 原始碼(I/O 對應、開既有 solution、清掉編譯產物、掃 I/O 裝置),也不記;`Send-TcPlcProgram` 是 `Enter-TcPlcOnline -LoginMode Download`,本身就被擋。build 開始後才中斷的情況(`BUILD_TIMEOUT`、build 中出現的 `IDE_MODAL_DIALOG`、build 過程的例外)會記成 unverified-build;build 前就停下的(build 前的 modal、`-ExpectedProject` 檢查、`Build($false)` 被拒的 `IDE_BUSY`)不記。
+- **#61(已修)**:以前 `Enable-TcConfig -Force -AllowUnresolvedLibrary` 自動切換平台後的 platform-fix-build 只要回 success(codeVerified = false、只有 library 錯誤)就被當成完整 build,清掉 BUILD_REQUIRED(連前一次獨立 `Build-TcProject` 記下的那筆一起清),接著 Activate + Download + PLC Run,回 success 且頂層 `warning = null`(**實測 2026-10-28**,registered tcauto,TcXaeShell.DTE.15.0 + 本機 UmRT,BFH-1650 複本注入不存在的 library)。現在:`completeBuild` 只在 `coverageComplete` 且 `codeVerified = true` 時成立;`Enable-TcConfig` 移除 `-AllowUnresolvedLibrary`,platform-fix-build 回 success 但 `data.completeBuild` 不是 true 時,`platform-fix-build` 步驟記 ok=false,在 set-config 之前回 `BUILD_REQUIRED`(message 寫 codeVerified / warningCodes),不 Activate;platform-fix-build 本身失敗(例如 `LIBRARY_UNRESOLVED`)時照舊回該 build 的錯誤碼。
+- **「完整成功」的條件(#58 後收緊)**:`success = true`、`data.coverageComplete = true`(每個 PLC project 都是 built,PLC project 清單讀得到，且 solution 裡至少有一個 PLC project),而且 `data.codeVerified = true`。沒有例外:`-AllowUnresolvedLibrary` 接受的 build(codeVerified = false)也不算(#61;以前算，結果未驗證的程式被 Activate)。以下情況 build 回 success 也**不會**清掉:有 project 被 `PROJECT_SKIPPED_BY_CONFIGURATION` 跳過、PLC project 清單讀不到(`coverageError`,`codeVerified = null`)、Error List 讀不到、有無行號的 code 列、solution 裡沒有 PLC project(只有 I/O 或 NC;這種 solution 切換平台後只能用下面的手動解除)。`Build-TcProject` 的 success 結果有 `data.completeBuild`(這次算不算完整成功);`Enable-TcConfig` 回 `BUILD_REQUIRED` 時,message 和 `platform-fix-build` 步驟的 detail 會寫上一次成功的 build 為什麼不算(`completeBuild=false, codeVerified=..., coverageComplete=..., warningCodes=[...]`),所以看得出原因;platform-fix-build 回 success 但不完整時,那一步是 ok=false、錯誤碼 `BUILD_REQUIRED`(#61)。
+- **狀態存成檔案,而且 fail-closed**(實作:`Private/Set-TcBuildRequired.ps1`):`%TEMP%\TwinCATAutomation\build-required.json`(測試用 `TCAUTO_STATE_DIR` 改目錄),每個 .sln 一筆,key 是正規化的完整路徑(小寫,可含非 ASCII,檔案是 UTF-8)。不是模組變數:`Import-Module -Force`、CLI 每次一個 process、MCP bridge 重啟都不會弄丟。切換時寫入,完整成功的 `Build-TcProject` 刪掉該 .sln 的那筆(檔案空了就刪檔)。
+  - 每筆的格式:`{ solution, kind, reason, reasons: { "platform-switch": "...", "unverified-build": "...", "code-changed": "..." }, at }`;#56 以前寫的筆沒有 `kind` / `reasons`,讀成 platform-switch。
+  - 讀-改-寫用 named mutex 保護(逾時 3 s):預設目錄用固定名稱 `Local\TwinCATAutomation.BuildRequired`(`%TEMP%` 在不同 process 可能一個是 8.3 短名、一個是長名，用路徑 hash 會變成兩把鎖);`TCAUTO_STATE_DIR` 有設時是 `Local\TwinCATAutomation.BuildRequired.<GetFullPath 後小寫路徑的 hash>`(相對路徑先轉成完整路徑、8.3 短名展開，測試用)。有設和沒設 `TCAUTO_STATE_DIR` 的 process 即使指向同一個目錄，也用不同的 mutex,同一個狀態目錄不要混用兩種設定。.sln 的 key 也會展開 8.3 短名(GetLongPathName,套在最長的已存在上層目錄),所以 `Connect-TcIde -SolutionPath` 給短名或長名都對到同一筆。`Local\` mutex **只在同一個登入 session 內互斥**:別的使用者或 session 0 的服務拿的是另一把鎖，檔案替換仍是原子的，但同時讀-改-寫可能丟掉其中一筆更新。檔案用 `[IO.File]::Replace` 換掉(不會有「沒有檔案」的空窗),失敗會短暫重試並清掉 `.tmp`。
+  - 每一筆也同時記在模組的記憶體裡;檔案寫不進去(別的 process 或防毒開著它、目錄建不起來)或拿不到鎖時,這個 process 仍然擋,`Set-TcTarget` / `Enable-TcConfig` 的 `data.warning`、`Build-TcProject` 的 `data.stateWarning` 寫明「只記在這個 process」(MCP 端到端測試:`mcp-server/test/build-result.test.js` 狀態目錄不可寫的情境)。拿不到鎖時 `Enable-TcConfig` / `Enter-TcPlcOnline` 直接擋。
+  - **記憶體那筆會比檔案擋得久**:它只會被這個 process 裡一次完整成功的 `Build-TcProject` 清掉。手動刪檔、或別的 process 的 build 清掉了檔案那筆，這個 process(例如還在跑的 MCP bridge)仍然擋;要解除就在這個 process(同一個 MCP server)跑一次完整的 `Build-TcProject`,或重啟 MCP bridge / 開新的 PowerShell session。
+  - 保守規則:記錄當下不知道 .sln 路徑 → 記在 `<unknown>`,對所有 .sln 都擋(任何一次完整成功的 build 會清掉它:它只會來自不知道自己 .sln 的 session,通常接著 build 的就是同一個 solution;留到手動才清會永久擋住其他 solution);`Enable-TcConfig` / `Enter-TcPlcOnline` 時不知道 .sln 路徑 → 有任何一筆就擋;檔案壞掉(JSON 讀不出來)→ 用 `[IO.File]::Replace(tmp, 檔案, build-required.json.corrupt-<時間>)` 一步換成一筆 `<corrupt>`(原檔留成 .corrupt-<時間>),對所有 .sln 都擋,build 成功也**不會**清掉它(壞掉的檔可能有別的 solution 的記錄);這一步換不掉(檔案被鎖)時壞檔原封不動，每次檢查都當成讀不到而擋(fail-closed)。
+- **手動解除**:刪掉 `%TEMP%\TwinCATAutomation\build-required.json`,或只刪掉該 .sln(或 `<corrupt>`)那一筆。只在你確定編譯產物對應目前的 solution platform 時才這樣做,例如:PLC 專案被刻意設成不 build(Configuration Manager 沒勾 Build,所以每次 build 都有 `PROJECT_SKIPPED_BY_CONFIGURATION`、永遠不算完整成功),而它的產物已經用別的方式為目前平台建好;solution 裡沒有 PLC project(只有 I/O / NC 設定);或 `<corrupt>` 之後已經把每個 solution 都 build 過一次。不確定時就跑一次完整的 `Build-TcProject`。
+- **下一步**:`Build-TcProject` 完整成功(缺 library 時先在 Library Manager 安裝——`-AllowUnresolvedLibrary` 解不開 BUILD_REQUIRED,#61;有 project 被跳過時先在 Configuration Manager 勾回 Build;`BUILD_FAILED` 先修程式碼)後再 `Enable-TcConfig` / `Enter-TcPlcOnline`。
 
 ### BUILD_STATUS_UNKNOWN
 
 - **為什麼**:`Build-TcProject` 的 build 呼叫有返回,但 `LastBuildInfo` 讀不到(COM 例外),而 Error List 也讀不到(或讀到的列 severity 無法判定:`data.severityUnknown`),所以無法判定 build 是成功還是失敗。`success = false`、`data.buildSucceeded = null`。以前這種情況會被當成 `failedProjects = 0` 回 success,現在不會。
 - **下一步**:看 XAE 的 Error List 後再決定;處理 IDE 的 dialog(`Get-TcIdeModalDialog`)或讓 Error List 可見後重跑 `Build-TcProject`(或單獨 `Get-TcBuildErrors`)。
 - **`code` 可能是 null**:TcXaeShell 15.0 的 Error List 沒有 Code 欄(右鍵表頭 Show Columns 只有 Severity / Description / Project / Project Rank / Path / File / Line / Column / Source),描述文字也不含 Cxxxx。模組只對幾個常見訊息推回編碼(C0046 `Identifier 'x' not defined`、C0018 `'x' is no valid assignment target`、C0032、C0035、C0037、C0077、C0080;表在 `Private/Get-TcIdeErrorList.ps1` 的 `$script:TcCompilerCodePatterns`),靜態分析訊息 `SAxxxx` 則直接在描述裡。
-- **Build 成功時 `errorItems` 不一定空**:Error List 會留著非 PLC code 的項目。2026-10-18 實測 GantryCylinder 專案 build 成功仍有 7 筆 Error,全部是 `file = plc.Library Manager`、`line = 0` 的「Could not open library '#System_VisuElem3DPath' / '#System_VisuElemTrace' / '#System_VisuElemCamDisplayer' / '#System_VisuElemsAlarm' / '#System_VisuElemsDateTime'(placeholder 無法解析)」與「'#Analyzation' 3.5.2.0 / '#IecSfc' 3.4.2.0 has not been installed」——是機器上缺 visu/分析函式庫,不影響 `failedProjects`。用 `file` 分辨 PLC code 的錯誤。
+- **Build 成功時 `errorItems` 不一定空**:Error List 會留著非 PLC code 的項目。2026-10-18 實測 GantryCylinder 專案 build 成功仍有 7 筆 Error,全部是 `file = plc.Library Manager`、`line = 0` 的「Could not open library '#System_VisuElem3DPath' / '#System_VisuElemTrace' / '#System_VisuElemCamDisplayer' / '#System_VisuElemsAlarm' / '#System_VisuElemsDateTime'(placeholder 無法解析)」與「'#Analyzation' 3.5.2.0 / '#IecSfc' 3.4.2.0 has not been installed」——是機器上缺 visu/分析函式庫,不影響 `failedProjects`,但**可能影響程式碼有沒有被編譯**(4024 Festo 實測 2026-10-25;4026 GantryCylinder 未驗證,#45;見 `LIBRARY_UNRESOLVED`)。這些列的 `category` 是 `library`,只算進 `libraryErrors`(#23 以前算進 `errors`)。
 - **XAE Build 會先存檔**:VS 的 Save all before build 預設開啟,`Write-TcPouCode` 後 `Build-TcProject` 會把 POU 寫進磁碟;要試錯請用複本。
 - **Warning 也讀得到內容**(2026-10-20):`Build-TcProject` 的 `data.warningItems[]`(與 errorItems 同格式)與 `data.codeWarnings[]`(排除 Library Manager 項),`Get-TcBuildErrors` 的 `-IncludeWarnings` 預設開(`-IncludeWarnings:$false` 省 1~2 s 的 toggle)。之前 `warnings=1` 卻沒有項目,就是這個開關沒開。按鈕計數的 regex 也認 zh-TW 的「3 個錯誤 / 1 個警告 / 2 則訊息」。
 - **zh-TW VS2022 也讀得到**(2026-10-21,取代舊註記「需英文 UI」):窗格名 `錯誤清單`(英文 UI 是 `Error List`);摘要按鈕是 `0 / 2 錯誤` 的「顯示 / 總數」形式,取總數;VS2022 的 Error List 預設 scope 是 `目前專案`(Current Project),會藏其他專案的列,模組讀之前先切到 `整個方案`(Entire Solution)。其他語系仍回 `ERRORLIST_UNAVAILABLE`。
@@ -379,33 +469,517 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 - **現象**:`Build-TcProject` 回 `BUILD_TIMEOUT`,`data.buildState` / `data.buildSec` 是逾時時的 `SolutionBuild.BuildState` 與已耗秒數。
 - **為什麼**:VS2022 上 `SolutionBuild.Build($true)`(wait)**永遠不返回**,所以模組改 `Build($false)` 再每輪輪詢 `BuildState`(到 3 = Done)。新增 `-TimeoutSec`(預設 600)是輪詢上限;逾時時 `BuildState` 還沒到 Done。輪詢期間也掃 modal dialog:有就回 `IDE_MODAL_DIALOG`,不會拖到逾時。成功時 `data.buildSec` 是 `Build($false)` 到 Done 的秒數(VS2022 實測 6 s、首次含啟動約 9 s)。
-- **下一步**:`Get-TcIdeModalDialog` 看有沒有 dialog;看 XAE Output 視窗的 build 進度;大型專案加大 `-TimeoutSec` 重跑 `Build-TcProject`;XAE 沒反應就 kill IDE 後重新 `Connect-TcIde`。smoke / `multi-ide.ps1` 的 `Clean` 同樣是 `Clean($false)` + 輪詢。
+- **下一步**:`Get-TcIdeModalDialog` 看有沒有 dialog;看 XAE Output 視窗的 build 進度;大型專案加大 `-TimeoutSec` 重跑 `Build-TcProject`;XAE 沒反應就 kill IDE 後重新 `Connect-TcIde`。`Clear-TcProject` 與 `multi-ide.ps1` 的 `Clean` 同樣是 `Clean($false)` + 輪詢。
+
+### CLEAN_TIMEOUT
+
+- **現象**:`Clear-TcProject` 回 `CLEAN_TIMEOUT`,`data.buildState` / `data.cleanSec` 是逾時時的 `SolutionBuild.BuildState` 與已耗秒數。
+- **為什麼**:`Clean($false)` 之後 `BuildState` 在 `-TimeoutSec`(預設 300)內沒到 3 = Done([vsBuildState](https://learn.microsoft.com/en-us/dotnet/api/envdte.vsbuildstate))。輪詢期間每 ~5 s 掃一次 modal,有 dialog 會回 `IDE_MODAL_DIALOG`,不會拖到逾時。
+- **下一步**:`Get-TcIdeModalDialog` 看有沒有 dialog;沒有就加大 `-TimeoutSec` 重跑 `Clear-TcProject`;XAE 沒反應就 kill IDE 後重新 `Connect-TcIde -SolutionPath <sln>`。
+
+### CLEAN_UNVERIFIED
+
+- **現象**:`Clear-TcProject` 回 `CLEAN_UNVERIFIED`:`BuildState` 到了 Done,但 `SolutionBuild.LastBuildInfo` 讀不到(`data.failedProjects = $null`)。
+- **為什麼**:Clean 是否成功只能從 `LastBuildInfo`(失敗的 project 數)確認;讀不到就不回 success(CODING_STANDARDS 2),沒有參數可以放行。
+- **下一步**:`Get-TcIdeModalDialog` 看有沒有 dialog,重跑 `Clear-TcProject`;仍讀不到就 `Reset-TcSolution` 後再試。
+
+### CLEAN_LIBRARY_UNRESOLVED
+
+- **碼與 hint**:hint key;錯誤碼是 `LIBRARY_UNRESOLVED`(`Clear-TcProject`,與 PR #44 的 `Build-TcProject` 同名同規則)。
+- **現象**:Clean 回報有 project 失敗(`LastBuildInfo` > 0),Error List 的錯誤全是「Could not open library ...」(file `<plc>.Library Manager`、沒有行號,`data.libraryErrorItems`)。
+- **為什麼**:library 解析不到時 PLC 程式碼可能根本沒編譯、Build 卻照樣回 success(#45,實測 2026-10-25,4024 32-bit XAE Shell,去掉 Visu library 的 Festo 複本),所以預設回失敗。
+- **下一步**:在 XAE Library Manager 安裝缺的 library 後重跑;確定要接受(例如刻意缺 library 的測試複本)才用 `Clear-TcProject -AllowUnresolvedLibrary`(MCP `CleanProject AllowUnresolvedLibrary=true`):success,但 `data.cleanVerified = false`、`data.warningCode = LIBRARY_UNRESOLVED`。
+- **回傳格式與 `Build-TcProject` 相同**(cd180df):`Clear-TcProject` 用同一個分類器(`Get-TcErrorItemCategory`)和 `Add-TcBuildWarning`,`data.errorItems[]` 每筆有 `category`(`code` / `library` / `other`)、`data.libraryErrorItems[]`,warning 放在 `data.warningCodes[]`(目前只會有 `LIBRARY_UNRESOLVED`)、`data.warningCode`(第一個)、`data.warning`。
+
+### RESET_SOLUTION_MISMATCH
+
+- **現象**:`Reset-TcSolution` 沒有動作,`data.openSolution` 與 `data.expectedSolution` 不同。
+- **為什麼(#29)**:`Connect-TcIde` 可能依 session record 等證據 attach 了一個被擋住的 IDE;關掉 dialog 後讀得到的 `Solution.FullName` 若不是模組以為的 solution(模組最後連到 / 開啟的那個;沒有就用 `-SolutionPath`),關閉它會動到別人的工作,所以在 `Documents.CloseAll` / `Solution.Close` 之前就停下。`-SolutionPath` 指定另一個 .sln(換開)不算不一致:比對的是 IDE 目前開的與模組預期的。
+- **下一步**:`Connect-TcIde -SolutionPath <你的 sln>` 連到正確的 IDE(找不到就加 `-LaunchIfBlocked`),再 `Reset-TcSolution`。
+
+### RESET_SOLUTION_UNVERIFIED
+
+- **現象**:`Reset-TcSolution` 沒有動作(什麼都沒關),`data.guardError` 是最後一次讀 `Solution.FullName` 的錯誤,`data.guardSec` 是等了多久。
+- **為什麼(#29)**:關閉前的防呆(見「RESET_SOLUTION_MISMATCH」)要先讀到 IDE 目前開的 solution 才能比對;在 `-TimeoutSec` 內每 500 ms 重讀,一直丟例外或回 `$null`(例如 reload 後 XAE 還在忙)就 fail-closed,不關沒有比對過的 solution。讀回空字串(沒有開著的 solution)才放行。
+- **下一步**:`Get-TcIdeModalDialog -ProcessId <data.previousIdeProcessId>` 看有沒有 dialog 並處理;等 XAE 不忙後重跑 `Reset-TcSolution`(可加大 `-TimeoutSec`);仍讀不到就 `Connect-TcIde -SolutionPath <sln>` 重新連線再試。
+
+### CLEAN_FAILED
+
+- **現象**:`Clear-TcProject` 回 `CLEAN_FAILED`:`data.failedProjects` > 0(Clean 完 `SolutionBuild.LastBuildInfo`,[失敗的 project 數](https://learn.microsoft.com/en-us/dotnet/api/envdte.solutionbuild.lastbuildinfo)),或 DTE 的 `Solution` / `SolutionBuild` 連續 15 s 都是 `$null`(`data.nullReads`),或 `Clean` / `BuildState` 的 COM 呼叫失敗。
+- **為什麼(#18)**:lifecycle-smoke 的 `03a-clean` 以前在模組 scope 直接呼叫 `$script:TcDte.Solution.SolutionBuild.Clean(...)`,兩次在 `Connect-TcIde` 成功後 0.2 s 內丟「不可在值為 Null 的運算式上呼叫方法」(實測 2026-10-19、2026-10-20,4024 32-bit XAE Shell,log `A-login1-silentmode-final.log`、`master-1717e3e-run2.log`)。哪一段是 `$null`(`$script:TcDte`、`Solution` 或 `SolutionBuild`)log 沒記,**原因未確認**:同一秒的 `02b-verify-target` 用的是 `$script:TcSysManager`,不能證明 `TcDte` 非 null;較可能是剛開好 solution 的 XAE 短暫回 `$null`(`Connect-TcIde` 最後重讀 `Version` / `Solution.FullName` 也看過空值,實測,見其註解)。改用 `Clear-TcProject` 之後 2026-10-25 連跑 A 組(4024)、B 組(4026 VS2022)各 3 輪,`03a` 6/6 PASS,`data.nullReads` 全是 0(沒有重現)。`Clear-TcProject` 先輪詢到 `Solution` / `SolutionBuild` 都有值才 Clean,`$null` 有出現時 `data.nullReads` 會記下次數,再發生就能定位。
+- **Library Manager 錯誤**:`LastBuildInfo` > 0 而 Error List 全是 library 解析失敗時回 `LIBRARY_UNRESOLVED`(見「CLEAN_LIBRARY_UNRESOLVED」),`-AllowUnresolvedLibrary` 才放行成 success + `warningCode`;`LastBuildInfo` 讀不到回 `CLEAN_UNVERIFIED`。實測 2026-10-25,4024 32-bit XAE Shell:去掉 Visu library 的 Festo 複本開好 solution 後第一次 Clean `LastBuildInfo = 1`,Error List 7 筆都是這種;Build 後再 Clean 是 0;4026 VS2022 RobustDemo 一律 0。其他錯誤、或 Error List 讀不到,是 `CLEAN_FAILED`。
+- **下一步**:看 XAE Output 視窗;剛 `Connect-TcIde` 完就再跑一次 `Clear-TcProject`,仍失敗就 `Reset-TcSolution` 後再試。腳本不要再直接用模組內部的 `$script:TcDte` 做 Clean。
 
 ### ERRORLIST_UNAVAILABLE
 
 - **為什麼**:`Get-TcBuildErrors` 的 UI Automation 在 `-TimeoutSec`(預設 30 s)內找不到 Error List(視窗名要是 `Error List` 或 zh-TW VS2022 的 `錯誤清單`,其他語系找不到;視窗被關閉 / auto-hide、IDE pid 未知、UIA 被 modal dialog 卡住)。模組會先 `View.ErrorList` 把視窗叫出來,但 auto-hide 的視窗仍讀不到。
 - **下一步**:確認 XAE 主視窗可見、Error List 釘住(不是 auto-hide);手動 View > Error List 後重跑;IDE 若有 dialog 先處理(`Get-TcIdeModalDialog`)。`Build-TcProject` 遇到這個情況不會失敗,只把 `data.errorListError` 設為此 code 並讓 `errors` 退回 `failedProjects`。
+- **逾時之後**:逾時的 scan 會被停下並在下一次 `Get-TcBuildErrors` / `Build-TcProject` 時清掉;thread 還沒停時回本 code 加 `data.scanBusy = true`,停了就照常掃描。#75 之前清理本身會丟 `ArgumentException`(「引數類型不相容」;實測 2026-10-28,PS 5.1.26100.9711:`New-Object` 建的 `List[object]` 被 `@()` 包住會丟,不是整個 5.1.26100 都會),一次逾時就讓同一個 bridge / PowerShell session 的 Build 與 Error List 永久失敗,只能重啟;現在清不掉的項目會被丟棄並在 `Get-TcBuildErrors` / `Build-TcProject` 的 `data.scanCleanupWarning` 註明,不會再卡住。
+- **丟棄的 scan 可能還在跑**:被丟棄的項目若狀態讀不到、或整個清單走不了而被重設,舊 UIA thread 可能還在動 Errors / Warnings / Messages 篩選按鈕。這種情況下**該次呼叫不開新 scan**,回本 code,`data.scanBusy = false`、`data.scanMayBeRunning = true` 並帶 `data.scanCleanupWarning`;`Build-TcProject` 把 `scanCleanupWarning` 帶進自己的 `data`、`errorListError = ERRORLIST_UNAVAILABLE`、`codeVerified = null`(不會算成 verified,#61)。再呼叫一次才照常掃描。殘餘風險:被丟棄的舊 thread 已不再追蹤,第二次呼叫時它若仍在跑,還是可能跟新 scan 搶篩選按鈕(要 UIA thread 卡死、連清理本身也失敗才會發生,且只會出現在已拒絕過一次之後);無法在不追蹤的情況下確認它停了。
 
 ### SOLUTION_CLOSE_FAILED / NO_SOLUTION
 
 - **現象**:`Reset-TcSolution` 回 `SOLUTION_CLOSE_FAILED`(`Solution.Close` COM 呼叫失敗;被 dialog 擋住時是 `IDE_MODAL_DIALOG` / `IDE_BUSY`)或 `NO_SOLUTION`(沒有開啟的 solution、也沒給 `-SolutionPath`)。
 - **下一步**:`Get-TcIdeModalDialog` 看有沒有 dialog;`NO_SOLUTION` 就 `Connect-TcIde -SolutionPath <sln>`。關掉之後重開失敗時,結果保留 `Connect-TcIde` 的 code / hint,`data.closed = true` 表示 solution 已關、要自己重連。
 
+### LIBRARY_ADD_FAILED
+
+- **做法(#80)**:`Add-TcLibrary` 對 `TIPC^<Plc>^<Plc> Project^References` 呼叫 `ITcPlcLibraryManager.AddLibrary(name, version, vendor)`(TE1000 v1.7.0 §6.5.14 "Managing PLC libraries and placeholders",p.241-243;§5.25.1.10 `AddLibrary`,p.118)。舊做法 `TIPC.Child(1).LookupChild('References')` + `CreateChild` 會回 `0x98510001`:在 4026 / 4024 副本上，連 `LookupChild('References')` 這一步就丟 `0x98510001`,因為 References 在 `<Plc> Project` 底下，不在 `<Plc>` 底下(實測 2026-10-28,4026 VS2022)。
+- **沒安裝(`data.notInstalled = true`)**:AddLibrary 丟 `TSM_E_ITEMNOTFOUND`(手冊 §5.25.1.10:"Managed/default library not found"),實測為 `0x98510001` `"Managed Library '<name>, * (Beckhoff Automation GmbH)' not found!"`。模組不存檔,`.plcproj` 不變(4024 / 4026 都用 SHA256 確認，實測 2026-10-28),也不記 BUILD_REQUIRED。下一步：在 XAE 的 PLC > Library Repository 安裝該 library(或用 TwinCAT Package Manager 裝對應套件),確認名稱 / 版本 / 廠商，再重跑。
+- **已有同名 reference**:不是錯誤。模組先讀 `ITcPlcLibraryManager.References` 的 `Name`(§5.25.1 p.113、§5.24.1 p.112;placeholder 列成 `#<name>`,實測),有 `<Name>` 或 `#<Name>` 就不呼叫 AddLibrary,回 success、`data.alreadyPresent = true`、`data.existingReference`,仍會存檔並讀回 `.plcproj` 驗證，不記 BUILD_REQUIRED。直接對已有的 library 呼叫 AddLibrary 會丟 `ArgumentException` `0x80070057` `"Managed Library '...' already contained!"`(手冊:"Library or placeholder is already included";實測 2026-10-28,4026),這個例外也對應成同樣的 alreadyPresent 結果。
+- **其他失敗**:`LIBRARY_ADD_FAILED` 加原始訊息;保守起見記 BUILD_REQUIRED(`[failed after AddLibrary]`)。
+- **`-Version '*'`**:預設值,`.plcproj` 寫成 `<LibraryReference Include="<name>,newest,<vendor>">`(實測 2026-10-28,4024 / 4026)。多個 PLC project 時要給 `-PlcProjectPath`,否則 `PLC_PROJECT_AMBIGUOUS`。
+
+### Library Manager(task 3.1):做法與共同規則
+
+- **做法**:`Get-TcLibraries`、`Add-TcLibraryPlaceholder`、`Remove-TcLibraryReference`、`Install-TcLibrary`、`Uninstall-TcLibrary`、`Lock-TcLibraryPlaceholder` 都在 `TIPC^<Plc>^<Plc> Project^References` 上呼叫 `ITcPlcLibraryManager`(TE1000 v1.7.0 §5.25.1 p.113-119、§6.5.14 p.241-244,和 `Add-TcLibrary` 同一個節點)。行為依據：實測 2026-10-31 4026 VS2022 XAE 3.1.4026.18(自建 client,`openspec/changes/complete-automation-interface/verification/phase2-probe.md` 3.1);registered tcauto 還沒驗證(task 3.8)。
+- **placeholder 的欄位**:References 裡 placeholder 的 `Name` 帶 `#`,`LibraryName` / `Version` / `Distributor` 讀到空字串，模組改讀 `PlaceholderName` 和 `EffectiveResolution`(沒有時讀 `DefaultResolution`;visu placeholder 沒有 `EffectiveResolution`)。
+- **frozen 只看得到 .plcproj**:`FreezePlaceholder` 只把 `.plcproj` 的 `<PlaceholderResolution><Resolution>` 從 `<lib>, * (...)` 改成實際版本，References 物件前後看起來一樣(實測 2026-10-31)。所以 `Get-TcLibraries` 的 `frozen` 與 `Lock-TcLibraryPlaceholder` 的讀回都讀**磁碟上**的 .plcproj(Lock 會先存專案)。
+- **dry-run 與備份**:`Remove-TcLibraryReference`、`Install-TcLibrary`、`Uninstall-TcLibrary`、`Lock-TcLibraryPlaceholder` 預設 `DryRun=$true`,不呼叫任何寫入 API。改專案的兩個(Remove / Lock)實寫前把磁碟上的 .plcproj 複製到 `<sln 目錄>\.tcauto-backup\<時間>\`(`data.backupFiles[0]` 是原檔複本，關掉 solution 後覆蓋回去即可還原);只在 XAE 記憶體裡、還沒存的改動不在備份裡。Install / Uninstall 改的是整台機器的 library repository,不記 `BUILD_REQUIRED`;Install 不覆蓋所以不備份,Uninstall 實寫前把該版本的 repository 目錄整個複製到 `<sln 目錄>\.tcauto-backup\<時間>\library-repo\<name>\<version>\`(`data.backupPath`;還原：關掉 XAE 後把目錄複製回 `data.repositoryFolder`,XAE 不重新掃描能不能認得未實測，或用 `Install-TcLibrary` 安裝原始 .library)。目錄位置：先用 `ITcPlcLibraryManager.Repositories` 裡同名 repository 的 Folder(TE1000 §5.22 / §5.23;probe 時回 Count=0),`System` 再用實測路徑 `C:\ProgramData\Beckhoff\TwinCAT\PlcEngineering\Managed Libraries\<Distributor>\<Library>\<Version>`(實測 2026-10-31 4026 VS2022)。
+- **共同防護**:每個寫入呼叫前查 modal dialog(`IDE_MODAL_DIALOG`);`IDE_*` 與 `PLC_LOGGED_IN` 照原碼回傳;改專案的三個(AddPlaceholder / Remove / Lock)和 `Add-TcPouMember` 一致：寫入 API 一呼叫就記 `BUILD_REQUIRED`(code-changed),成功、讀回不符、XAE 回錯(含 not found / 已存在)都記;呼叫之前就擋下的不記。錯誤訊息只比對完整的實測訊息(例如 `Specified library '...' not found!`),不用 `not found` 之類的片段。讀 .plcproj 一律用不處理 DTD 的 XmlReader(`Read-TcXmlFile`,含 DOCTYPE 的檔案直接讀失敗)。
+
+### LIBRARY_READ_FAILED
+
+- **現象**:`Get-TcLibraries` 讀 `References` 或 `ScanLibraries()` 時 COM 例外，什麼都沒改。.plcproj 找不到 / 讀不到不算失敗：仍回 success,`frozen = null`、`data.warnings` 寫原因。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog;多個 PLC project 時加 `-PlcProjectPath`;再重跑 `Get-TcLibraries`。
+
+### LIBRARY_INVALID_ARGUMENT
+
+- **現象**:Library Manager cmdlet 在呼叫 XAE 之前就擋下，什麼都沒改。`data.reason`:`name` / `empty`(名稱空白)、`no-library-name`(`Add-TcLibraryPlaceholder` 給了 `-Version` / `-Distributor` 卻沒給 `-LibraryName`)、`ambiguous`(同名的 library 和 placeholder 同時存在，沒給 `#` 也沒給 `-Kind`)、`ambiguous-library-not-measured`(兩者並存時給了 `-Kind Library`:這時 `RemoveReference('<name>')` 會刪哪一個沒實測，所以不呼叫)、`kind-conflict`(`-Name '#x'` 又給 `-Kind Library`)、`not-placeholder`(`Lock-TcLibraryPlaceholder` 指到 library)、`target`(`-Placeholder` 與 `-All` 都給或都沒給)、`implicit-placeholder`(`-Placeholder` 指到 .plcproj 沒有 `<PlaceholderReference>` 的隱含 placeholder,XAE 不會寫它的 Resolution,實寫前就擋、不記 BUILD_REQUIRED;dry-run 給 warning)、`wildcard`(`Uninstall-TcLibrary` 的值含 `* ? [ ]`)、`path` / `extension` / `missing` / `repository`(`Install-TcLibrary` 的檔案或 repository 名稱)。
+- **下一步**:照 `error.hint` 修正參數;`ambiguous` 要移除 placeholder 就給 `-Name '#<name>'`(或 `-Kind Placeholder`,模組會傳 `#<name>` 給 RemoveReference,實測可刪 placeholder);`ambiguous-library-not-measured` 請使用者在 XAE 的 Library Manager 手動移除 library。
+
+### LIBRARY_NOT_FOUND
+
+- **現象**:`Remove-TcLibraryReference` / `Lock-TcLibraryPlaceholder` 要的名稱不在 References(`data.references` / `data.placeholders` 列出現有的),或 XAE 自己回 not found(RemoveReference 的 `0x98510001` "Specified library '...' not found!"、FreezePlaceholder 的 `0x80004005` "Placeholder '...' not found. Cannot freeze!",實測 2026-10-31)。什麼都沒改；XAE 回 not found 時已經呼叫過寫入 API,所以照共同規則記 `BUILD_REQUIRED`。
+- **下一步**:`Get-TcLibraries` 看 `name` / `placeholderName`(placeholder 寫成 `#<name>` 或不帶 `#` 都可以),拼對後重跑。
+
+### LIBRARY_VERIFY_FAILED
+
+- **現象**:寫入呼叫有返回，但讀回不符，不能當成功。`data.step` / `data.reason`:`references`(References 讀回沒有新增 / 還留著)、`library`(placeholder 解析到別的 library)、`project-file`(存檔後磁碟上的 .plcproj 不符)、`not-frozen`(`<Resolution>` 還是 `*`,`data.notFrozen`)、`not-listed`(安裝後 ScanLibraries 沒有新項目)、`still-installed`(解除安裝後 ScanLibraries 裡完全符合的筆數沒有減少；同一版本裝在多個 repository 時，少一筆就算成功，剩下的寫在 `data.warnings`)。
+- **下一步**:`Get-TcLibraries`(repository 的用 `-Repository`)看實際狀態;專案的改動要還原就用 `data.backupFiles`(Remove / Lock)。原因確認後再重跑同一個 cmdlet。
+
+### LIBRARY_BACKUP_FAILED
+
+- **現象**:`Remove-TcLibraryReference` / `Lock-TcLibraryPlaceholder` 實寫前的 .plcproj 備份沒寫成(solution 路徑不明、找不到 .plcproj,或 `.tcauto-backup` 不能寫),什麼都沒改。`Uninstall-TcLibrary`:repository 裡該版本的目錄推不出來(`data.repositoryFolder = null`,message 列出試過的路徑)、solution 路徑不明，或複製失敗 / 檔案數不符，沒有解除安裝。
+- **下一步**:`Connect-TcIde -SolutionPath <sln>`(或 `Open-TcProject`)讓模組知道 solution;先用預設的 dry-run 看 `data.projectFile`(Uninstall 看 `data.repositoryFolder`)有值，再 `-DryRun $false`。Uninstall 的目錄推不出來時(repository 不是 `System`、或不在實測路徑),模組不解除安裝；請使用者在 XAE 的 Library Repository 手動處理。
+
+### LIBRARY_REMOVE_FAILED
+
+- **現象**:`RemoveReference` 丟了 not found 以外的例外(或之後的步驟失敗),reference 可能已經移除，所以保守記 `BUILD_REQUIRED`。
+- **下一步**:`Get-TcLibraries` 確認;要還原用 `data.backupFiles`;`Get-TcIdeModalDialog` 檢查 dialog 後重跑。
+
+### PLACEHOLDER_ADD_FAILED
+
+- **現象**:`Add-TcLibraryPlaceholder` 失敗。`data.reason = default-library-not-installed`:預設 library 沒有安裝(COMException `0x98510001` "Default Library '...' not found!",沒有建出 placeholder,實測 2026-10-31);`no-device-placeholder`:沒給 `-LibraryName` 時 XAE 找不到同名的 device placeholder(ArgumentException `0x80070057` "Default Placeholder '...' could not be found!",手冊寫 E_INVALIDARG,實測同值)。兩種都已經呼叫過 AddPlaceholder,和 `Add-TcPouMember` 一致記 `BUILD_REQUIRED`。沒有 reason:其他 COM 例外，也記。
+- **已存在不是錯誤**:References 已有 `#<name>`,或 XAE 回 "Placeholder '...' already contained!" → success、`data.alreadyPresent = true`,和 `Add-TcLibrary` 一致。這時 `data.libraryName` / `version` / `distributor` 是既有 placeholder 讀到的值(DefaultResolution,沒有時 EffectiveResolution),`data.requested` 是這次的參數;預設 library 和 `-LibraryName` 不同時加 warning,不會改它。
+- **下一步**:`Get-TcLibraries -Repository` 確認名稱 / 版本 / distributor,沒裝就 `Install-TcLibrary`;沒有 device placeholder 就給 `-LibraryName`。
+
+### PLACEHOLDER_FREEZE_FAILED
+
+- **現象**:`FreezePlaceholder` 丟了 not found 以外的例外。手冊(TE1000 p.244;InfoSys [FreezePlaceholder](https://infosys.beckhoff.com/content/1033/tc3_automationinterface/21841158667.html))寫 placeholder 沒有 EffectiveResolution 時回 E_FAIL(`Error_PlaceholderNotResoluted_CannotFreeze`);但實測(2026-10-31,4026 VS2022,registered tcauto,`verification/phase2-3.8.md` P2)`-All` 沒有丟例外，反而把沒有 EffectiveResolution 的 visu placeholder 凍結在 DefaultResolution 的版本。`-All` 時這類 placeholder 不做版本比對(`data.skipped[]` reason `no-effective-resolution`,也列在 `data.skippedUnresolved`);`.plcproj` 沒有 `<PlaceholderReference>` 的隱含 placeholder(例如 `Tc3_GlobalTypes`,XAE 不寫它的 Resolution)也跳過(reason `implicit`),不算 `notFrozen`。error.message 會列出沒有 EffectiveResolution 的 placeholder;`data.restore` 寫還原方式。
+- **下一步**:`Get-TcLibraries` 看 `effectiveResolution`,是 null 的先讓它解析得到(安裝 library),或改用 `-Placeholder` 只鎖其他的;要還原就照 `data.restore`:把 `data.backupFiles` 的 `.plcproj` 複製回 `data.projectFile`,再 `Reset-TcSolution`。
+
+### LIBRARY_VERSION_CHANGED
+
+- **現象**:`Lock-TcLibraryPlaceholder` 凍結後，至少一個 placeholder 的 `<Resolution>`(library、版本、distributor)和呼叫前的 EffectiveResolution 不同。實測(2026-10-31,registered tcauto,`verification/phase2-3.8.md` P2):`FreezePlaceholder('')` 把每個 placeholder 凍結在 **DefaultResolution**,不是凍結前的 effective 版本(4026 `#Tc2_System` 3.10.1.0 → 3.9.1.0、`#CBML` 4.0.0.0 (CODESYS) → 3.5.13.0;4024 `VisuDialogs` 3.5.12.0 → 4.8.0.0),和手冊「凍結目前的 EffectiveResolution」不符。模組先對變動的 placeholder 呼叫 `SetEffectiveResolution(placeholder, library, version, distributor)`(InfoSys [SetEffectiveResolution](https://infosys.beckhoff.com/content/1033/tc3_automationinterface/21841216267.html);2026-11-01 registered tcauto 重測：4026 VS2022 釘回 `CBML`、`Tc2_System`,4024 XAE 釘回 `VisuDialogs`,讀回 `<Resolution>` 是凍結前的 effective 版本，`phase2-3.8-retest.md`)釘回原版本、再存檔讀回;仍不同(或 SetEffectiveResolution 丟例外，`pinError`)才回這個碼。比對對象：這次鎖的 placeholder 比凍結前的 EffectiveResolution;**每一個**凍結前就有固定 `<Resolution>` 的 placeholder(包括 `-All` 跳過的、`-Placeholder` 沒指名的)比它原本的 `<Resolution>`(`comparedWith` = `effective` / `resolution-before`)。專案**已經改了並存檔**:`data.versionChanges[]`(placeholder / before / after / comparedWith / pinCalled / pinError)、`data.changed[]`(和備份比，`<Resolution>` 有變的全部 placeholder)、`data.backupFiles`、`data.restore`。dry-run 的 `data.targets[].willFreezeTo` / `versionWillChange` 只是部分預告：只有 `-All` 且 DefaultResolution 有明確版本時才給值(willFreezeTo = 那個版本);DefaultResolution 是 `*` 或沒有、以及單一 `-Placeholder` 時都是 `null`(不知道。2026-11-01 重測：`All` 時 `* (3S)` / `* (System)` 的 `CBML`、`VisuDialogs` 舊預告 false 但實際變了;單一 `Tc2_System` 舊預告 true 但沒變，`phase2-3.8-retest.md` N5)。dry-run 一律加一條 warning:實寫會逐一比對並用 SetEffectiveResolution 釘回。
+- **其他失敗也帶同樣的欄位**:呼叫 FreezePlaceholder 之後的每一種失敗(`LIBRARY_VERIFY_FAILED` not-frozen、`PLACEHOLDER_FREEZE_FAILED`、存檔失敗、例外)都有 `data.changed[]`、`data.restore`、`data.backupFiles`;not-frozen 同時有版本變動時也有 `data.versionChanges[]`。成功時也有 `data.changed[]`。
+- **下一步**:照 `data.restore`:把 `data.backupFiles` 的 `.plcproj` 複製回 `data.projectFile`,再 `Reset-TcSolution`(見「磁碟改檔的正確做法」);`Get-TcLibraries` 確認 `effectiveResolution` 是 `before` 後 `Build-TcProject`。
+
+### LIBRARY_ALREADY_INSTALLED
+
+- **現象**:`Install-TcLibrary -DryRun $false` 什麼都沒裝:XAE 的 InstallLibrary 回 IOException `0x80131620` "Library already exists."(手冊寫會取消安裝，實際是丟例外，實測 2026-10-31 4026 VS2022 自建 client),`data.preCheck = xae`。模組一律 `bOverwrite = false`。
+- **檔名只在 dry-run 參考**:Automation Interface 沒有從 .library 檔讀出名稱 / 版本的方法。dry-run 時，檔名 `<name>_<version>.library`(XAE SaveAsLibrary 產生的格式，實測 2026-10-31)在 ScanLibraries 有同名同版本，就回 `alreadyInstalled = true`、`data.installed` 加 warning;實寫時不拿檔名擋(檔案可能是另一個 distributor 的同名 library),交給 XAE 判斷。
+- **下一步**:直接 `Add-TcLibrary` / `Add-TcLibraryPlaceholder` 把它加進專案;真的要換成新檔，先 `Uninstall-TcLibrary`(先 dry-run)再 `Install-TcLibrary`。
+
+### LIBRARY_NOT_INSTALLED
+
+- **現象**:`Uninstall-TcLibrary` 什麼都沒移除:ScanLibraries 沒有和 `-LibraryName` / `-Version` / `-Distributor` 完全相同(大小寫也要相同)的項目;`data.candidates` 列出同名(不分大小寫)的已安裝版本。
+- **為什麼先查**:XAE 的 `UninstallLibrary` 遇到不存在的 library / 版本丟 NullReferenceException `0x80004003`(實測 2026-10-31),分不出是「不存在」還是別的錯誤。
+- **下一步**:`Get-TcLibraries -Repository -Filter <name>` 查正確的值後重跑。
+
+### LIBRARY_INSTALL_FAILED / LIBRARY_UNINSTALL_FAILED
+
+- **現象**:`InstallLibrary` / `UninstallLibrary` 丟例外。`data.reason = null-reference`(Uninstall):XAE 丟 NullReferenceException,實測是「該 repository 裡沒有這個版本」時的錯誤；模組先用 ScanLibraries 確認過存在，所以多半是它裝在別的 repository。`data.reason = repository-not-found`:`-Repository` 不存在(COMException `0x98510001` "Could not find repository '...'",實測 2026-10-31 InstallLibrary;預設 repository 名稱 `System`,TE1000 §6.5.12)。`Install-TcLibrary` 的 dry-run 先查 repository(`verification/phase2-3.8.md` P8,`data.repositoryCheck` 的 `state` / `readable` / `listed`):`System` 或 `ITcPlcLibraryManager.Repositories` 有列出 → `known`;`Repositories` 有列出別的、沒有這個名稱 → 回這個碼與 reason(`not-found`,和實寫一樣);`Repositories` 一個都沒列(4026 實測 2026-10-31 列出 0 個)或讀不到 → `not-verified`,dry-run 仍 success 並加 warning,實寫時由 XAE 判斷。ScanLibraries 不回報每筆在哪個 repository,所以 `Uninstall-TcLibrary` 的預查證明不了它在 `-Repository` 裡;這時 XAE 可能丟 NullReferenceException。
+- **下一步**:`Get-TcLibraries -Repository` 確認狀態,`Get-TcIdeModalDialog` 檢查 dialog,改正 `-Repository` 後重跑。
+
+### CheckAllObjects(task 3.7):做法與 Build 的差別
+
+- **做法**:`Test-TcPlcProject`(MCP `CheckAllObjects`)在 `TIPC^<Plc>^<Plc> Project` 上 late-bind 呼叫 `ITcPlcIECProject2.CheckAllObjects()`(TE1000 v1.7.0 §5.28.2 p.123-124、§6.5.7 p.233-234),呼叫前先查 modal dialog,之後讀 Error List(和 `Build-TcProject` 共用 `Get-TcErrorListSummary`,`errorItems` 每筆一樣是 `severity / code / description / project / file / line / column / category`)。PLC root `TIPC^<Plc>` 沒有這個方法，只有 `<Plc> Project` 有(實測 2026-10-31 4026 VS2022,自建 client,`openspec/changes/complete-automation-interface/verification/phase2-probe.md` 3.7)。
+- **和 Build 的差別**:`Build-TcProject` 只編譯有被引用的物件。沒被引用的 FB 的 method 寫了語法錯(`M_Two := ;`)時，Build 回 success、errors 0;CheckAllObjects 回 `False`,Error List 有 `C0007 Expression expected instead of ';'`(file `FB_P2Probe.TcPOU@M_Two (Impl)`,line 1)(實測 2026-10-31 4026 VS2022,自建 client)。InfoSys 的 PLC 指令 "Check all objects" 也說它檢查所有物件、不產生 code:<https://infosys.beckhoff.com/content/1033/tc3_plc_intro/2531345035.html>。
+- **不碰 BUILD_REQUIRED**:不產生 code、不改檔(實測 2026-10-31:呼叫前後 solution 目錄沒有任何檔案變動，含 `_Boot`、`_CompileInfo`),所以既不記也不清 `BUILD_REQUIRED`。成功也不能取代 `Build-TcProject`:`Enable-TcConfig` / `Enter-TcPlcOnline` 之前還是要完整 build。
+- **Error List 的舊項目**:沒有 file、也沒有 code 的錯誤列會一直留在 Error List(實測 2026-10-31 4026 VS2022 XAE 3.1.4026.18,自建 client:失敗的 archive 留下 `'TwinCAT Measurement' ... Error creating Archive`),不算這次檢查的結果，放在 `data.staleErrorItems`。判斷條件是 **category 為 `other`(沒有 file)而且 code 是空的**;有 code 但沒有 file 的列仍算這次的錯誤，留在 `data.errorItems`。回 `True` 時 `data.errorItems` 一律是空陣列,Error List 上的錯誤列都放 `staleErrorItems` 並加 warning;warning 列照樣在 `data.warningItems` / `codeWarnings`。
+- **沒有 deadline**:CheckAllObjects 是同步呼叫，模組只在呼叫前排除 dialog;probe 每次都在 0.7-2.2 s 內返回(實測 2026-10-31)。MCP tool 的 timeout 是 600 s。
+
+### CHECK_FAILED
+
+- **現象**:`CheckAllObjects()` 回 `False`(`data.passed = false`;語法錯是回 False,不是例外，實測 2026-10-31 4026 VS2022),`data.errorItems` 是 Error List 上除了舊項目(沒有 file 也沒有 code)以外的錯誤列(`codeErrors` / `libraryErrorItems` 分開列),message 列前三筆。`data.passed = null` 加 `data.callError`:CheckAllObjects 丟了例外(手冊 §5.28.2 列 `E_FAIL` `Error_CheckAllObjectsFailed`,probe 沒遇到)或沒回 bool。Error List 讀不到時 `data.errorListError` 有值,message 會寫。
+- **下一步**:依 `data.errorItems` 的 file / line 用 `Get-TcPouCode -PouPath` 讀、`Write-TcPouCode -PouPath` 改，再重跑 `Test-TcPlcProject`;`errorItems` 是空的就用 `Get-TcBuildErrors` 讀 Error List。file 是 `<task>.TcTTO`、line 0 的列(`C0046` / `C0035` / `C0080` / `C0036`)代表 task 呼叫了不存在或不是 PROGRAM 的物件(實測 2026-10-31,`phase2-probe.md` 3.5),用 `Remove-TcTaskProgram -ProgramName <名稱> -PlcTask <task> -DryRun $false` 拿掉。
+
+### CHECK_UNAVAILABLE
+
+- **現象**:`<Plc> Project` 節點沒有 `CheckAllObjects` 方法(`ITcPlcIECProject2` 不可用;PowerShell 丟 `MethodNotFound`,英文 PowerShell 的訊息是 "does not contain a method named 'CheckAllObjects'",zh-TW 等語系的訊息不同，所以模組看 `FullyQualifiedErrorId = MethodNotFound`,不比對訊息文字)。4024 是否支援還沒實測(task 3.8)。
+- **下一步**:改用 `Build-TcProject`(只編譯有被引用的物件)。
+
+### PLC task 與 program 連結(task 3.5):做法與共同規則
+
+- **做法**:`Add-TcPlcTask`(MCP `AddPlcTask`)、`Add-TcTaskProgram`(`LinkProgramToTask`)、`Remove-TcTaskProgram`(`UnlinkProgramFromTask`)都由通用 tree cmdlet 組成(`New-TcTreeItem`、`Set-TcTreeItemXml`、`Remove-TcTreeItem`),沿用它們的備份、modal dialog 檢查與讀回。三個都預設 `DryRun=$true`。行為依據：實測 2026-10-31 4026 VS2022 XAE 3.1.4026.18(自建 client,`openspec/changes/complete-automation-interface/verification/phase2-probe.md` 3.5);registered tcauto 還沒驗證(task 3.8),4024 沒測過。
+- **新增 PLC task 要兩個物件**:先 `TIRT` 底下 CreateChild SubType 1(沒有 process image,TE1000 v1.7.0 §6.3.1 p.196),用 ConsumeXml 設 `TaskDef/CycleTime`(單位 100 ns,所以是 `CycleTimeUs * 10`;實測 2026-10-30 task 2.1)和 `Priority`,再在 `<Plc> Project` 底下用**同名** CreateChild 621。XAE 會自己把 `LinkedTask` 接到 `TIRT^<Name>`,並寫出 `<Name>.TcTTO`;TIRT 沒有同名 task 時 XAE 回 E_FAIL "No task '<Name>' found in Realtime-Settings!"(實測)。讀回檢查 TIRT task 的 CycleTime / Priority、PLC task 的 ItemType 621 與 `PlcTaskDef/LinkedTask`。
+- **要存檔**(和 `Add-TcPou` 的 #76 一樣):CreateChild 621 當下只寫出 `<Name>.TcTTO`,`.tsproj` 的 TIRT task 和 `.plcproj` 的 `<Compile Include="<Name>.TcTTO">` 要 Project.Save 才會寫;沒存時 `Reset-TcSolution`(預設與 `-SaveProjectChanges`)都讓 task 消失(實測 2026-10-31 4026 VS2022,registered tcauto,`verification/phase2-3.8.md` P4)。所以 `Add-TcPlcTask` 讀回後存檔，從磁碟讀回 `.plcproj` 有 `<Name>.TcTTO`、`.tsproj` 有 `<Task><Name><Name></Name>` 才 success(`data.projectSaved`);存檔失敗回 `PROJECT_SAVE_FAILED` 等(物件留在 XAE 記憶體，同 `Add-TcPou`),`.tsproj` 沒有 task 回 `TASK_VERIFY_FAILED`(step `save-verify`)。`Add-TcTaskProgram` / `Remove-TcTaskProgram` 不需要存檔:650 的 CreateChild / DeleteChild 當下就改寫磁碟上的 `<task>.TcTTO`(實測 2026-10-31,`phase2-probe.md` 3.5)。
+- **不留半套**:任何一步失敗(或讀回不符、或中途丟例外)就把這次建出來的物件刪掉，路徑優先用通用 cmdlet 回報的 `data.createdPath`(XAE 改了名字時才刪得到),先 PLC task 再 TIRT task,`Remove-TcTreeItem -AllowNoExport`(是剛建的物件)。PLC task 刪不掉時**不刪** TIRT task(PLC task 還連著它),那一筆標 `SKIPPED_DEPENDENT`,message 會寫「先刪 PLC task」。結果寫在 `data.rollback[]` / `data.rolledBack`,`data.steps` 列出每一步(例外路徑也有)。CreateChild 回來的名稱和 `-Name` 不同(大小寫也算)也算失敗。
+- **650 XAE 完全不驗證**:在 PLC task 底下 CreateChild 650 時，同名第二次、大小寫不同、不存在的名稱、FB、GVL XAE 全部照收，當下就寫進 `<task>.TcTTO`,要到 CheckAllObjects / Build 才報 `C0046` / `C0035` / `C0080` / `C0036`(實測 2026-10-31)。所以 `Add-TcTaskProgram` 自己先檢查：用 `Resolve-TcPouPath` 找到物件、`Get-TcPlcObjectKind` 確認 ItemType 602(PROGRAM)、名稱大小寫完全相同、task 底下還沒有同名的呼叫。
+- **備份**:`<Plc> Project^<task>`(621)的磁碟檔是 `<task>.TcTTO`,寫入前複製到 `<sln 目錄>\.tcauto-backup\<時間>\`(`data.backupFiles` / `data.taskBackupFiles`)。`Remove-TcTaskProgram` 另外用 ExportChild 把那個 650 匯出成 `.zip`(`data.exportPath`;650 節點能不能匯出還沒實測)。匯出失敗但 `.TcTTO` 有備份時照樣刪，並加一條 warning 寫 `.TcTTO` 備份的路徑和還原步驟：把它複製回 task 的 `.TcTTO`,再 `Reset-TcSolution`(**未實測，待 3.8**);`Remove-TcTreeItem` 那句「只剩 ProduceXml 備份」的通用 warning 在這個情境會誤導，所以拿掉。兩種備份都沒有就不刪(`TREEITEM_BACKUP_FAILED`)。
+- **BUILD_REQUIRED**:寫入 API(CreateChild / ConsumeXml / DeleteChild)一呼叫就記(code-changed),成功或失敗都記。判斷依據是通用 cmdlet 在呼叫前一刻設的 `data.writeCalled`;呼叫之前就擋下的(參數、modal dialog、備份失敗、DeleteChild 的 parent-mismatch、呼叫前丟的例外)不記。
+- **CycleCount 要在線上驗**:不在 cmdlet 裡做。`Enable-TcConfig -Force` 之後，用 `Read-TcVariable` 讀 `TwinCAT_SystemInfoVarList._TaskInfo[n].TaskName` 找到 n,再讀兩次 `TwinCAT_SystemInfoVarList._TaskInfo[n].CycleCount`,數字要增加。n 是 PLC 自己的 task index(從 1 開始),不是 TIRT 底下的順序(InfoSys PlcTaskSystemInfo:<https://infosys.beckhoff.com/content/1033/tc3_plc_intro/714821259.html>)。`Add-TcPlcTask` 成功時 `data.verifyHint` 寫同一件事。陣列順序是不是等於 PLC project 裡 task 物件的順序還沒實測。
+
+### TASK_ALREADY_EXISTS / TASK_ALREADY_EXISTS_TIRT
+
+- **現象**:`Add-TcPlcTask` 的 `-Name` 已經是 `TIRT` 底下的 task 或 `<Plc> Project` 底下的物件(不分大小寫;`data.existingIn` = `TIRT` / `plc`),什麼都沒建。
+- **下一步**:hint 依 `data.existingIn` 分兩種(`TASK_ALREADY_EXISTS_TIRT` 是只有 TIRT 時用的 hint key,錯誤碼仍是 `TASK_ALREADY_EXISTS`)。只有 `TIRT`:沒有可以沿用的 PLC task,換一個 `-Name` 重跑 `Add-TcPlcTask`。含 `plc`:要用那個 PLC task 就直接 `Add-TcTaskProgram -ProgramName <program> -PlcTask <Name>`,要新的 task 就換名稱。
+
+### TASK_NOT_FOUND
+
+- **現象**:`Add-TcTaskProgram` / `Remove-TcTaskProgram` 的 `-PlcTask` 不在 `<Plc> Project` 底下(`data.reason = not-found`),或那個節點不是 PLC task(ItemType 不是 621,`not-a-task`)。`data.plcTasks` 列出該 PLC project 的 PLC task。什麼都沒改。
+- **下一步**:用 `data.plcTasks` 裡的名稱重跑;要新的 task 先 `Add-TcPlcTask -Name <Name> -CycleTimeUs <us> -DryRun $false`。
+
+### TASK_PROGRAM_INVALID
+
+- **現象**:`Add-TcTaskProgram` 在呼叫 XAE 之前擋下，什麼都沒連。`data.reason`:`not-found`(PLC project 裡沒有這個名稱的物件;只有 task 底下同名的 650 不算)、`not-a-program`(是 FB / FUNCTION / GVL 等，`data.objectKind`、`data.itemType`、`data.pouType`)、`case-mismatch`(有這個 PROGRAM,但大小寫不同，`data.actualName`)。XAE 自己不檢查，這些都會被寫進 `.TcTTO`,到 build 才報錯(見上面「做法」)。
+- **下一步**:`not-found` 先 `Add-TcPou -Name <Name> -Type Program`;`not-a-program` 改給 PROGRAM;`case-mismatch` 改用 `-ProgramName <data.actualName>`。再重跑 `Add-TcTaskProgram`。
+
+### TASK_PROGRAM_ALREADY_LINKED
+
+- **現象**:task 底下已經有這個名稱的呼叫(不分大小寫，`data.existingLink`),什麼都沒連。XAE 會照收第二個，program 就每個 cycle 被呼叫兩次(實測 2026-10-31:沒有編譯錯誤)。
+- **下一步**:不用再連;要換 task 先 `Remove-TcTaskProgram -ProgramName <data.existingLink> -PlcTask <舊 task> -DryRun $false`,再 `Add-TcTaskProgram -ProgramName <data.existingLink> -PlcTask <新 task>`。
+
+### TASK_PROGRAM_NOT_LINKED
+
+- **現象**:`Remove-TcTaskProgram` 在 task 底下找不到名稱完全相同(大小寫也要相同)的呼叫;`data.linkedPrograms` 列出現有的，`data.caseMatches` 列出只差大小寫的。什麼都沒刪。
+- **下一步**:用 `data.linkedPrograms` 裡的名稱當 `-ProgramName` 重跑。
+
+### TASK_CREATE_FAILED
+
+- **現象**:`Add-TcPlcTask` 在 `data.step` 失敗:`tirt-create`(TIRT 底下 CreateChild)、`cycle-time`(ConsumeXml 或它的讀回)、`plc-create`(`<Plc> Project` 底下 CreateChild 621)。`data.stepError` 是那一步的原始錯誤，`data.steps` 是每一步的結果。已建的物件已回滾(`data.rollback[]`;`data.rolledBack = false` 表示有東西沒刪掉，message 會寫 `ROLLBACK INCOMPLETE`;PLC task 刪不掉時 TIRT task 標 `SKIPPED_DEPENDENT`,沒有刪)。IDE_* / PLC_LOGGED_IN 保留原碼，不用這個碼。
+- **下一步**:`rolledBack = true`:排除 `stepError` 的原因後重跑 `Add-TcPlcTask`。`false`:**先刪 PLC task**(`data.rollback` 裡 removed = false、code 不是 `SKIPPED_DEPENDENT` 的 path),再刪 `SKIPPED_DEPENDENT` 的 TIRT task,都用 `Remove-TcTreeItem -Path <path> -ConfirmName <Name> -DryRun $false -AllowNoExport`,再重跑。
+
+### TASK_VERIFY_FAILED / TASK_VERIFY_FAILED_DISK
+
+- **save-verify 之後的回滾**(`TASK_VERIFY_FAILED_DISK` 是這種情況用的 hint key,錯誤碼仍是 `TASK_VERIFY_FAILED`):失敗前專案已存檔，磁碟上的 `.plcproj` 已列出 `<Name>.TcTTO`。回滾刪掉物件後模組再存一次檔，從磁碟讀回 `.plcproj` 確認已沒有 `<Name>.TcTTO`(`data.diskState`:plcproj、tcttoListed、saved、saveError)。存檔失敗或還列著 → `data.rolledBack = false`,hint 改成：先 `Get-TcProjectTree -PlcOnly` 確認 task 已不在，再 `Reset-TcSolution -SaveProjectChanges` 存回磁碟並確認 `.plcproj`。只有單元測試，未實測。`.tsproj` 用 `<Task File=...>` 把 task 存在獨立檔案時，模組從 `.tsproj` 資料夾或 `_Config` 底下找那個檔案讀回(位置規則未實測)。
+- **現象**:`Add-TcPlcTask` 每一步都返回了，但讀回不符(`data.mismatches`:`TaskDef/CycleTime`、`TaskDef/Priority`、`PLC task ItemType`、`PlcTaskDef/LinkedTask`,或物件找不到;`data.step = save-verify`:專案已存檔，但磁碟上的 `.tsproj` 沒有 `<Task><Name><Name></Name>`,field `.tsproj TIRT task`)。已建的物件已回滾，同 `TASK_CREATE_FAILED`。
+- **下一步**:先看 `data.mismatches`(field / expected / actual);要看完整 XML 用 `Get-TcTreeItemXml -Path <data.tirtTaskPath>` / `<data.plcTaskPath>`。`rolledBack = false` 時照 `TASK_CREATE_FAILED` 的順序(先 PLC task 再 TIRT task)刪掉留下的 path,再重跑 `Add-TcPlcTask`。
+
+### PLCopen XML(task 3.3):做法與共同規則
+
+- **做法**:`Export-TcPlcOpen`(MCP `ExportPlcOpen`)與 `Import-TcPlcOpen`(`ImportPlcOpen`)在 `<Plc> Project` 節點上呼叫 `PlcOpenExport(file, selection)` / `PlcOpenImport(file, option, '', $true)`(TE1000 v1.7.0 §5.20 p.105–108,範例 §6.5.4 p.228–229;`PLCIMPORTOPTIONS` §5.46.7 p.161:NONE 0、REPLACE 1、RENAME 2、SKIP 3)。行為依據：實測 2026-10-31 4026 VS2022 XAE 3.1.4026.18(自建 client,`openspec/changes/complete-automation-interface/verification/phase2-probe.md` 3.3);registered tcauto 還沒驗證(task 3.8),4024 沒測過。
+- **selection 寫法**:每個 `-Selection` 元素是一個物件或資料夾，資料夾層級用 `.`(`POUs.FB_A`、`LIB.AxisControl.FB_AxisControl`,含空白的資料夾名稱可以),模組用 `;` 串起來交給 XAE;只給名稱(`FB_A`)XAE 也找得到;不給 selection = 整個 project。用 `^` 時 XAE 回 COMException `0x98510008` "Selection '...' not found!",所以模組先擋(`PLCOPEN_FAILED` reason `invalid-selection`)。
+- **子物件不能單獨匯出**:method / property / action / accessor 單獨選時 XAE 回 ArgumentException "Couldn't create ExportObjects"。模組先用 `LookupTreeItem` / `Resolve-TcPouPath` 找到節點、看 ItemType(608–616、654、655),是子物件就回 `PLCOPEN_FAILED` reason `member-selection`,`data.memberSelection.suggestedSelection` 是所屬物件。PlcOpenExport 一定連子樹一起匯出(FB 含 method、property、action)。interface 的 property(沒有 Get / Set 時)不會被匯出，只有 method。
+- **檔案已存在**:XAE 丟 ArgumentException "File '...' already exists!"(原檔不變)。模組先檢查：沒有 `-Overwrite` 回 `PLCOPEN_FILE_EXISTS`;有 `-Overwrite` 時先把舊檔改名成 `<檔名>.bak`(已存在就 `.bak-2`…,`data.previousFile`),匯出或讀回失敗時把新檔改名成 `<檔名>.failed`、舊檔改回原名(`data.restore`)。
+- **Import 的四種 Option(實測)**:
+
+  | Option | XAE 的行為 | 模組怎麼處理 |
+  |---|---|---|
+  | `None` | 有衝突就丟例外("Creation of object 'X' failed. Reason: Import conflict!"),什麼都沒匯入 | dry-run 的衝突檢查有衝突就回 `PLCOPEN_CONFLICT`,實寫時不呼叫 XAE |
+  | `Skip` | 衝突的物件靜默跳過，不回報 | 匯入後 `data.skipped[]` 列出跳過的物件，並比對它們磁碟檔的 SHA-256(`unchanged`);有檔案變了 → `PLCOPEN_VERIFY_FAILED` reason `skip-changed` |
+  | `Replace` | 整個物件覆蓋：檔案裡沒有的子物件會被刪掉(ITF 原本的 property 被刪) | dry-run 的 `data.willReplace[].deletedChildren` 列出會被刪的直接子物件;實寫前先把會被覆蓋的物件匯出成 PLCopen XML 備份，失敗就不匯入(`PLCOPEN_BACKUP_FAILED`);讀回 `data.replaced[].deletedChildren` |
+  | `Rename` | 匯入的物件加 `_1` 後綴，原物件不變 | dry-run 預告 `<名稱>_1`(該名稱也存在時加 warning:實際名稱沒測過);讀回在新增的物件裡找 `<名稱>_<n>`(`data.renamed`) |
+
+- **衝突怎麼判斷**:檔案用 `Read-TcXmlFile` 解析(不處理 DTD,防 XXE),列出 POU(`types/pous/pou`)、DUT(`types/dataTypes/dataType`)、ITF(`addData/data/Interface`)、GVL(`globalVars`);再走一次 `<Plc> Project` 和所有 PLC 資料夾，名稱相同(不分大小寫)就算衝突。同名物件在別的資料夾時 XAE 算不算衝突沒實測。超過 3000 個節點、或有節點讀不到時檢查不完整(`data.indexComplete = false`,`data.warnings` 會寫);這時 `-Option Replace -DryRun $false` 直接回 `PLCOPEN_BACKUP_FAILED` reason `index-incomplete`,不呼叫 PlcOpenImport(要備份的物件可能沒找齊),dry-run 也會加 warning。
+- **REPLACE 的備份**:**必要**的是一份 PLCopen XML:用 `PlcOpenExport` 把所有會被覆蓋的物件匯出到 `<sln 目錄>\.tcauto-backup\<時間>\plcopen-replace.xml`(`data.backup.xmlPath`)。PlcOpenExport 會連子樹一起匯出，**例外是沒有 Get / Set 的 interface property,它不會被匯出**(實測 2026-10-31)。還原用 `Import-TcPlcOpen -FilePath <data.backup.xmlPath> -Option Replace -DryRun $false`(`data.backup.restore` 就是這行指令),只能還原 XML 裡有的部分。這份檔案沒寫出來、讀不了或少了物件 → `PLCOPEN_BACKUP_FAILED`,不匯入。模組會比對每個物件在專案裡的子物件和 XML 的 members:有子物件不在 XML 裡(`data.backup.diskOnly`,例如 ITF 的 property)時，那個物件的 ProduceXml + 磁碟檔備份(`.TcIO` / `.TcPOU`)就變成**必要**,沒做成 → `PLCOPEN_BACKUP_FAILED` reason `disk-backup-failed`。這些子物件只能從磁碟檔副本或 `.zip` 還原:XML 還原後，把 `data.backup.diskOnly[].diskFileCopy` 複製回 `diskFile` 再 `Reset-TcSolution`,或 `Import-TcTreeItem` 匯回 `.zip`(**都未實測**;`data.backup.restoreNote` 有寫)。**盡力而為**的是其他物件的同一套備份和每個物件的 ExportChild `.zip`(`data.backup.objectBackups`;POU 節點的 ExportChild 未實測),失敗只加 warning。Replace 後會比對磁碟檔前後的 hash(`data.replaced[].diskFileChanged`),沒變就加 warning;匯入後新增的物件裡有和衝突物件同名的(在別的資料夾)會列在 `data.conflictsAdded` 並加 warning。
+- **磁碟與存檔**:匯入當下 XAE 就寫物件檔(`.TcPOU` / `.TcIO`),`.plcproj` 要等專案存檔才寫(實測)。所以讀回成功後模組照 `Add-TcPou` 的做法存檔(`Invoke-TcPlcObjectSave`:DTE `Project.Save`,再從磁碟讀回 `.plcproj`,每個新增物件都要有 `<Compile Include>`,`data.expectedProjectFiles` / `data.projectSaved`)。存檔失敗回它自己的碼(`PROJECT_SAVE_FAILED` / `PROJECT_SAVE_TIMEOUT` / `IDE_MODAL_DIALOG`,`data.projectSave`),BUILD_REQUIRED 照樣記。
+- **BUILD_REQUIRED**:`PlcOpenImport` 一呼叫就記 code-changed(成功、失敗、讀回不符都記);呼叫前擋下的不記。`Export-TcPlcOpen` 不改專案，不記。
+
+### PLCOPEN_FAILED
+
+- **現象**:`data.reason`:`invalid-selection`(selection 元素是空的、用了 `^`、元素裡有 `;`、有空層級)、`member-selection`(指到 method / property / action / accessor,`data.memberSelection`)、`selection-not-found`(XAE 回 `0x98510008`)、`invalid-argument`(XAE 丟 ArgumentException)、`export-failed` / `import-failed`(其他例外，`data.xaeMessage`、`data.hresult`)、`not-absolute` / `invalid-path` / `folder-missing` / `file-missing`(路徑)、`invalid-file` / `no-objects`(匯入檔不是 PLCopen XML 或沒有物件)、`overwrite-move-failed`(舊檔改名失敗)。除了 `import-failed`,都沒有改專案。
+- **下一步**:依 `data.reason` 修正後重跑:selection 每個元素一個物件、用 `.` 分層(`-Selection 'POUs.FB_A','DUTs.ST_B'`);member-selection 改成 `data.memberSelection.suggestedSelection`;selection-not-found 用 `Get-TcProjectTree -PlcOnly` 查名稱;其他看 `data.xaeMessage`,用 `Get-TcIdeModalDialog` 檢查 dialog。
+
+### PLCOPEN_FILE_EXISTS
+
+- **現象**:`Export-TcPlcOpen` 的 `-FilePath` 已存在，沒加 `-Overwrite`;什麼都沒寫(XAE 本來也會拒絕，實測)。
+- **下一步**:換一個 `-FilePath`,或加 `-Overwrite`(舊檔先改名成 `.bak`)。
+
+### PLCOPEN_CONFLICT
+
+- **現象**:`Import-TcPlcOpen -Option None`,檔案裡有物件和專案同名(`data.conflicts`:name、existingPath);dry-run 也回這個碼，實寫時沒有呼叫 XAE。XAE 自己回 "Import conflict!" 時也用這個碼(`data.xaeConflicts`,這時已呼叫 XAE,會記 BUILD_REQUIRED)。
+- **下一步**:依 `data.conflicts` 選 `-Option Skip` / `Rename` / `Replace`,先 `-DryRun $true` 看預告;`Replace` 會刪掉檔案裡沒有的子物件，先看 `data.willReplace[].deletedChildren`。
+
+### PLCOPEN_VERIFY_FAILED
+
+- **現象**:呼叫返回了，但讀回不符。Export:`data.reason` = `file-not-written`(檔案不存在或是空的)、`invalid-file`(不是 PLCopen XML)、`selection-missing`(`data.missingSelections` 的物件 / 資料夾不在檔案裡);有 `-Overwrite` 時舊檔已還原。Import:`data.reason = missing`:`data.missing` 的物件匯入後找不到(Rename 時是找不到 `<名稱>_<n>`),`data.added` 是實際新增的物件;`skip-changed`:`-Option Skip` 但被跳過物件的磁碟檔在匯入期間變了(`data.skipped[].unchanged = false`)。
+- **下一步**:用 `Get-TcProjectTree -PlcOnly` 確認專案現況;Replace 的原物件要還原就執行 `data.backup.restore`(`Import-TcPlcOpen -FilePath <data.backup.xmlPath> -Option Replace -DryRun $false`)。
+
+### PLCOPEN_BACKUP_FAILED
+
+- **現象**:`Import-TcPlcOpen -Option Replace` 實寫前的備份沒做成(`data.reason`:`backup-failed` = solution 路徑不明或 `.tcauto-backup` 寫不進去;`plcopen-backup-failed` = PlcOpenExport 備份失敗、沒寫出來、讀不了或少了物件;`disk-backup-failed` = 物件有 XML 裡沒有的子物件(例如沒有 Get / Set 的 ITF property),但它的磁碟檔備份沒做成;`index-incomplete` = 專案物件索引不完整，要備份的物件可能沒找齊;`data.backupObject` 是要備份的物件),`PlcOpenImport` 沒有呼叫，什麼都沒改。ExportChild `.zip` 失敗不會走到這裡，只是 warning。
+- **下一步**:先 `Connect-TcIde -SolutionPath <sln>`(或 `Open-TcProject`)、確認目錄可寫;`plcopen-backup-failed` 時用 `Export-TcPlcOpen -Selection <物件> -FilePath <新的 .xml>` 試匯出找原因，再重跑;`disk-backup-failed` 先確認物件的 `.TcIO` / `.TcPOU` 在 solution 目錄底下只有一份;`index-incomplete` 用 `Get-TcProjectTree -PlcOnly` 找出讀不到的資料夾;不需要覆蓋時改用 `-Option Rename`。
+
+### Boot project(task 3.2):做法
+
+- **做法**:`New-TcBootProject`(MCP `GenerateBootProject`)在 PLC root `TIPC^<Plc>` 上呼叫 `GenerateBootProject($false)`(TE1000 v1.7.0 §5.17 p.102–103,範例 §6.5.13 p.241)。只在 PLC root 有這個方法，`<Plc> Project` 上沒有(實測 2026-10-31 4026 VS2022 XAE 3.1.4026.18,自建 client,`phase2-probe.md` 3.2)。`bActivate = $true` 沒實測，不提供;要寫到 target 用 `Build-TcProject` 加 `Enable-TcConfig -Force`。
+- **寫了哪些檔(實測)**:只寫專案的 `<tsproj 目錄>\_Boot\<solution platform>\Plc\Port_<adsPort>.app` / `.autostart` / `.cid` / `.crc` / `.occ` / `.ocm` 和 `Port_<adsPort>_boot.tizip`;`%ProgramData%\Beckhoff\TwinCAT\3.1\Boot` 和 UmRT 的 Boot 目錄都沒變。`_Boot` 裡的 `CurrentConfig.*` 是 Build 寫的，不是它。
+- **它會存檔**:記憶體裡尚未存檔的修改會被寫進 `.plcproj` / `.tsproj`(實測);每次呼叫 `data.warnings` 都會寫。
+- **不用先 Build**:它自己編譯。有編譯錯誤時回 COMException E_FAIL(`0x80004005`),訊息沒有資訊，模組接著讀 Error List(和 `Build-TcProject` 同一套分類)。
+- **讀回**:呼叫前後列出 `Port_<port>.*`,`Port_<port>.app` 要存在且修改時間比呼叫前新;`data.bootFiles` 列出路徑、大小、時間、`updated`。目錄同時查 solution platform 和 `.tsproj` 的 project platform(`data.bootDirs`;**兩者不同時 XAE 寫哪一個資料夾未實測**,probe 兩者都是 `TwinCAT OS (x64)`),任一個的 `.app` 變新就算。solution platform、ADS port 或 `.tsproj`(含路徑是空的)推不出來時，改列 solution 目錄底下所有 `_Boot\*\Plc\Port_*`,加 warning;這時至少要有一個 `Port_*.app` 變新(只有 `.autostart` 之類變新不算),ADS port 不明時 `data.bootPorts` 列出變新的 `.app` 的 port。失敗時 Error List 裡沒有 severity 的列放在 `data.unclassified`,訊息也會寫。
+- **BUILD_REQUIRED**:不改。Activate 仍然要走 `Build-TcProject`(完整成功才清掉)和 `Enable-TcConfig`;這個呼叫不能證明 build 完整。
+- **BOOT_PACKAGE_MISMATCH**:這裡只產生本機 `_Boot`,不寫 target,所以不影響 Activate 後 `Enable-TcConfig` 做的比對。
+
+### BOOTPROJECT_FAILED
+
+- **現象**:`GenerateBootProject($false)` 丟例外。`data.reason = generate-failed`:多半是編譯錯誤(XAE 回 E_FAIL,訊息沒資訊，實測),`data.errorItems` 是 Error List 上有 file 或 code 的錯誤列(`codeErrors` / `libraryErrorItems` 分開列，沒有 file 也沒有 code 的舊列在 `staleErrorItems`);`data.xaeMessage` / `data.hresult` 是原始例外。`no-method`:這個節點沒有 `GenerateBootProject`。失敗時專案檔仍可能已被存檔(實測：有編譯錯誤時 `.tsproj` 也被改寫)。
+- **下一步**:依 `data.errorItems` 的 file / line 用 `Get-TcPouCode -PouPath` 讀、`Write-TcPouCode -PouPath` 改，再重跑 `New-TcBootProject`;`errorItems` 是空的就 `Get-TcBuildErrors` 或 `Build-TcProject` 看錯誤。
+
+### BOOTPROJECT_VERIFY_FAILED
+
+- **現象**:`GenerateBootProject` 返回了，但讀回不符。`data.reason = not-updated`:`_Boot\<platform>\Plc\Port_<port>.app` 不存在或沒有比呼叫前新;`boot-dir-unknown`:boot 目錄推不出來(warning 寫原因),solution 目錄底下也找不到變新的 `Port_*` 檔。`data.bootFiles` 是找到的檔案。
+- **下一步**:用 `Get-TcIdeInfo` 確認 `solutionPlatform`,看 `data.bootFiles`;重跑一次，仍沒更新就改用 `Build-TcProject` 加 `Enable-TcConfig -Force`。
+
+### SaveAsLibrary 與 archive(task 3.4):做法
+
+- **Library**:`Save-TcPlcLibrary`(MCP `SaveAsLibrary`)在 `<Plc> Project` 上呼叫 `SaveAsLibrary(path, $false)`(TE1000 v1.7.0 §5.28.1.1 p.123,範例 §6.5.13 p.240),**不安裝**;要安裝用 `Install-TcLibrary -LibraryPath <檔案>`。加密(`SaveAsLibrary2` 的 bEncrypt)不提供：沒有接 software protection / user database 時 XAE 拒絕("No Software-Protection/User-Database is connected ... Cannot save library with encryption!")。`.library` 與 `.compiled-library` 都可以，每次約 5.5–7 s,沒有 dialog(實測 2026-10-31 4026 VS2022 XAE 3.1.4026.18,自建 client,`phase2-probe.md` 3.4)。**會存 .plcproj**:XAE 記憶體裡還沒存的改動(例如用 `Set-TcTreeItemXml` 暫時改的 project info)在呼叫後就出現在磁碟上的 .plcproj,LastWriteTime 是呼叫時刻(registered tcauto 實測 2026-10-31 4026 VS2022、4024 XAE,`verification/phase2-3.8.md` P7;自建 client 那次只看到 `.~u` 變,因為沒有未存的改動)。回傳 `data.projectSaved`(= `data.projectFileWritten`:呼叫前後 `data.projectFile` 的 LastWriteTime 不同 → true,相同 → false,找不到 .plcproj → null)。從沒 build 過的專案會不會跳 dialog 沒測。
+- **Archive**:`Save-TcArchive`(MCP `SaveArchive`)。`-Kind Solution` 用 `DTE.GetObject("TcArchivePersist").SaveAsArchive(path)` 存 `.tnzip`(§5.44 p.156–157、§6.3.7 p.209);`-Kind Configuration` 用 `ITcSysManager9.SaveAsArchive(path)` 存 `.tszip`(§5.1.8 p.49–50、§6.5.13 p.241)。實測:`.tnzip` 含 `.sln`、TwinCAT 專案放在同名資料夾下，並嘗試包含 Scope 等其他專案;`.tszip` 只有 TwinCAT 專案(`.tsproj` 加 PLC 專案與 `_Libraries`),沒有 `.sln`。兩者都打包 **XAE 記憶體裡的狀態**,不是磁碟上的檔案(還沒存進 `.plcproj` 的物件也在 archive 裡),也都不存檔。只做產生，不做載入(載入會換掉目前的 solution)。
+- **回 S_OK 也可能少東西**:實測 `.tnzip` 少了 `A10_Scope`,`SaveAsArchive` 仍回 S_OK,錯誤只出現在 Error List("'TwinCAT Measurement' (...): Error creating Archive -> ...")。所以模組在呼叫前後各讀一次 Error List,以「code + 描述 + 檔案 + 專案」計數比對(同樣的文字多一次也算新的,沒有 severity 的列也一起算),新出現的錯誤列 → `ARCHIVE_INCOMPLETE`。呼叫後 Error List 被截斷(`data.errorListTruncated`)或有沒有 severity 的列(`data.unclassified`)時，無法確認 → `ARCHIVE_UNVERIFIED`;但新出現的 unclassified 列含 "Error creating Archive" 時回 `ARCHIVE_INCOMPLETE`。這個錯誤列是在 `SaveAsArchive` 返回前同步出現、還是之後非同步出現，**未實測**;模組只在呼叫後立刻讀一次。
+- **讀回**:檔案存在、不是空的、修改時間在這次呼叫之後;用 `System.IO.Compression.ZipFile` 開啟,`data.entries` 列出名稱與大小(最多 200 筆，超過時 `data.entriesTruncated = true`、`data.entryCount` 是總數)。
+- **檔案已存在**:三個 API 都丟 ArgumentException(實測),模組先擋(`LIBRARY_SAVE_FILE_EXISTS` / `ARCHIVE_FILE_EXISTS`);`-Overwrite` 先把舊檔改名成 `<檔名>.bak`,失敗時新檔改名成 `<檔名>.failed`、舊檔改回原名(`data.restore`)。
+- **BUILD_REQUIRED**:兩者都不改專案，不記。
+
+### LIBRARY_SAVE_FILE_EXISTS
+
+- **現象**:`Save-TcPlcLibrary` 的 `-FilePath` 已存在，沒加 `-Overwrite`;什麼都沒寫(XAE 本來也會拒絕，實測)。
+- **下一步**:換一個 `-FilePath`,或加 `-Overwrite`。
+
+### LIBRARY_SAVE_FAILED
+
+- **現象**:`data.reason`:`extension`(不是 `.library` / `.compiled-library`)、`not-absolute` / `invalid-path` / `folder-missing`、`overwrite-move-failed`、`save-failed`(XAE 丟例外，`data.xaeMessage` / `data.hresult`)、`not-written`(返回了但檔案不存在、是空的或不是這次寫的)。有 `-Overwrite` 時舊檔已還原(`data.restore`)。
+- **下一步**:依 `data.reason` 修正後重跑 `Save-TcPlcLibrary`;`save-failed` 先用 `Get-TcIdeModalDialog` 檢查 dialog。
+
+### ARCHIVE_FILE_EXISTS
+
+- **現象**:`Save-TcArchive` 的 `-FilePath` 已存在，沒加 `-Overwrite`;什麼都沒寫(XAE 本來也會拒絕 "Archive file already exists!",實測)。
+- **下一步**:換一個 `-FilePath`,或加 `-Overwrite`。
+
+### ARCHIVE_FAILED
+
+- **現象**:`data.reason`:`extension`(`-Kind Solution` 要 `.tnzip`、`Configuration` 要 `.tszip`)、`not-absolute` / `invalid-path` / `folder-missing`、`overwrite-move-failed`、`no-archive-object`(`DTE.GetObject('TcArchivePersist')` 沒回東西)、`save-failed`(XAE 丟例外)、`not-written`、`not-a-zip`(寫出的檔案打不開)。有 `-Overwrite` 時舊檔已還原。
+- **下一步**:依 `data.reason` 修正後重跑 `Save-TcArchive`。
+
+### ARCHIVE_INCOMPLETE
+
+- **現象**:`SaveAsArchive` 回 S_OK、檔案也寫出來了，但 Error List 在呼叫期間多了錯誤列(`data.errorItems`;實測是 Scope 專案 "Error creating Archive")。檔案**保留**(`data.filePath`、`data.entries`),`data.warnings` 寫明不完整。呼叫前的 Error List 讀不到時，只有內容含 "Error creating Archive" 的列會算，舊的同樣錯誤也會被算進來(warning 會寫)。
+- **下一步**:看 `data.errorItems` 是哪個專案;只要 TwinCAT 專案就改用 `-Kind Configuration`(`.tszip`);要完整 solution 就先在 XAE 修好或移除那個專案，再加 `-Overwrite` 重跑。
+
+### ARCHIVE_UNVERIFIED
+
+- **現象**:archive 寫出來了(檔案保留),但呼叫後 Error List 讀不到、被截斷(`data.errorListTruncated`),或有沒有 severity 的列(`data.unclassified`),無法確認有沒有專案沒被打包。
+- **下一步**:確認 XAE 的 Error List 視窗可見，用 `Get-TcBuildErrors` 讀，找 "Error creating Archive" 的列;沒有就可以用這個檔案。
+
+### PROJECT_SAVE_FAILED
+
+- **現象**:`Add-TcPou` / `Add-TcDut` / `Add-TcGvl` / `Add-TcLibrary` 建好物件後存專案檔失敗,或存完從磁碟讀回的 .plcproj 沒有新的 `<Compile Include>`(含相對路徑,如 `POUs\FB_X.TcPOU`)/ library reference;`data.objectPath`、`createdInMemory = true`、`savedToDisk = false`。找不到該 PLC 的 .plcproj(例如獨立專案檔 .xti,未驗證)時也回此碼,hint 改成請使用者手動存檔。`Reset-TcSolution -SaveProjectChanges` 步驟 (1b) 比對或存檔失敗時也回此碼,solution 沒有關。
+- **為什麼(#76)**:`CreateChild` 只改 XAE 記憶體裡的 .plcproj,不存就關 solution(`Reset-TcSolution -DiscardProjectChanges`、`Disconnect-TcIde -Quit`)物件會消失,所以讀回不到不能回 success。存檔用 DTE `Project.Save()`(見「磁碟改檔的正確做法」的比較表)。
+- **下一步**:不要 `-DiscardProjectChanges`。(1) `Get-TcIdeModalDialog` 看有沒有 dialog,確認 .plcproj / .tsproj 不是唯讀 / 被鎖,再 `Reset-TcSolution -SaveProjectChanges`(只存專案檔並讀回;磁碟也被改過時會拒絕)。(2) 仍失敗:請使用者在 XAE 手動存該 PLC 專案;或 `Build-TcProject`,但它會一併存 editor buffer(可能蓋掉磁碟上的 .TcPOU 改動)。Build 會存 .plcproj 是實測 2026-10-28 的觀察(4026 VisualStudio.DTE.17.0:該副本 .plcproj 的最後寫入時間 = 第一次 Build,見 [#76](https://github.com/Lance0901/AI-TwinCAT-Skill/issues/76)),不是官方說明。最後 `Get-TcProjectTree -PlcOnly` 確認物件還在。
+
+### PROJECT_SAVE_TIMEOUT
+
+- **現象**:`Add-*` 或 `Reset-TcSolution -SaveProjectChanges` 呼叫的 DTE `Project.Save()` 在期限內沒返回(`Add-*` 60 s);模組已放棄等待(呼叫放在另一個 STA runspace,和 `ACTIVATE_TIMEOUT` 同一種做法,CODING_STANDARDS.md 規則 1),XAE 內部可能仍在存。`data.saveDiagnostics`:`dialog`(標題 / 內文)、`ideAlive`、`ideResponding`、`readOnlyFiles`(.tsproj / .plcproj 有唯讀屬性者)、`elapsedSec`。
+- **唯讀 .plcproj**:XAE 遇到唯讀 .plcproj 時會跳 dialog、逾時還是直接回錯,**未實測**(本輪真機沒有跑這一步);模組的處理不依賴它:跳 dialog → `IDE_MODAL_DIALOG` 或逾時時 `data.saveDiagnostics.dialog`,回錯 → `PROJECT_SAVE_FAILED`,存了但讀回沒有 → `PROJECT_SAVE_FAILED`。
+- **下一步**:`dialog` 有值 → `Get-TcIdeModalDialog` 看內容並處理(模組不會替你按);`readOnlyFiles` 有值 → 解除唯讀後 `Reset-TcSolution -SaveProjectChanges`;`ideResponding = false` → XAE 卡死,`Disconnect-TcIde -Quit -Kill`(只限本 session 啟動的)後重新 `Connect-TcIde`,未存的新物件會遺失。
+
+### PROJECT_UNSAVED_CHANGES
+
+- **現象**:`Reset-TcSolution` 沒有存也沒有關 solution:某個 PLC 在 XAE 裡有、磁碟 .plcproj 沒列的物件(`data.projectCheck.plcs[].missingOnDisk`)。只有 `extraOnDisk`(.plcproj 有、XAE 沒有)**不擋**:重開本來就載入磁碟版本,XAE 不會掉東西,只記在 `data.projectCheck`。帶 `-SaveProjectChanges` 時,若磁碟有被改過的跡象也回此碼,`data.saveRefused` 列出原因(`plc = '*'` 表示不屬於單一 PLC):步驟 (1) 處理過 reload 提示、`missingOnDisk` 的物件檔在它的相對路徑上不存在;以及因為 `Project.Save()` 會寫整個 .tsproj 與其下**所有** .plcproj,與要存的 PLC 共用同一個 .tsproj 的任何 PLC(.tsproj 不明的也算)`checked = false`、`complete = false` 或 `extraOnDisk` 非空。
+- **已知限制**:比對只走 PLC 資料夾(ItemType 601)往下;不是 601 的容器節點底下的物件不會被列入,這類物件的差異偵測不到。
+- **為什麼(#76)**:「XAE 建了沒存」和「有人在磁碟上刪了」看起來一樣;自動存檔會把磁碟上的改動蓋回去(不可逆),直接關掉會丟掉 XAE 的物件,模組不替你選。
+- **下一步**:(1) 保留 XAE 版本 → `Reset-TcSolution -SaveProjectChanges`(MCP `ResetSolution SaveProjectChanges=true`);(2) 以磁碟為準 → `Reset-TcSolution -DiscardProjectChanges`;(3) 兩邊都要 → 先在磁碟上補回需要的檔案 / `<Compile Include>`,再走 (1) 或 (2)。不要用 `Build-TcProject` 解:Build 也會存 editor buffer,可能蓋掉磁碟上的 .TcPOU 改動。
+
 ### PROJECT_OPEN_FAILED
 
 - **為什麼**:`Open-TcProject` / `Connect-TcIde -SolutionPath` 開 .sln 失敗。路徑錯、檔案損壞、或連到的 IDE 沒有 TwinCAT 整合(例如抓到沒裝 TwinCAT 的 VS)。
-- **下一步**:確認路徑;指定 `-ProgId` 對應正確的 IDE(見環境矩陣)。
+- **下一步**:確認路徑;指定 `-ProgId` 對應正確的 IDE(見環境矩陣)。開著這個 .sln 的 IDE 被 modal 擋住時現在回 `IDE_MODAL_DIALOG` / `IDE_BUSY`,不再是這個碼(#29,見「IDE_MODAL_DIALOG」)。
 
 ### POU_NOT_FOUND
 
 - **現象**:`Get-TcPouCode` / `Write-TcPouCode` 回 `POU_NOT_FOUND`。(`PLC_PROJECT_NOT_FOUND` 是 TIPC 下找不到 `<Plc> Project` 節點,處理方式相同。)
-- **為什麼**:4024 與 4026 的 PLC 樹格式相同:`TIPC^<Plc>^<Plc> Project^POUs^<name>`(DUT 在 `^DUTs^`、GVL 在 `^GVLs^`)。不給 `-PouPath` 時依序試 `<Plc> Project^POUs^<name>`、`<Plc> Project^<name>`,最後遞迴走 project 子樹(深度 4)比對名稱;給了 `-PouPath` 但找不到也會改用名稱自動找。都沒命中才回此碼。
+- **為什麼**:4024 與 4026 的 PLC 樹格式相同:`TIPC^<Plc>^<Plc> Project^POUs^<name>`(DUT 在 `^DUTs^`、GVL 在 `^GVLs^`)。不給 `-PouPath` 時依序試 `<Plc> Project^POUs^<name>`、`<Plc> Project^<name>`,最後遞迴走 project 子樹(深度 4)比對名稱;給了 `-PouPath` 但找不到也會改用名稱自動找。都沒命中才回此碼。子物件(task 3.6):`-PouPath <POU path>^<member>`、accessor `^<property>^Get`;`-PouName` 也接受 `FB_X.M_Run`、`FB_X.P_Value.Get`(先照原字串找，找不到才把 `.` 換成 `^`,因為資料夾名稱可能有 `.`;`-PouPath` 只轉最後一段)。走樹時命中多個(例如兩個 FB 都有 `M_Run`)回 `POU_AMBIGUOUS`,不再靜默取第一個(實測 2026-10-31 4026 VS2022 自建 client 確認舊行為會取第一個)。
 - **下一步**:`error.message` 列出試過的路徑(`data.tried[]`),`error.hint` 說明格式並列出 `<Plc> Project` 第一層子節點(例如 `POUs, DUTs, GVLs, VISUs`,另見 `data.projectChildren[]`)。用 `Get-TcProjectTree -PlcOnly` 查節點 `path` 後給 `-PouPath`。與 `POU_READ_FAILED` / `POU_WRITE_FAILED` 不同:後兩者只在 COM 例外(例如讀 DeclarationText 失敗)時回,代表 POU 找到了但存取失敗。
+- **DUT / GVL 的讀寫語意**(#22):`Get-TcPouCode` 回 `data.objectKind`(POU / DUT / GVL / ITF / METHOD / ACTION / PROPERTY …,由樹節點的 `ItemType` 判斷,數值見 [InfoSys「ITcSmTreeItem Item Types」](https://infosys.beckhoff.com/content/1033/tcautomationinterface/12425810699.html);PLC 物件的 `ItemSubType` 一律是 0,`ItemSubTypeName` 是 `TREEITEMTYPE_*` 名稱,實測 2026-10-25 4024 / 4026)、`data.language`(`ITcSmTreeItem.Language`:ST 1 / FBD 4 / LD 6 …,DUT / GVL / ITF 為 null,實測同上)、`data.hasImplementation`、`data.implementationReadable`。`hasImplementation` 實測過的(2026-10-25,讀 `ImplementationText`):有實作段 = POU 602 / 603 / 604(4024、4026)、action 608(4024、4026)、method 609(4026,空的 ST 本體讀回 `''`);沒有 = DUT 605 / 606(4024、4026)、union 607 / alias 623(4026)、GVL 615、interface 618(4024、4026)、interface method 610(4026)、property 611(4024、4026,`CreateChild 611` 不會建 Get / Set 子項)。interface property 612、property get / set 613 / 614、transition 616 未實測:`hasImplementation` 先當未知,讀 `ImplementationText` 決定(和未知 ItemType 一樣)。沒有實作段時 `implementation=null`、`implementationReadable=null`,整份原始碼在 `declaration`。有實作段卻讀回 null 時 `implementationReadable=false`,沒有實作段時 `implementationReadable=null`。屬性讀取失敗會以 null / `implementationReadable=false` 呈現:Windows PowerShell 對丟例外的 getter 回 `$null`(實測 2026-10-25,PS 5.1.26100,.NET property;COM adapter 未驗)。declaration 讀回 null 回 `POU_READ_FAILED`(action 608 例外,它本來就沒有 declaration,實測 2026-10-25 4024 / 4026;未實測的 transition 616 也放行);LD / FBD 的 `implementation` 是 XAE 的 XML(`<NWL><XmlArchive>…`),不是 ST 文字(實測 2026-10-25 4024 / 4026)。COM 呼叫本身丟例外回 `POU_READ_FAILED`。`Write-TcPouCode` 對沒有實作段的物件給 `-Implementation` 回 `INVALID_PARAMS`、什麼都不寫(ItemType 未知時先讀 `ImplementationText`,null 就同樣擋下),只給 `-Declaration`(完整的 `TYPE ... END_TYPE` / `VAR_GLOBAL ... END_VAR`);property 的 hint 指向 `<path>^Get` / `^Set`。
 
-### POU_CREATE_FAILED
+### POU_READ_FAILED
 
-- **為什麼**:`Add-TcPou` 的 `CreateChild` 失敗。HRESULT `0x98510001` 表示 .plcproj 的 `<Compile Include>` 列了某個檔案,但磁碟上沒有(通常是手動刪檔、或 git 沒追蹤到)。
-- **下一步**:從 .plcproj 移除缺檔的項目或補回檔案,重開 solution 後再 `Add-TcPou`。
+- **現象**:`Get-TcPouCode` 找到了物件,但讀不出內容:COM 呼叫丟例外,或 `DeclarationText` 讀回 null。實測過的類型(POU、DUT、GVL、ITF、method、ITF method、property)都有 declaration;action 608 沒有(實測 2026-10-25),612-616 未實測,其中 transition 616 比照 action 放行,不回此碼。和 `POU_NOT_FOUND` 不同,物件存在。
+- **下一步**:`Get-TcIdeModalDialog` 看 XAE 有沒有 dialog;沒有就重試 `Get-TcPouCode -PouPath <path>`,仍失敗就 `Reset-TcSolution` 後再讀。
+
+### POU_CREATE_FAILED / DUT_CREATE_FAILED / GVL_CREATE_FAILED
+
+- **現象**:`Add-TcPou` / `Add-TcDut` / `Add-TcGvl` 回失敗(`Add-TcInterface` 也回 `POU_CREATE_FAILED`,步驟相同;interface 是 CreateChild 618,vInfo `$null` 或 `-Extends` 字串，陣列會被 XAE 拒絕，實測 2026-10-31 4026 VS2022 自建 client)。`error.message` 在 `Failed to add ...:` 後標出失敗步驟:`exists:`(目標 PLC project 裡已有同名的頂層物件,訊息帶它的 path;什麼都沒建)、`lookup:`(`CreateChild` 回來了但目標路徑讀不到)、`kind:`(新物件的 ItemType 不對)、`language:`(POU 讀回的語言不是 ST)、`declare:`(寫入 / 讀回 declaration 失敗或內容不同;Function 讀回的 header 沒有 `: <ReturnType>`)。從 `lookup` 起物件已經建立、留在樹上,訊息會說明;沒標步驟就是 `CreateChild` 本身的 XAE 訊息。IDE 有 modal dialog 時不呼叫 `CreateChild`,直接回 `IDE_MODAL_DIALOG`(同 `Build-TcProject`)。
+- **怎麼建**:`ITcSmTreeItem::CreateChild(name, subType, '', vInfo)`,父節點是 PLC folder(`TIPC^<Plc>^<Plc> Project^POUs` / `^DUTs` / `^GVLs`,4024 與 4026 相同)。subType 用 [InfoSys「ITcSmTreeItem Item Types」](https://infosys.beckhoff.com/content/1033/tcautomationinterface/12425810699.html) 頁的 ItemType 值:Program 602、Function 603、Function block 604、DUT enum 605 / struct 606 / union 607 / alias 623、GVL 615;[InfoSys `ITcSmTreeItem::CreateChild`](https://infosys.beckhoff.com/content/1033/tcautomationinterface/12425844363.html) 頁確認 603 / 604 也是 CreateChild 的 sub type,其餘實測(2026-10-25,4024 / 4026)。vInfo 依 CreateChild 頁:FB = IEC 語言整數,Function = string[2] {語言, 回傳型別};Program 也吃同一個整數(實測 2026-10-25,4024 / 4026)。`IECLANGUAGE_ST` = 1(TCatSysManagerLib 3.4.0.0 interop 的 `IECLANGUAGETYPES`,reflection 讀出,2026-10-25;6 是 LD)。DUT / GVL 不帶 vInfo 建立,再寫 `DeclarationText` 並讀回比對;alias 例外,vInfo 要給基底型別。成功只在讀回新物件(ItemType 相符、POU 語言是 ST、Function header 含回傳型別、DUT / GVL declaration 相符)之後才回。
+- **同名檢查(`exists`)**:目標路徑本身,加上目標所在的 `<Plc> Project`(父路徑中第一個「等於前一段 + ` Project`」的段,所以 PLC 名稱本身以 ` Project` 結尾也對;多 PLC 的 solution 只查自己那個 PLC)裡所有 PLC folder(ItemType 601,含巢狀)的直接子項。父路徑不在 `<Plc> Project` 底下時只查目標路徑,`data.duplicateCheckScope = folder`,`data.duplicateCheckNote` 說明原因。只有頂層物件算衝突:POU 602 / 603 / 604、DUT 605 / 606 / 607 / 623、GVL 615、ITF 618;method、action、property、accessor 與資料夾同名不算,也不往 POU 底下走。名稱比對不分大小寫,所有命中都列在訊息裡。讀不到的節點計入 `data.duplicateCheckSkippedNodes`(對它不擋,fail-open);RPC busy(0x80010001 / 0x8001010A)與 IDE_* 不算讀不到,會整段重試(`Invoke-TcComRetry`),仍失敗回 `IDE_BUSY` 等。節點超過 3000 個就停止走樹:已找到的同名仍會擋下(`exists`),其餘部分沒查,`data.duplicateCheckScope = folder`(正常是 `project`)、`data.duplicateCheckNote` 說明,另有 PowerShell warning。耗時(實測 2026-10-25,target 127.0.0.1.1.1):TwinCAT_Festo 4024 複本 47 個節點,第一次 587 ms、之後 84 / 150 ms;RobustDemo 4026 複本 63 個節點,446 / 68 / 61 ms(第一次含 COM 暖機)。約 1-1.5 ms 一個節點,3000 個約 3-5 s。
+- **#17 之前為什麼失敗**(實測 2026-10-25,4024 TcXaeShell.DTE.15.0;修正後的呼叫在 4026 VisualStudio.DTE.17.0 也驗過):HRESULT 都是 `0x80004005`(E_FAIL),原因在訊息裡。POU:vInfo 傳了 `<Declaration><![CDATA[...]]>` 字串,XAE 把它當語言名稱解析,回「Requested value '<Declaration>...' was not found.」;而且 Program / FB 的 subType 對調(604 = FB,602 = Program)。DUT:用了 610-613,那是 interface method / property,回「Creating the child type 'TREEITEMTYPE_PLCITFMETH' is not possible on parent node type 'TREEITEMTYPE_PLCFOLDER' (SubType mismatch)」。GVL:615 正確所以「成功」,但字串 vInfo 被原樣當成 declaration,`<Declaration><![CDATA[` 外殼留在 GVL 原始碼裡,Build 才會壞。alias 不給 vInfo 回「Base class not specified! Parameter name: baseClass」。
+- **下一步**:`exists` → 換 `-Name`,或用 `Write-TcPouCode -PouPath <訊息裡的 path>` 改既有的。「not possible on parent node type」→ 父節點不是 PLC folder,`Get-TcProjectTree -PlcOnly` 查 `<Plc> Project^POUs` 的 path 後給 `Add-TcPou -PlcProjectPath`。`0x98510001` → .plcproj 的 `<Compile Include>` 列了磁碟上沒有的檔案,從 .plcproj 移除或補回檔案,`Reset-TcSolution` 後再試。`lookup` → 物件可能建在別的路徑,`Get-TcProjectTree -PlcOnly` 找到後用 `Write-TcPouCode` 修正或在 XAE 刪掉。`kind` / `language` / `declare` → 物件已建立、留在樹上:用 `Get-TcPouCode -PouPath <path>` 看內容,以 `Write-TcPouCode -PouPath <path>` 修正,或在 XAE 刪掉後再 Add(同名會被 `exists` 擋下)。`IDE_MODAL_DIALOG` → 先處理 dialog(`Get-TcIdeModalDialog`),什麼都沒建。
+- **驗證**:`mcp-server/scripts/pou-client.mjs` 經 MCP server 跑 Add* / GetPouCode / WritePouCode / BuildProject(含一次注入未宣告識別字、預期 `BUILD_FAILED` 的對照)。2026-10-25 在全新 4024 專案(Standard PLC Template,TcVersion 3.1.4024.71)與 4026 RobustDemo 複本都全數通過(最後一輪 26/26,含同名跨資料夾的 `exists` 檢查;target 設為 127.0.0.1.1.1,沒有 Activate)。TwinCAT_Festo(4024)複本缺 library 時 PLC 程式碼不會被編譯,Build 仍回 success,不能拿來驗證(#45)。
+
+### POU_AMBIGUOUS
+
+- **現象**(task 3.6):`Get-TcPouCode` / `Write-TcPouCode` / `Add-TcPouMember` 只給名稱，走 `<Plc> Project` 子樹時有多個物件同名(兩個 FB 都有 `M_Run`、兩個 property 都有 `Get`),回 `POU_AMBIGUOUS`,`data.candidates` 列出每個的完整路徑，什麼都沒讀 / 沒改。以前靜默回第一個(實測 2026-10-31 4026 VS2022 自建 client,`openspec/changes/complete-automation-interface/verification/phase2-probe.md` 3.6)。同名的 task reference(ItemType 650,`PlcTask^<POU>`)或資料夾不算第二個候選;ItemType 讀不到的命中仍算候選。名稱有 `.` 時，走樹之前先直接試 `<Plc> Project^POUs^<前半>^<後半>` 和 `<Plc> Project^<前半>^<後半>`。已知限制：命中的項目不再往下找，所以資料夾和它底下的物件同名時只會回傳資料夾。`<Plc> Project^POUs^<name>`、`<Plc> Project^<name>` 直接命中時不走樹，不會回此碼。
+- **下一步**:從 `data.candidates` 選一個當 `-PouPath`(`Add-TcPouMember` 是 `-ParentPath`),或寫 `FB_X.M_Run`(前半段本身同名多個時，只有一個候選底下有這個子物件就用它，否則仍回此碼)。
+
+### POU_MEMBER_INVALID / POU_MEMBER_EXISTS / POU_MEMBER_CREATE_FAILED
+
+- **怎麼建**(task 3.6):`Add-TcPouMember` 在父節點呼叫 `ITcSmTreeItem::CreateChild(name, subType, '', vInfo)`。subType 依 TE1000 v1.7.0 §6.5.5(p.229-231)與 enum §5.46.22:PROGRAM / FB 底下 Method 609、Property 611、Action 608;INTERFACE 底下 Method 610、Property 612;property 底下 Get 613、Set 614。vInfo 一律 `string[]`,第 0 個是 IEC language(`IECLANGUAGETYPES` ST 1、IL 2、SFC 3、FBD 4、CFC 5、LD 6,§5.46.5):Method `{lang, returnType, access}`、Property `{lang, type, access}`、Get / Set `{lang, access}`、Action `{lang}`;610 / 612 只給回傳型別(名稱放進陣列會被接成回傳型別，語法錯)。手冊 §6.5.5 範例的 `{name, returnType}` 會回「Language type not supported!」(以上 vInfo 全部實測 2026-10-31 4026 VS2022 XAE 3.1.4026.18,自建 client,`verification/phase2-probe.md` 3.6)。沒有回傳型別的 method 用 vInfo `$null`(實測：宣告 `METHOD M_Null`,沒有 language / access),所以這時只接受 Access PUBLIC + Language ST。Property 不會自動建 Get / Set(實測 2026-10-25、2026-10-31),要另外用 `-Kind Get` / `-Kind Set`。子物件建立時 XAE 當下就寫父物件的 `.TcPOU` / `.TcIO`,`.plcproj` 不變(實測 2026-10-31),所以不存專案檔。
+- **POU_MEMBER_INVALID**:參數或父節點不合法，什麼都沒建(`data.reason`):`name`(不是 IEC 識別字;Get / Set 的名稱固定)、`access`(不是 PUBLIC / PRIVATE / PROTECTED / INTERNAL:XAE 收到其他值會**靜默當成 PUBLIC**,實測 2026-10-31,所以模組先擋;interface 成員和 action 不吃 access)、`language`、`return-type`(Property 必填,Action / Get / Set 不能給)、`parent-kind`(Method / Property / Action 的父節點要是 PROGRAM 或 FB,Method / Property 也可以是 INTERFACE;Get / Set 的父節點要是 property;interface 沒有 action)。
+- **POU_MEMBER_EXISTS**:父節點底下已經有同名子物件(不分大小寫,`data.existingPath`),什麼都沒建。XAE 自己的錯誤是「An object with the name '...' already exists within the corresponding namespace」,重複建 Get 則是「... (SubType mismatch)」,看不出是重複(實測 2026-10-31),所以模組先查。名稱和 FB 內其他子物件不同就能建。
+- **POU_MEMBER_CREATE_FAILED**:CreateChild 被 XAE 拒絕(沒標步驟，什麼都沒建，不記 `BUILD_REQUIRED`),或之後的讀回失敗:`lookup`(找不到新路徑)、`kind`(ItemType 不是 subType)、`language`(method / action 讀回的語言不同)、`declare`(宣告讀回沒有名稱 / access / 型別;action 沒有宣告，不讀)。從 `lookup` 起子物件已建立、留在樹上，記 `BUILD_REQUIRED` code-changed。
+- **下一步**:`POU_MEMBER_INVALID` 照 `error.hint` 改參數重跑;`POU_MEMBER_EXISTS` 換 `-Name` 或 `Write-TcPouCode -PouPath <data.existingPath>`;`POU_MEMBER_CREATE_FAILED` 用 `Get-TcPouCode -PouPath <path>` 看內容，以 `Write-TcPouCode` 修正或在 XAE 刪除後再 `Add-TcPouMember`。
+
+### POU_MEMBER_UNSUPPORTED
+
+- **現象**(task 3.6):模組刻意不碰的物件，什麼都沒建 / 讀 / 寫。`data.reason`:
+  - `itf-property-accessor`:interface property 的 Get / Set(ItemType 654 / 655)。`Add-TcPouMember` 不建立,`Get-TcPouCode` / `Write-TcPouCode` 只讀 ItemType 就回此碼。原因：在 ITF property 底下 `CreateChild('Get', 654, '', $null)` 成功後，讀它的 `DeclarationText` 讓 VS2022 crash 兩次(卡約 48 s 後 RPC `0x800706BA`;事件檢視器 Application 1000:`devenv.exe 17.14.36811.4`,faulting module `KERNELBASE.dll 10.0.26100.9711`,exception code `0xe06d7363`,offset `0x00000000000c408a`)。`ChildCount`、`LookupTreeItem`、`ItemType`、`ProduceXml` 正常。實測 2026-10-31 4026 VS2022 自建 client,細節見 `openspec/changes/complete-automation-interface/verification/phase2-probe.md`。655 沒測到;64-bit XAE Shell、4024 是否一樣未知。
+  - `method-no-return-type`:沒有 `-ReturnType` 的 method 只實測過 vInfo `$null`(Access PUBLIC、Language ST),`{lang, '', access}` 沒測。這時 vInfo 不帶 language,讀回的語言只回報在 `data.language`,不比對。
+  - `accessor-not-measured`:Get / Set 只實測過 vInfo `{'1', 'PUBLIC'}`(實測 2026-10-31 4026 VS2022 自建 client),其他 access 或 language 在 CreateChild 之前就擋。
+  - 走樹解析名稱時，命中的項目先讀 ItemType,是 654 / 655 就用「父路徑 + `^Name`」當路徑，不讀它的 `PathName`(`Resolve-TcPouPath`)。
+- **下一步**:interface property 的 accessor 改在實作該 interface 的 FB 裡建(`Add-TcPouMember -ParentPath <FB path>^<property> -Kind Get`)並讀寫 `<FB path>^<property>^Get`;method 給 `-ReturnType`,或拿掉 `-Access` / `-Language`;accessor 拿掉 `-Access` / `-Language`,之後需要再用 `Write-TcPouCode` 改。
+
+### POU_WRITE_FAILED
+
+- **現象**:`Write-TcPouCode` 沒寫成。`data.reason`:
+  - `empty-not-supported`:`-Declaration ''`(或只有空白)。清空 declaration 沒有實測過，什麼都不寫。以前 `-Implementation ''` / `-Declaration ''` 都回 success、`updated=[]`,實際什麼都沒寫(實測 2026-10-31 4026 VS2022 自建 client)。
+  - `empty-not-applied`:`-Implementation ''` 會真的寫入 `ImplementationText = ''` 並讀回(實測 2026-10-31 4026 VS2022 自建 client:COM `ImplementationText = ''` 讀回空字串),讀回不是空的才回此碼(記 `BUILD_REQUIRED`,因為已經呼叫過 setter)。成功時 `data.cleared = true`。
+  - `itemtype-unreadable`:讀不到目標的 ItemType,無法排除它是 interface property 的 accessor(654 / 655),所以什麼都不寫(fail-closed)。`Get-TcPouCode` 同樣情況回 `POU_READ_FAILED`、同一個 reason。
+  - 沒有 reason:setter 的 COM 例外(檔案唯讀、物件保護、非 ST 物件寫 `ImplementationText` 等，TE1000 §5.29)。setter 已經呼叫過，edit buffer 可能已改，所以照 #65 保守記 `BUILD_REQUIRED`(`[write failed]`,前一段已寫入時 `[declaration+write failed]`)。在呼叫 setter 之前就擋下的(`INVALID_PARAMS`、空的 `-Declaration`、`POU_AMBIGUOUS` 等)不記。
+- **下一步**:給完整的 declaration,或不給 `-Declaration`;`Get-TcPouCode -PouPath <path>` 確認內容;COM 例外先 `Get-TcIdeModalDialog` 看 XAE 有沒有 dialog 再重試。action 沒有 declaration(給 `-Declaration` 回 `INVALID_PARAMS`)。
+
+### PLC_LOGGED_IN
+
+- **現象**:`Add-TcPou` / `Add-TcDut` / `Add-TcGvl`(`Add-TcInterface` / `Add-TcPouMember` 走同一個 `CreateChild`,同樣處理，未在真機測)時 PLC 還在 login(online)中,XAE 的 `CreateChild` 回「Cannot add an object because it affects a device you are currently logged into」,什麼都沒建立(實測 2026-10-29,4026 XAE in VS2022,`Add-TcGvl` 接在 `Enable-TcConfig -Force` 之後;`tests/Integration/logs/phase0-1.7-results.md` 發現 4。`Add-TcPou` / `Add-TcDut` 走同一個 `CreateChild`,同樣處理，未在真機測)。以前回 `GVL_CREATE_FAILED`,hint 沒提 login,還記了 `BUILD_REQUIRED`。`Enable-TcConfig -Force` 與 `Invoke-TcTestCycle` 結束時都保持 login,所以 lifecycle 之後直接 Add 很常遇到。`Add-TcLibrary` 在 login 中可以成功。
+- **判斷**:`New-TcPlcObject` 以英文關鍵字比對 `CreateChild` 的錯誤訊息(`affects a device you are currently logged in`,或 `cannot add an object ... logged in`);在地化的 XAE 若用別的字句，仍回 `*_CREATE_FAILED`。`CreateChild` 本身回錯誤(不是 IDE_BUSY / IDE_CRASHED / IDE_MODAL_DIALOG / IDE_TIMEOUT)時 XAE 已拒絕、沒有建立物件，所以不記 `BUILD_REQUIRED`(沒有 `data.buildRequired`)。
+- **下一步**:先 `Exit-TcPlcOnline`(MCP `PlcLogout`)再重跑同一個 `Add-*`;加完 `Build-TcProject`,再 `Enable-TcConfig -Force` 或 `Enter-TcPlcOnline` 下載。
+
+### MEMBER_ORDER_MISMATCH
+
+- **現象**(#47):`Add-TcDut`(Struct / Union / Enum)或 `Add-TcGvl` 建立物件並存檔後,讀回 XAE 的 declaration、解析出的成員順序(`data.actualOrder`)與輸入順序(`data.expectedOrder`)不同。物件已經在樹上、也存進 .plcproj,並記成 `code-changed`(`BUILD_REQUIRED`)。成功時 `data.memberOrder` 是讀回的順序。
+- **為什麼要檢查**:#47 之前成員參數是 `[hashtable]`,PowerShell hashtable 的列舉順序是雜湊順序,STRUCT / GVL / ENUM 成員順序與輸入不同卻回 success(實測 2026-10-28,4026 VS2022 + 本機 UmRT,registered tcauto)。STRUCT 成員順序決定記憶體配置。
+- **輸入格式**:成員一律有序:MCP 用陣列 `Fields` / `Variables` = `[{"name":"bStart","type":"BOOL","init":"TRUE","comment":"..."}, ...]`,Enum 為 `[{"name":"eIdle","value":0}, ...]`;PowerShell 另可用 `[ordered]@{ bStart = 'BOOL' }`。一般 `[hashtable]` 超過一個成員 → `INVALID_PARAMS`(不猜順序,什麼都沒建);只有一個成員的 hashtable 可接受。舊的 MCP object 格式(`{"bStart":"BOOL",...}`)已移除,JSON schema 驗證直接回 `INVALID_PARAMS`(JS 的 object key 順序對整數型 key 也不保證)。
+- **下一步**:`Write-TcPouCode -PouPath <data.path> -Declaration <正確順序>` 改寫,`Get-TcPouCode` 確認,再 `Build-TcProject`。
+
+### SOLUTION_ALREADY_OPEN
+
+- **現象**(#70):`New-TcProject` 發現 IDE 已開著 solution(`DTE.Solution.IsOpen` 或 `FullName` 非空;讀不到也當成開著,fail-closed;IDE 回 RPC busy 時改回 `IDE_BUSY`),直接拒絕,沒有呼叫 `Solution.Create`。`data.openSolution` 是目前的 solution(讀不到時為 null)。
+- **為什麼**:`Solution.Create` 會不經提示關掉目前的 solution,未存的改動會丟掉(實測 2026-10-28,見 #70:TwinCAT 3.1.4026.22 XAE in VS2022 與 4024 32-bit XAE Shell,registered tcauto,兩者呼叫後 `GetIdeInfo` 的 solution 都變成空字串);`New-TcProject` 的 template 路徑本身也還沒修(#70),所以 MCP 暫時不提供 `NewProject` tool,只保留 cmdlet。
+- **下一步**:在 #70 修好之前,建議在 XAE 手動建立新專案,再 `Connect-TcIde -SolutionPath <新 .sln>` 接上。一定要用 `New-TcProject` 時,先在 XAE 存好並關掉目前的 solution(IDE 不開任何 solution)再呼叫。
+
+### IO_SCAN_REQUIRES_CONFIG / IO_SCAN_FAILED / IO_SCAN_VERIFY_FAILED
+
+- **現象**:`Invoke-TcIoScan` 先讀 system state(ADS port 10000),不是 Config 就回 `IO_SCAN_REQUIRES_CONFIG`(`data.state`),沒有掃描。`IO_SCAN_FAILED` = `ProduceXml(false)` / `CreateChild` / `ConsumeXml` 丟例外;`IO_SCAN_VERIFY_FAILED` = `-Apply` 建立的 device 讀回 I/O tree 時找不到。
+- **為什麼**:TE1000 v1.7.0 §6.6.2「Performing a device scan」(p.247)的 Requirements 寫 TwinCAT 要在 Config mode;scan 是在 `TIID` 呼叫 `ProduceXml(false)`,找到的裝置在 `TreeItem/DeviceGrpDef/FoundDevices/Device`。手冊沒寫 Run mode 的行為:實測 2026-10-28(4026 XAE in VS2022,本機 UmRT,自建 client)Run mode 下 `ProduceXml(false)` 不丟錯、立即回空的 `FoundDevices`,看起來像「沒有裝置」,所以模組先檢查狀態。舊版呼叫的 `ProduceScan()` 在手冊裡不存在(`IO_SCAN_FAILED`「未包含名為 'ProduceScan' 的方法」)。
+- **下一步**:`Set-TcSystemState -State Config` 後重跑;預設只回 `data.devices`,不改 tree,要加進 tree 用 `-Apply`(CreateChild + AddressInfo + ScanBoxes,依 §6.6.2)。沒有裝置時回 success、`devices = @()` 加 `data.warning`。本機 UmRT 切 Config 可能觸發 #21 crash(見「已知限制」)。
+
+### TREEITEM_NOT_FOUND
+
+- **現象**:`Set-TcVariableLink` / `Remove-TcVariableLink` 呼叫前用 `LookupTreeItem` 檢查兩端;找不到就回這個碼,`data.missingEnd` 與 hint 指出是 `PlcVariable` 還是 `IoChannel`。
+- **為什麼**:`LinkVariables` 要完整 tree path(TE1000 v1.7.0 §5.1.1.2,p.38:"The full path name is required")。`MAIN.bIn` 這種 PLC symbol 名稱不是 tree path。`TSM_E_ITEMNOTFOUND` 的數值手冊沒寫,實測 2026-10-28 是 `0x98510001`(4026 XAE in VS2022,訊息 `Item '...' not found`)。
+- **下一步**:PLC 端 `TIPC^<Plc>^<Plc> Instance^PlcTask Inputs^MAIN.bIn`(`AT %I*` / `%Q*` 變數,要先 Build 才出現);I/O 端到 variable 那層,例如 `TIID^<Device>^<Box>^<Term>^Channel 1^Input`。用 `Get-TcIoTree` 查 I/O 路徑。
+- **通用 tree tool**(`LookupTreeItem` / `ProduceXml` / `CreateChild` / `ConsumeXml` / `DeleteChild` / `ExportChild` / `ImportChild`,cmdlet `Get-TcTreeItem` 等):找不到時往上找最接近的上層路徑,`error.hint` 和 `data.nearestPath` / `data.nearestChildren` 列出它和它的子節點名稱;連第一段都不存在時列出解析得到的頂層節點(TIPC、TIID、TIRC、TIRS、TIRT、TINC 中存在的)。照 hint 改路徑,或對 `nearestPath` 呼叫 `LookupTreeItem` 往下查。hint 裡只寫 cmdlet 名稱(`Get-TcTreeItem -Path '...'`),MCP server 會換成 tool 名稱(`LookupTreeItem Path='...'`);以前寫成「LookupTreeItem (Get-TcTreeItem)」,替換後變成重複的「LookupTreeItem (LookupTreeItem)」(phase1-2.8 #5)。
+
+### 通用 tree tool 的防護與備份(第 1 期,未實測)
+
+`LookupTreeItem`(`Get-TcTreeItem`)、`ProduceXml`(`Get-TcTreeItemXml`)、`CreateChild`(`New-TcTreeItem`)、`ConsumeXml`(`Set-TcTreeItemXml`)、`DeleteChild`(`Remove-TcTreeItem`)、`ExportChild`(`Export-TcTreeItem`)、`ImportChild`(`Import-TcTreeItem`)直接對應 `ITcSysManager::LookupTreeItem`(TE1000 v1.7.0 §5.1.1.3,p.38)與 `ITcSmTreeItem` 的方法(§5.2.1.1~5.2.1.8,p.57~61;[TE1000 PDF](https://download.beckhoff.com/download/document/automation/twincat3/TC3_Automation_Interface_EN.pdf))。共用函式在 `src/TwinCATAutomation/Private/TreeItem/`。
+
+- **防護**(design D2):修改類(`CreateChild`、`ConsumeXml`、`DeleteChild`、`ImportChild`)預設 `DryRun=true`,dry-run 不呼叫任何修改 API;`DryRun=false` 先把 `ProduceXml` 備份到 `<solution 目錄>\.tcauto-backup\<yyyyMMdd-HHmmss>\<路徑安全化>.xml`(`data.backupPath`),再修改,再讀回驗證(`data.verified`)。`Path` 必須是完整路徑,不接受 `*` `?`。`DeleteChild` 要帶 `ConfirmName`。MCP 端修改類標 `destructiveHint: true`。
+- **磁碟檔備份**:XAE 改 Task 時會立刻改寫 PLC 專案資料夾裡的 `<task>.TcTTO`(實測 2026-10-30,4026 VS2022,task 2.1,沒有存 solution 也會寫),所以節點對應磁碟檔時一併複製到備份資料夾(`data.backupFiles`)。規則表 `$script:TcTreeItemDiskFileRules`:`TIRT^<task>` → `<task>.TcTTO`;TIPC 底下 ItemType 602/603/604 → `.TcPOU`、606 → `.TcDUT`、615 → `.TcGVL`(檔名慣例,PLC 物件會不會被這些操作改寫未實測)。在 solution 目錄下剛好找到一個同名檔才複製;有多個就不複製,`data.warnings` 說明;找不到時 `.TcPOU` / `.TcDUT` / `.TcGVL` 也會留 warning。Task 找不到 `.TcTTO` 時,掃 solution 目錄下所有 `.plcproj` / `.tsproj` 有沒有提到 `<task>.TcTTO`(字串比對，大小寫不分;PLC Task 在 `.plcproj` 列成 `<Compile Include="PlcTask.TcTTO">`,2026-10-30 讀 4026 副本):有參照但檔案不在 → warning;完全沒有參照 → 不發(`TIRT` 底下直接建立、沒有 PLC 專案的 Task 本來就沒有 `.TcTTO`,registered tcauto 實測 2026-10-30 4026 VS2022,phase1-2.8 #3);掃描失敗 → warning。
+- **`.tcauto-backup` 資料夾**會留在 solution 目錄裡,模組不會自動清;不要把它加進版本控制。
+- **ConsumeXml 只送片段**(design D3,實測 2026-10-30):XAE 本身就是合併語意,沒列到的欄位保留原值,所以模組直接傳片段,不做整份合併。片段的每個最底層元素路徑都要在目前的 `ProduceXml` 裡找得到(重複的同名元素依位置比對,`CPU[2]`)。讀回比對排除 `TcModuleInstance` 底下的 `Context`、`ParameterValues`(XAE 自己跟著改的衍生欄位,`data.skippedDerived`)。
+- **XAE 行為未實測的片段一律在送出前擋掉**(`XML_MERGE_FAILED`,見該節的 `data.reason`):有 attribute、值放在有子元素的節點上、重複元素數量和目前不同、有變動的欄位全是衍生欄位。不猜 XAE 會怎麼合併。
+- **寫入後全量比對**:`ConsumeXml` 之後把寫入前、寫入後兩份 `ProduceXml` 全部攤平(element 值和 attribute)比對,片段以外、非衍生的欄位有任何差異就回 `TREEITEM_VERIFY_FAILED`(`data.unexpectedChanges`)。`CreateChild` / `ImportChild` 對父節點做同樣的比對,但只允許「多出來」(新子節點可能出現在父節點 XML 裡,`-Before` 插入會讓 `[n]` 位移),原有的值少了或變了就回 `TREEITEM_VERIFY_FAILED`(`data.parentUnchanged=false`)。例外:父節點的 `TreeItem/ChildCount` 新增一個子節點後一定 +1(registered tcauto 實測 2026-10-30 4026 VS2022 XAE 3.1.4026.22,TIRT 與 TIPC 父節點,phase1-2.8 #1),剛好 +1 不算異動,+2 或其他變化仍然回 `TREEITEM_VERIFY_FAILED`(`kind` = `changed`)。其他欄位沒看到變化。淨值 +1 也可能是「刪一個、加兩個」,所以另外比對子節點名稱：原有名稱都要還在、剛好多一個(`data.childrenAfter`),不符回 `TREEITEM_VERIFY_FAILED`(`data.missingChildren` / `addedChildren`);子節點清單被 `$script:TcTreeItemMaxChildNames` 截斷時跳過這個比對並留 warning。
+- **同步 COM 修改呼叫沒有 deadline**(`ConsumeXml`、`CreateChild`、`DeleteChild`、`ExportChild`、`ImportChild`):照 `New-TcPlcObject` 的 `CreateChild` 做法(CODING_STANDARDS §1 的「註解寫明為何不需要」),每次呼叫前先 `Get-TcIdeModalDialog`,有 dialog 就回 `IDE_MODAL_DIALOG`、不呼叫;`Connect-TcIde` 開的 `SilentMode` 讓 XAE 自己用預設值回答提示。這些呼叫的耗時還沒量(task 2.8)。
+- **PLC login 中**:XAE 拒絕時回 `PLC_LOGGED_IN`,`error.hint` 是「先 `Exit-TcPlcOnline`(MCP:`PlcLogout`),再重跑同一個 tool」並帶出失敗的操作。`IDE_MODAL_DIALOG`、`IDE_CRASHED`、`IDE_TIMEOUT`、`IDE_BUSY`、`PLC_LOGGED_IN` 這份清單(`$script:TcTreeItemPassThroughCodes`)在錯誤結果和備份步驟共用,一律保留原碼。
+
+### TREEITEM_PATH_INVALID
+
+- **現象**:通用 tree tool 的 `Path` 是空的、有 `*` / `?`、有空段(開頭 / 結尾的 `^` 或 `^^`),或 `DeleteChild` 指到頂層節點。什麼都沒呼叫。
+- **為什麼**:修改類 tool 只接受單一、明確的節點(design D2),不做 pattern 比對;`DeleteChild` 是父節點的方法(TE1000 §5.2.1.3),頂層節點沒有父節點。
+- **下一步**:用 `LookupTreeItem`(`Get-TcTreeItem`)或 `GetProjectTree`(`Get-TcProjectTree`)查到完整路徑再重試。
+
+### TREEITEM_READ_FAILED
+
+- **現象**:`LookupTreeItem` 找得到節點,但讀它的屬性、子節點或 `ProduceXml` 時 COM 丟例外(不是 IDE_BUSY / IDE_CRASHED / IDE_MODAL_DIALOG,那些會回各自的碼)。什麼都沒改。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog,重跑一次;一直失敗就用 `GetProjectTree` 確認節點還在。
+
+### TREEITEM_ALREADY_EXISTS
+
+- **現象**:`CreateChild` 的 `Path^Name`,或 `ImportChild` 帶的 `Name`,已經存在。什麼都沒建立。`ImportChild` 沒帶 `Name` 時,模組從 .xti 推出預期名稱(`data.expectedName`:項目的 `<Name>`,`__FILENAME__` 換成檔名去掉副檔名;.zip 推不出來就跳過，並在 `data.warnings` 說明沒有做撞名檢查;讀檔禁止 DTD、不解析外部 entity,帶 DOCTYPE 的檔案一律當成推不出名稱)做同樣的檢查,dry-run 也會檢查:XAE 遇到撞名會自己改名(`Task28` → `Task28_1`,registered tcauto 實測 2026-10-30 4026 VS2022,phase1-2.8 #4)。實際匯入後名稱和預期不同時寫進 `data.warnings`。
+- **為什麼**:手冊沒寫同名時 XAE 會怎麼做(TE1000 §5.2.1.2 / §5.2.1.6 只列 E_NOTIMPL、E_ACCESSDENIED 等),所以模組先擋,不讓 XAE 自己改名或覆蓋。
+- **下一步**:換名稱;真的要取代就先 `DeleteChild`(先 dry-run)再建。
+
+### TREEITEM_CREATE_FAILED
+
+- **現象**:`CreateChild` 被 XAE 拒絕。`data.backupPath` 是呼叫前父節點的備份。
+- **為什麼**:TE1000 §5.2.1.2(p.57):`E_NOTIMPL` = 這個節點不支援新增子節點;`E_ACCESSDENIED` = 對應的檔案不能編輯。`SubType` / `VInfo` 的意義依父節點而定,沒有完整的公開清單;手冊有寫的例子:`TIRT` 下 Task `SubType` 0 = 有 process image、1 = 沒有(§6.3.1,p.196);`TIID` 下 EtherCAT master 111、box 9099 + `VInfo` 產品型號(§6.6.1,p.244)。
+- **下一步**:確認 `Path` 是父節點、`SubType` / `VInfo` 是手冊或 InfoSys 寫的值;有專用 tool(`AddPou`、`AddDut`、`AddGvl`、`IoScan`)就改用它。PLC 在 login 中時會回 `PLC_LOGGED_IN`。
+
+### TREEITEM_VERIFY_FAILED
+
+- **現象**:修改呼叫有返回,但讀回不符:`ConsumeXml` 讀回的值和片段不同(`data.mismatches` 的 `expected` / `actual`),或片段以外的非衍生欄位變了(`data.unexpectedChanges`:`path`、`kind` = `changed` / `removed` / `added`、`before`、`after`;重複元素數量變了會顯示成 removed / added);`CreateChild` / `ImportChild` 之後找不到新節點,或父節點原有的值少了 / 變了(`data.parentUnchanged=false`、`data.unexpectedChanges`,這時新節點已經建立);`DeleteChild` 之後節點還在。`success` 一定是 false。
+- **為什麼**:XAE 對未知元素、錯的路徑會回 S_OK 但什麼都不改(實測 2026-10-30,task 2.1);不讀回就會誤報成功(#28 / #32)。
+- **密碼欄位**:備份與 ProduceXml 裡的密碼欄位都是 `***`(第 3 期 review S5),**不能拿備份還原密碼**,要在 XAE 重新輸入。
+- **下一步**:`ProduceXml` 看目前內容;`data.backupPath` 是寫入前的 XML,`data.backupFiles` 是磁碟檔副本。要還原欄位就把備份裡對應的元素做成片段再 `ConsumeXml`(先 dry-run);刪錯的節點用 `ImportChild` 匯入 `data.exportPath`。
+
+### TREEITEM_DELETE_NAME_MISMATCH
+
+- **現象**:`DeleteChild` 的 `ConfirmName` 是空的,或和節點名稱不同(大小寫也要一樣,`data.nodeName`)。什麼都沒刪,也沒備份。
+- **為什麼**:防止路徑打錯或複製錯時刪掉別的節點(design D2)。
+- **下一步**:`LookupTreeItem` 確認 `Path` 指到的就是要刪的節點,`ConfirmName` 設成 `data.nodeName`,先 dry-run 再 `DryRun=false`。
+
+### TREEITEM_DELETE_FAILED
+
+- **現象**:`DeleteChild` 被 XAE 拒絕,節點還在。或 `data.reason` = `parent-mismatch`:節點自己回報的 `PathName` 上層(`data.itemParentPath`)和從 `Path` 推算的父節點不同(大小寫也算),沒有呼叫 `DeleteChild`,dry-run 也會擋。
+- **為什麼**:TE1000 §5.2.1.3(p.58):`E_NOTIMPL` = 父節點不支援刪除;`E_ACCESSDENIED` = 檔案不能編輯。`DeleteChild(name)` 是父節點的方法,只靠名稱;父節點對不上時可能刪到別的節點底下的同名子節點,所以先擋。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog;有專用 tool 就用它。刪除前的備份在 `data.backupPath` / `data.exportPath`。`parent-mismatch`:用 `LookupTreeItem` 確認實際路徑,用節點回報的完整路徑重跑(先 dry-run)。
+
+### TREEITEM_INVALID_VALUE
+
+- **現象**:`ConsumeXml` 片段裡的已知欄位值不合法(`data.invalidFields`:path、value、rule、reason)。什麼都沒送。
+- **為什麼**:XAE 不驗證值:`TaskDef/CycleTime` 給 0、負數、文字都會寫入,文字變成 0,負數讓衍生的 UDINT 溢位(實測 2026-10-30,4026 VS2022,task 2.1)。模組用可擴充的規則表 `$script:TcTreeItemFieldRules`(`Private/TreeItem/TreeItemXml.ps1`)自己擋;目前規則:`TreeItem/TaskDef/CycleTime` 必須是 1~4294967295 的整數(單位 100 ns,20000 = 2 ms)。沒有對齊 base time 的值(例如 12345)XAE 也照收,模組不擋(base time 由 target 決定,沒有讀)。
+- **下一步**:改成合法的值再送。
+
+### TREEITEM_BACKUP_FAILED
+
+- **現象**:修改前的備份沒寫成:模組不知道 solution 路徑,或 `<solution 目錄>\.tcauto-backup` 無法寫入,或備份前的 `ProduceXml` 失敗。什麼都沒改。`DeleteChild`(`Remove-TcTreeItem`)還要求 `ExportChild` 的備份(`.xti`;`TIPC` 底下一律用 `.zip`:XAE 對 PLC folder 的 `.xti` 檔名回 "doesn't specify a zip archive",registered tcauto 實測 2026-10-30 4026 VS2022 僅 PLC folder;其他 TIPC 節點未測;猜錯時 export 失敗、不會刪,phase1-2.8 #2):`ExportChild` 丟例外(`data.reason` = `export-failed`)或返回了但檔案不存在(`export-missing`)也回這個碼,不刪。備份步驟遇到 `IDE_*` / `PLC_LOGGED_IN` 時回那個碼,不是這個。
+- **為什麼**:`DeleteChild` 刪掉的是整個子樹;`ProduceXml` 備份(`DeleteChild` 前用 recursive,含子樹)只能看,不能用 `ImportChild` 還原,只有 `.xti` / `.zip` 能。
+- **下一步**:`Connect-TcIde -SolutionPath <sln>`(或 `Open-TcProject`)讓模組記住 solution 路徑,確認目錄可寫,再重試。`export-failed` / `export-missing`:先用 `ExportChild`(`Export-TcTreeItem`)匯出同一個節點找原因;確定只要 `ProduceXml` 備份就夠時,才加 `AllowNoExport=true`(cmdlet:`-AllowNoExport`)重跑,結果的 `data.warnings` 會註明刪除時沒有 `.xti`。
+
+### TREEITEM_EXPORT_FAILED
+
+- **現象**:`ExportChild` 沒產生檔案。`data.reason`:`not-absolute`、`invalid-path`(路徑有 `< > | " * ?` 等非法字元、`GetFullPath` 不接受,或沒有檔名,例如 `C:\`)、`file-exists`、`folder-missing`(這四個在呼叫 XAE 前就擋,路徑檢查不會變成 `EXECUTION_ERROR`)、`plc-requires-zip`(查到節點後:`TIPC` 底下的 PLC folder,ItemType 601,但 `FilePath` 不是 `.zip`;`data.itemType`;其他 TIPC 節點不擋，交給 XAE)、`file-not-written`(XAE 返回了但檔案不存在或是空的),或 XAE 丟例外。
+- **為什麼**:TE1000 §5.2.1.4(p.58):目標資料夾必須存在、檔案不能已存在,否則 `E_INVALIDARG`;空路徑的行為手冊只寫「default behavior」,所以模組要求絕對路徑。`TIPC` 底下的 PLC folder XAE 只接受 `.zip` 檔名,`.xti` 會回 "The filename '...' doesn't specify a zip archive!";同一節點匯出成 `.zip` 再 `ImportChild` 可以匯回(registered tcauto 實測 2026-10-30 4026 VS2022 僅 PLC folder;其他 TIPC 節點未測,XAE 3.1.4026.22;TE1000 §5.2.1.4 沒寫)。
+- **下一步**:換一個新的檔名重試:一般節點用 `.xti`,PLC folder 用 `.zip`(`plc-requires-zip` 的 hint 直接給出改好的檔名);其他 TIPC 節點 XAE 回 zip 的錯誤時也改用 `.zip`。
+
+### TREEITEM_IMPORT_FAILED
+
+- **現象**:`ImportChild` 沒有匯入:`data.reason` 是 `not-absolute` / `invalid-path`(非法字元、沒有檔名,例如 `C:\`)/ `file-missing`,或 XAE 拒絕。
+- **為什麼**:TE1000 §5.2.1.6(p.59):`NTE_NOT_FOUND` = 沒有可匯入的項目,`TSM_E_ITEMNOTFOUND` = `Before` 找不到,`E_FAIL` = XML 載入、類別檢查或插入失敗(細節在 COM 錯誤訊息)。
+- **下一步**:確認檔案是 `ExportChild` 匯出的(PLC folder 是 `.zip`,實測 2026-10-30 4026 VS2022 僅 PLC folder;其他 TIPC 節點未測),`Path` 是能放這種節點的父節點(例如 Task 匯入到 `TIRT`,I/O device 到 `TIID`,§6.3.2)。
+
+### XML_MERGE_FAILED
+
+- **現象**:`ConsumeXml` 的片段沒有送出,或送出後 XAE 拒絕。`data.reason`:`syntax`(XML 語法錯)、`root`(根元素不是 `<TreeItem>`)、`empty`(沒有任何元素)、`paths-not-in-current-xml`(`data.missingPaths` 裡的元素路徑在目前的 `ProduceXml` 不存在);XAE 拒絕時沒有 `reason`,`data.written=false`,`data.backupPath` 有備份。以下四種 XAE 怎麼合併未實測,模組在送出前就擋(dry-run 也擋),不猜:
+  - `attributes-not-supported`:片段有 XML attribute(含 `xmlns`,`data.attributePaths`)。目前只支援 element 值。
+  - `structure-mismatch`:片段的最底層元素在目前的 XML 是有子元素的節點,例如 `<TreeItem><TaskDef/></TreeItem>`、`<TaskDef>123</TaskDef>`;或片段在有子元素的元素裡放了文字(`data.structurePaths`)。
+  - `repeated-count-mismatch`:同名重複元素的數量和目前的 XML 不同,例如目前有兩個 `CPU`,片段只放一個(`data.repeatedCountMismatches`:`path`、`fragmentCount`、`currentCount`)。
+  - `secret-only`:片段有變動的欄位全是密碼欄位(元素或 attribute 名稱含 `password` / `passwd` / `pwd`,`data.secretPaths`)。所有 ProduceXml 都把密碼遮成 `***`,寫入後無法讀回，片段值是 `***` 也不能當成「沒變」(送出會把密碼改成 `***`),所以不送。片段裡同時有可驗證的欄位時照送，密碼欄位不比對、寫進 `data.warnings` / `data.skippedSecret`,`data.changes` 的值一律是 `***`。
+  - `derived-only`:片段有變動的欄位全是 `TcModuleInstance` 底下的 `Context` / `ParameterValues`(`data.derivedPaths`);XAE 會依來源欄位重算,讀回也不比對,所以等於沒驗證。片段裡同時有來源欄位和衍生欄位時照送,`data.warnings` 註明衍生欄位不驗證。
+- **值的比對**(讀回、全量比對):先去頭尾空白做 Ordinal(區分大小寫)比對;不同時,兩邊都能解析成數字才比數值(十進位,或 `#x` 十六進位,前綴不分大小寫,例如 `#x1E` = `#x1e` = `30`);其他文字一律區分大小寫。
+- **為什麼**:實測 2026-10-30(4026 VS2022,task 2.1):根元素錯回 `E_FAIL`「No TreeItem found.」,語法錯回 `E_FAIL`,都不會部分寫入;**未知元素或錯的路徑回 S_OK 但什麼都不改**,呼叫端看不出來,所以模組在送出前先比對路徑。
+- **下一步**:先 `ProduceXml`,路徑照抄,只放要改的欄位,例如 `<TreeItem><TaskDef><CycleTime>40000</CycleTime></TaskDef></TreeItem>`。`repeated-count-mismatch` 時把那一組重複元素照目前的數量和順序全部抄進片段;`attributes-not-supported` 時拿掉 attribute;`derived-only` 時改送來源欄位(例如 `TaskDef/CycleTime`)。
+
+### LINK_INVALID_ITEM_TYPE / LINK_TYPE_MISMATCH / LINK_FAILED / UNLINK_FAILED
+
+- **為什麼**:TE1000 §5.1.1.2(p.38)列出 `LinkVariables` 的錯誤:`TSM_E_INVALIDITEMTYPE`(有一端不是 variable)→ `LINK_INVALID_ITEM_TYPE`;`TSM_E_MISMATCHINGITEMS`(型別 / 大小不相容)→ `LINK_TYPE_MISMATCH`。這兩個的數值手冊沒寫,模組用 HRESULT 名稱或訊息文字判斷;都不符時回 `LINK_FAILED`(Unlink 是 `UNLINK_FAILED`)。`0x98510004` "'<a>' and '<b>' do not match"(input 接 input)也對到 `LINK_TYPE_MISMATCH`(自建 client 實測 2026-11-01 4026 VS2022,phase3-probe 第 5 題)。
+- **下一步**:I/O 端給 `^Channel 1^Input` 而不是 `^Channel 1`;兩端型別大小要相同。
+
+### LINK_VERIFY_FAILED
+
+- **現象**:`LinkVariables` / `UnlinkVariables` 有返回,但 `ProduceMappingInfo()` 讀回的 mapping 沒有這條 link(或刪除後還在,`data.remainingLinks`),或 mapping 讀不到。
+- **為什麼**:不讀回就回 `linked = true` 是假成功(#28 / #32)。`ProduceMappingInfo` 出處:TE1000 §5.1.3.4(p.45);XML 是 `<VarLinks><OwnerA Name><OwnerB Name><Link VarA VarB/>`,VarA / VarB 是相對 Owner 的路徑(§6.3.14,p.218)。
+- **下一步**:在 XAE 看該變數的 link,或重跑一次;不要當成功。
 
 ### LOGOUT_FAILED
 
@@ -503,9 +1077,315 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 ### 成功時的 Set-TcTarget data
 
-`Set-TcTarget -AmsNetId <id> [-Platform <name>] [-Configuration Release] [-NoPlatformSwitch]` 的 data:`amsNetId`、`targetSet`、`platformCheck`、`targetPlatform`、`targetPlatformSource`、`adsError`、`platform`(solution platform)、`projectPlatform`(操作後 active 的 .tsproj project platform,沒有 .tsproj 為 null)、`platformChanged`(bool);有切換時另有 `requestedProjectPlatform`、 `configuration`、`previousPlatform`、`availablePlatforms`、`projectCheck`(`ok` / `mismatch` / `no-tsproj`)、`platformMatchedBy`、`platformMap`。`Enable-TcConfig` 的 data 一律有 `targetPlatform`、`targetPlatformSource`、`solutionPlatform`、`projectPlatform`、`platformFixed`、`platformCheck`(skipped 時加 `warning`;自動切換失敗時加 `platformMap`、`requestedProjectPlatform`)。`Connect-TcIde` / `Get-TcIdeInfo` 的 data 多 `solutionPlatform`、`solutionConfiguration`、`projectPlatform`。MCP `SetTarget` 有 `Platform` / `Configuration` / `NoPlatformSwitch` 參數,`EnableConfig` 有 `Platform` / `NoPlatformFix`;`RunLifecycle` 的 `Platform` 只給 SetTarget 步驟(在 Build 之前切換,沒給 `TargetAmsNetId` 用 `ConnectIde` 回的 AmsNetId;之後 EnableConfig 比對結果相同),沒給 `Platform` 時 SetTarget 帶 `NoPlatformSwitch=true`,platform 交給 EnableConfig 檢查。MCP 的 hint 改寫保留引號內的值:`Set-TcTarget -Platform 'TwinCAT OS (x64)'` → `SetTarget Platform='TwinCAT OS (x64)'`。
+`Set-TcTarget -AmsNetId <id> [-Platform <name>] [-Configuration Release] [-NoPlatformSwitch]` 的 data:`amsNetId`、`targetSet`、`platformCheck`、`targetPlatform`、`targetPlatformSource`、`adsError`、`platform`(solution platform)、`projectPlatform`(操作後 active 的 .tsproj project platform,沒有 .tsproj 為 null)、`platformChanged`(bool);有切換時另有 `requestedProjectPlatform`、 `configuration`、`previousPlatform`、`availablePlatforms`、`projectCheck`(`ok` / `mismatch` / `no-tsproj`)、`platformMatchedBy`、`platformMap`。`Enable-TcConfig` 的 data 一律有 `targetPlatform`、`targetPlatformSource`、`solutionPlatform`、`projectPlatform`、`platformFixed`、`platformCheck`(skipped 時加 `warning`;自動切換失敗時加 `platformMap`、`requestedProjectPlatform`)。`Connect-TcIde` / `Get-TcIdeInfo` 的 data 多 `solutionPlatform`、`solutionConfiguration`、`projectPlatform`。MCP `SetTarget` 有 `Platform` / `Configuration` / `NoPlatformSwitch` 參數,`EnableConfig` 有 `Platform` / `NoPlatformFix`;`RunLifecycle` 的 `Platform` 給 SetTarget 步驟(在 Build 之前切換,沒給 `TargetAmsNetId` 用 `ConnectIde` 回的 AmsNetId),也原值傳給 EnableConfig(比對結果相同,不再出現「-Platform was not given」的 `data.warning`;target 有回報 TARGETINFO 時仍以 target 為準),沒給 `Platform` 時 SetTarget 帶 `NoPlatformSwitch=true`,platform 交給 EnableConfig 檢查。MCP 的 hint 改寫保留引號內的值:`Set-TcTarget -Platform 'TwinCAT OS (x64)'` → `SetTarget Platform='TwinCAT OS (x64)'`。
+
+## 第 3 期系統組態(task 4.1–4.5)
+
+共同規則(和第 2 期相同):修改類 tool 預設 `DryRun = true`;寫入前備份到 `<sln 目錄>\.tcauto-backup\<時間>\`(`data.backupPath` / `data.backupFiles`);每個修改的 COM 呼叫前查 modal dialog(有就 `IDE_MODAL_DIALOG`,什麼都不送);寫入後讀回，不符就回錯誤碼，不報成功;寫入 API 一呼叫就記 `BUILD_REQUIRED`(code-changed),呼叫前就擋下的不記。下列行為除非另外註明，都是**自建 client 實測 2026-11-01 4026 VS2022(XAE 3.1.4026.22)/ 4024 XAE Shell(3.1.4024.71)**,見 [phase3-probe.md](../openspec/changes/complete-automation-interface/verification/phase3-probe.md);這些 tool 目前**只有單元測試**,registered tcauto 驗證是 task 4.6。
+
+### NC(task 4.1):做法
+
+- **NC task**:`Add-TcNcTask`(MCP `AddNcTask`)= `TINC` 上 `CreateChild(<name>, 1)`(TE1000 v1.7.0 §6.10.1 p.293)。一個 TINC 只能有一個 NC task:第二個一律 `0x98510002 Item already exists!`(probe 第 1 題),所以模組先看 TINC 有沒有 ItemType 1 的子節點。XAE 會在名稱後加 ` SAF`,名稱一律從讀回取得(`data.taskPath`,不同時寫進 `data.warnings`)。
+- **軸**:`Add-TcNcAxis`(`AddNcAxis`)= `<task>^Axes` 上 `CreateChild(<name>, <subType>)`:Continuous 1、Discrete 2、Stepper 3、Encoder 5(0、8 被 XAE 拒絕);新軸預設就是模擬軸(Enc = Simulation encoder subType 1、Drive = KL4XXX 5、Ctrl = P 1,probe 第 2 題),模組讀回確認 encoder 是 EncType 0 / 1。**XAE 不擋同名**,同名會建出第二支，所以模組自己先查(`NC_AXIS_ALREADY_EXISTS`)。`data.axisId` 是 ProduceXml 的 `ItemId`(NC ADS index group `0x4100 + id`,[InfoSys tc3_ads_intro 713094155](https://infosys.beckhoff.com/content/1033/tc3_ads_intro/713094155.html))。
+- **參數**:`Set-TcNcAxisParameter`(`SetNcAxisParameter`)只開放 ProduceXml 裡有的欄位：`MaxVelocity` = `NcAxisDef/AxisParam/Velo/Maximum`、`Acceleration` / `Deceleration` / `Jerk` = `AxisParam/Dynamic/*`、`EncoderType` / `DriveType` / `ControllerType` = `Encoder/EncType`、`Drive/DrvType`、`Controller/CtrType`(probe 第 3、4 題;實際寫入讀回過的只有 Velo/Maximum、Dynamic/Acceleration 和三種型別欄位)。ConsumeXml 對錯值一律回 S_OK(`abc` 變 0、不存在的元素被忽略、不存在的型別號碼照存但 `ItemSubTypeName` 是空的),所以送出前檢查(數值有限、> 0,Jerk ≥ 0,≤ 1e12;型別號碼只收 XAE 有名稱的),寫入後逐欄讀回;`ChangeChildSubType` 是 E_NOTIMPL,不用。
+- **PLC link**:`Connect-TcNcAxisToPlc`(`LinkNcAxis`)用 `LinkVariables` 整個 struct link:PLC `<Plc> Instance^<task> Inputs^<var>.NcToPlc` ↔ NC `<axis>^Outputs^ToPlc`,NC `<axis>^Inputs^FromPlc` ↔ PLC `<task> Outputs^<var>.PlcToNc`(probe 第 5 題;TE1000 §5.1.1.2 p.38、§6.3.14 p.217)。`<task> Inputs` 的名稱不寫死：先用 PLC instance 列舉得到的 `* Inputs` / `* Outputs`,再用 `TIRT` 底下每個 task(以及 PLC project 的 PLC task)拼 `<instance>^<task> Inputs` / `Outputs` 直接 `LookupTreeItem`。**真 COM 上 PLC instance(ItemType 57)列舉不到子節點**(`ChildCount 0`),但完整 path 可以 lookup(registered 實測 2026-11-01,4026.22 VS2022 與 4024.71 XAE Shell,[phase3-4.6.md](../openspec/changes/complete-automation-interface/verification/phase3-4.6.md) B1,已修)。讀回用 `ProduceMappingInfo`(和 `Set-TcVariableLink` 相同)。備份是 `ProduceMappingInfo` 全文(`MappingInfo.xml`)。
+
+- **review 修正(第 3 期)**:XAE 的錯誤用 HRESULT 判斷(`New-TcTreeItem` 的 `data.hresult` / `hresultHex`;0x98510002 → `NC_TASK_ALREADY_EXISTS`、0x98510009 → `TCCOM_CLASS_NOT_FOUND`,英文訊息只當備援)。給 tree path 時也檢查同 path 的重複軸(`NC_AXIS_AMBIGUOUS`)。和同份 ProduceXml 其他欄位矛盾的值(Acceleration > AccelerationMaximum、Deceleration > DecelerationMaximum、MaxVelocity 低於 Velo/Fast、FastManual、SlowManual、RefSearch、RefSync)只列在 `data.warnings`、照寫(NC 怎麼處理未實測)。型別還原後會讀回號碼與 `ItemSubTypeName`,讀不回 `data.reverted = false`。LinkNcAxis:PLC instance 從樹上找(TIPC^<Plc> 底下有 process image 的子節點);struct 成員(`<var>.NcToPlc.ActPos`)已單獨 link 也算已 link;第二條 link 前出現 modal dialog 時，第一條會解掉並讀回 mapping(`data.partialLinks`,`data.rolledBack` 只在 mapping 確認沒有了才是 true)。
+
+### NC_TASK_NOT_FOUND
+
+- **現象**:專案沒有 `TINC`、TINC 底下沒有 NC task,或 `-Task` 不是現有的 NC task(`data.ncTasks`)。什麼都沒改。
+- **下一步**:`Add-TcNcTask -DryRun $false` 建 task,再重跑;或用 `data.ncTasks` 的值當 `-Task`。
+
+### NC_TASK_AMBIGUOUS
+
+- **現象**:有多個 NC task 又沒給 `-Task`。XAE 一個 TINC 只允許一個(probe 第 1 題),所以實際上不會發生，保留但未實測。
+- **下一步**:用 `data.ncTasks` 其中一個當 `-Task`。
+
+### NC_TASK_ALREADY_EXISTS
+
+- **現象**:TINC 已經有 NC task(`data.existingTasks`),或 XAE 回 `0x98510002 Item already exists!`。什麼都沒建(XAE 拒絕時 CreateChild 已呼叫，會記 BUILD_REQUIRED)。
+- **下一步**:直接用現有的 task:`Add-TcNcAxis -Name <axis> -Task <data.existingTasks[0]>`。
+
+### NC_TASK_VERIFY_FAILED
+
+- **現象**:CreateChild 有返回，但讀回找不到 task、ItemType 不是 1,或沒有 `<task>^Axes`。模組會把它刪掉(`data.rollback`、`data.rolledBack`)。
+- **下一步**:`rolledBack = false` 時用 `Remove-TcTreeItem -Path <data.taskPath> -ConfirmName <名稱> -DryRun $false` 刪掉，再用 `Get-TcTreeItem -Path TINC` 確認。
+
+### NC_AXIS_ALREADY_EXISTS
+
+- **現象**:`<task>^Axes` 已經有同名的軸(不分大小寫,`data.existingAxes`)。XAE 自己不擋(實測同名會建出第二支),所以模組擋。什麼都沒建。
+- **下一步**:換 `-Name`,或直接用現有的軸。
+
+### NC_AXIS_NOT_FOUND
+
+- **現象**:`-Axis` 的名稱不在任何 NC task 的 Axes 底下(`data.ncAxes` 列出全部),或給的 tree path 不是 NC axis(ItemType 不是 22)。
+- **下一步**:用 `data.ncAxes` 的值重跑。
+
+### NC_AXIS_AMBIGUOUS
+
+- **現象**:有多支軸叫這個名稱(XAE 允許同名)。從名稱分不出是哪一支，link 也分不出(probe 第 5 題)。
+- **下一步**:改用完整 tree path;最好先把重複的軸改名或刪掉。
+
+### NC_AXIS_VERIFY_FAILED
+
+- **現象**:軸建好了，但讀回的 ItemType / subType 不對，或 encoder 不是 Simulation encoder(`data.mismatches`)。模組會刪掉這支軸(`data.rolledBack`)。目前只有 Continuous 在 probe 裡建立並 Activate 過，其他 AxisType 的預設 encoder 沒實測。
+- **下一步**:`rolledBack = false` 時用 `Remove-TcTreeItem` 刪掉 `data.axisPath`,再重跑。
+
+### NC_INVALID_SUBTYPE
+
+- **現象**:`EncoderType` / `DriveType` / `ControllerType` 不是 XAE 有名稱的號碼(`data.allowedTypes`;什麼都沒寫),或寫入後子節點的 `ItemSubTypeName` 是空的(XAE 照存了沒有名稱的號碼):模組把原本的型別號碼送回去(`data.reverted`、`data.unnamedTypes`)。
+- **為什麼**:不存在的型別也回 S_OK(probe 第 4 題:Drive 18、19、25–40;Enc 9、22、23、30–40;Ctrl 0、4、15–40)。
+- **下一步**:改用 `data.allowedTypes` 的號碼。
+
+### NC_AXIS_PARAM_NOT_FOUND
+
+- **現象**:這支軸的 ProduceXml 沒有要改的欄位(`data.missingFields`)。XAE 會靜默忽略不存在的元素，所以模組不送。
+- **下一步**:`Get-TcTreeItemXml -Path <data.axisPath>` 看 `NcAxisDef` 的實際結構。
+
+### NC_AXIS_PARAM_WRITE_FAILED
+
+- **現象**:ConsumeXml 被 XAE 拒絕(例外)。`data.backupPath` 是寫入前的 ProduceXml。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog,`Get-TcTreeItemXml` 確認目前值後重跑。
+
+### NC_AXIS_PARAM_VERIFY_FAILED
+
+- **現象**:ConsumeXml 有返回，但讀回的值和要寫的不同(`data.mismatches`)。不要當成功。
+- **下一步**:`Get-TcTreeItemXml -Path <data.axisPath>` 看實際值;要還原就用 `data.backupPath` 裡的值再跑一次(先 dry-run)。
+
+### NC_PLC_VARIABLE_NOT_FOUND
+
+- **現象**:試過的 process image 底下都找不到 `<PlcVariable>.NcToPlc` / `.PlcToNc`。`data.triedPaths` 列出每一個 lookup 過的完整 path(`<instance>^<task> Inputs^<var>.NcToPlc` …),`data.tasks` 是拿來拼 path 的 task 名稱(`TIRT` 的子節點 + PLC project 的 PLC task;`TIRT` 在真 COM 上列舉得到、名稱和 `<task> Inputs` 相同：實測 2026-11-01 e3cf28c,4026 VS2022 `PlcTask`、4024 XAE Shell `PlcTask` + `MotionTask`,registered tcauto,phase3-4.6.md「Retest(e3cf28c)」)。`NcToPlc` 和 `PlcToNc` 必須來自**同一個 task**(review S4):只找到一邊，或兩邊分在不同 task,也回這個碼，`data.foundPaths` 列出找到的那些 path。AXIS_REF 要 build 過才會出現在 process image。4.6 B1 之前這裡回 `data.instanceChildren`(真 COM 上一律是空的，已移除)。
+- **下一步**:確認 `-PlcVariable` 是 AXIS_REF 本身(例如 `MAIN.axis`,不要加 `.NcToPlc`),`Build-TcProject`(MCP `BuildProject`)後重跑。`data.tasks` 是空的就是 `TIRT` 底下沒有 task,先 `Get-TcTreeItem -Path TIRT` 確認;要看 image 底下實際的名稱用 `Get-TcTreeItem -Path '<data.triedPaths 去掉最後一段>'`。
+
+### NC_AXIS_ALREADY_LINKED
+
+- **現象**:四個端點之一已經 link 到別處(`data.existingLinks`)。`LinkVariables` 對已 link 的變數會怎樣沒有實測，所以模組不送。
+- **下一步**:`Remove-TcVariableLink` 解掉舊的 link,再重跑 `Connect-TcNcAxisToPlc`。
+
+### TcCOM(task 4.2):做法
+
+- **建立**:`Add-TcComModule`(MCP `AddTcComModule`)= `TIRC^TcCOM Objects` 上 `CreateChild(<name>, 0, '', <GUID 或型別名稱>)`(TE1000 v1.7.0 §6.7.1 p.274–275;subType 0 / 1、GUID 有沒有大括號都可以，probe 第 9 題)。XAE 一律改名成 `<name> (<ModuleTypeName>)`,同名時再加 `_ObjN`(4024 第一次就加),都不報錯，所以模組先查同名，名稱和 path 一律從讀回取得(`data.createdPath` / `createdName`)。module 要放在 `CustomConfig\Modules` 或 `Config\Io\TcModuleFolders.xml` 列出的資料夾(手冊 p.274)。TMC 沒寫 `<Licenses>` 不代表 runtime 不檢查授權;probe 只 Activate 過 `TcNtpExternalTimeProvider`(`{7e6d2fda-2d37-4998-a31f-36958d3a2c8a}`,測試前要先把 `ClientEnable` 設 FALSE,否則會連 `ntp.beckhoff-cloud.com`)。
+- **找 module**:tree path,或實例名稱(`ITcModuleManager.Modules.Item(i)`,i 從 0;`foreach` 列舉不到、`LookupModule`(v2)late binding 叫不到、`ClassID` 是空的，probe 第 11 題)加 `TIRC^TcCOM Objects` 的子節點名稱。
+- **參數**:清單和 id(`PTCID`)、`BitSize`、`BaseType` 來自 ProduceXml `Module/Parameters/Parameter`,專案值來自 `ParameterValues/Value`(probe 第 10 題)。離線讀寫 `GetModulePara` / `SetModulePara(pid, byte[])`(大小不符 `0x98110705`);值一律先轉成剛好大小的 bytes 並檢查範圍(enum 依 BitSize 當整數;struct / array 只回 `rawHex`)。**TIME**(phase3-4.6 N2,已修):32 bit、1 ms 解析度、內部是 UDINT([InfoSys TIME/LTIME](https://infosys.beckhoff.com/content/1033/tc3_plc_intro/12189021579.html)),讀取的 `value` 是 ms 數字;寫入收整數 ms 或 IEC literal(`T#5S`、`T#1m30s`、`TIME#250ms`,可有 `_`,只有最後一段可帶小數),必須是整數 ms、範圍 0..4294967295。4.6 實測 `TcNtpExternalTimeProvider.PollInterval` 是 TIME(registered tcauto 2026-11-01,4026.22 VS2022,`rawHex E8030000` = 1000)。可寫入的型別：BOOL、整數型別、REAL / LREAL、STRING(n)、TIME、DataTypes 確認是 enum 的型別。離線寫入只改 XAE 記憶體(要存檔才進 `.tsproj` / `.xti`),會記 BUILD_REQUIRED。
+- **Online**:`-Online` 走 `ITcModuleManager.Get/SetOnlineModulePara(oid, pid, ...)`(手冊 §5.31.1.1 p.130:ADS port `AMSPORT_R0_TCOMSERVER` = 10、IG = oid、IO = pid;probe 第 13 題用 raw ADS port 10 讀到相同值)。**online 寫入不改專案**(下次 Activate 就還原),不記 BUILD_REQUIRED;寫入前的 online 值在 `data.previousHex` 和備份檔。
+- **Context**:`Set-TcComModuleContext`(MCP `SetTcComContext`)的 index 是 TMC 的 Context `Id`(NTP 是 1,**不是 0**;probe 第 12 題、手冊 §5.33.2 p.140–141),合法值從 ProduceXml `Module/Contexts/Context/Id` 讀;task oid 是 task ProduceXml 的 `TreeItem/ObjectId`。
+
+### TCCOM_MODULE_ALREADY_EXISTS
+
+- **現象**:`TIRC^TcCOM Objects` 已有 `<Name>` 或 `<Name> (...)` 的子節點(`data.existingModules`)。XAE 會靜默改名成 `<Name>_ObjN`,模組先擋。什麼都沒建。
+- **下一步**:換 `-Name`,或用現有的實例。
+
+### TCCOM_CLASS_NOT_FOUND
+
+- **現象**:XAE 回 `0x98510009 TCOM Module / TCOM Configuration with GUID '%s' not found!`(訊息裡的 `%s` 沒被替換，實測)。
+- **下一步**:確認 GUID / 型別名稱和 TMC 的 `<Module GUID=...>` 一致，module 有裝在 TwinCAT 找得到的資料夾。
+
+### TCCOM_VERIFY_FAILED
+
+- **現象**:實例建好了，但 ProduceXml 的 `Module/@GUID` / `Module/Name` 和要求的不同，或沒有 `TcModuleInstance`(`data.mismatches`)。模組會刪掉它(`data.rolledBack`)。
+- **下一步**:`rolledBack = false` 時用 `Remove-TcTreeItem -Path <data.createdPath> -ConfirmName <data.createdName> -DryRun $false` 刪掉。
+
+### TCCOM_MODULE_NOT_FOUND
+
+- **現象**:`-Module` 的名稱 / path 找不到，或那個節點不是 TcCOM 實例(ProduceXml 沒有 `TcModuleInstance/Module`)。`data.modules` 是 ModuleManager 的實例名稱。
+- **下一步**:用 `data.modules` 的名稱，或 `Get-TcTreeItem -Path 'TIRC^TcCOM Objects'` 查到的完整 path。
+
+### TCCOM_PARAM_NOT_FOUND
+
+- **現象**:ProduceXml 沒有這個參數名稱 / id(`data.parameters` 列出 `名稱 id`),或 XAE 對 pid 回 E_FAIL(離線)/ `0x98110703`(online)。
+- **下一步**:`Get-TcComModuleParameter -Module <module>` 看清單後重跑。
+
+### TCCOM_PARAM_INVALID_VALUE
+
+- **現象**:值轉不成參數型別，或超出範圍(例如 UINT 70000、DINT `abc`)。什麼都沒寫。XAE 自己對錯值不一定報錯(NC 的 ConsumeXml `abc` 變 0),所以模組擋。
+- **下一步**:數字用 `.` 當小數點、BOOL 用 `true` / `false` / `1` / `0`、STRING 只收可列印 ASCII 且長度要小於參數大小。
+
+### TCCOM_PARAM_UNSUPPORTED_TYPE
+
+- **現象**:參數的型別(`data.paramType`;message 有型別名稱與大小)不在可寫入的清單裡(BOOL、整數型別、REAL / LREAL、STRING(n)、TIME、DataTypes 確認是 enum 的型別):struct / array、DataTypes 沒確認是 enum 的具名型別、LTIME / DATE / TOD / DT 等沒支援的型別。只能讀 `rawHex`,什麼都沒寫。4.6 N2 之前 TIME 也落在這裡，而且 hint 一律說「不是基本型別(struct / array)」,和 message 不一致;現在 TIME 可以寫，hint 改成列出可寫入的型別。
+- **下一步**:`Get-TcComModuleParameter`(MCP `GetTcComParameter`)讀 `rawHex`;要改值在 XAE 設定，或改寫它的成員參數(TMC 有獨立成員參數時，例如 ProduceXml 裡 `ServerPara.bEnable` 這種點號名稱)。
+
+### TCCOM_PARAM_SIZE_MISMATCH
+
+- **現象**:XAE 回 `0x98110705`(ADS_E_INVALIDSIZE):送出的 bytes 和參數大小不同。online 寫入 8-byte scalar 也會這樣(probe 第 13 題),所以模組一律送 bytes。
+- **下一步**:`Get-TcComModuleParameter` 看 `bitSize` / `paramType`,確認 ProduceXml 的 `BitSize` 正確。
+
+### TCCOM_PARAM_READ_FAILED
+
+- **現象**:`GetModulePara` / `GetOnlineModulePara` 丟了其他例外。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog 後重跑;`-Online` 時先 `Get-TcSystemState` 確認是 Run。
+
+### TCCOM_PARAM_WRITE_FAILED
+
+- **現象**:`SetModulePara` / `SetOnlineModulePara` 丟了其他例外。`data.backupPath` 是寫入前的備份。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog,`Get-TcComModuleParameter` 確認目前值後重跑。
+
+### TCCOM_PARAM_VERIFY_FAILED
+
+- **現象**:寫入有返回，但讀回的 bytes(`data.readbackHex`)和要寫的(`data.plannedHex`)不同。不要當成功。
+- **下一步**:`Get-TcComModuleParameter` 確認;要還原就把 `data.previousHex` 對應的值再寫一次(先 dry-run)。
+
+### TCCOM_OBJECT_NOT_FOUND
+
+- **現象**:`-Online` 時 target 上沒有這個 object(`0x9811071D`):組態沒 Activate、runtime 不在 Run,或 module 是 Activate 之後才加的。
+- **下一步**:`Enable-TcConfig -Force`,再重跑 `-Online`。
+
+### TCCOM_ONLINE_CONFIG_MISMATCH
+
+- **現象**:`Set-TcComModuleParameter -Online`(dry-run 也一樣)之前，專案的 boot package 和 target 的 Boot 目錄比對不是 `match`(`data.bootPackage`;`Get-TcBootPackageDiff`,variant 專案比 `_Boot\<Variant>\<Platform>`)。target 跑的可能是舊的或別的組態，同一個 oid / pid 可能是另一個 object,所以不寫(review S11)。遠端 target 無法比對(`unavailable`),也一律不寫。
+- **下一步**:`Build-TcProject`、`Enable-TcConfig -Force` 讓 target 跑這個專案，再重跑 `-Online`。
+
+### TCCOM_CONTEXT_INVALID
+
+- **現象**:module 沒有 context(例如 TcJobPool)、`-ContextId` 不是 TMC 的 Context Id(`data.contextIds`;0 不是預設)、有多個 context 卻沒給 `-ContextId`、`-Task` 沒有 ObjectId,或 XAE 回 `0x80070057`(index 錯)/ E_FAIL(oid 不是這個 context 合法的 task;實測 axis oid、不存在的 oid 都是 E_FAIL)。
+- **下一步**:用 `data.contextIds` 的值當 `-ContextId`,`-Task` 給 TIRT / TINC 底下的 task。
+
+### TCCOM_CONTEXT_WRITE_FAILED
+
+- **現象**:`SetModuleContext` 丟了其他例外。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog 後重跑。
+
+### TCCOM_CONTEXT_VERIFY_FAILED
+
+- **現象**:`SetModuleContext` 有返回，但 `GetModuleContext(id)` 讀回的 oid(`data.readbackOidHex`)不是要設的 task。
+- **下一步**:`Get-TcTreeItemXml` 看 module 的 `Contexts`(`ManualConfig/OTCID`),再重跑。
+
+### Variant(task 4.3):做法
+
+- **API**:`ITcSysManager14.CurrentProjectVariant` / `ProjectVariantConfig` / `ProjectVariantItems`(TE1000 v1.7.0 §5.1.13 p.52、§6.12.1 p.296;[InfoSys 8204600715](https://infosys.beckhoff.com/content/1033/tc3_automationinterface/8204600715.html))。variant management 從 4024 起([InfoSys Variant management Concept](https://infosys.beckhoff.com/content/1033/variant_management/6325752587.html));4024.71 的 32-bit XAE Shell 也能 late-bind(probe 第 15 題)。沒有 variant 時 4026 回空字串、4024 的 Config / Items 回 `$null`,`Get-TcProjectVariants`(MCP `GetVariants`)都轉成空陣列。
+- **整份覆蓋**:寫 `ProjectVariantConfig` 會取代整份文件(不合併、不自動加 `[All]`、current 不會被清掉，probe 第 17 題),所以 `Set-TcProjectVariantConfig`(`SetVariantConfig`)讀出 → 在原本的 DOM 上增刪 `<Variant>` / `<Member>`(模組不認得的元素與 attribute 原樣保留，review S6)→ 整份寫回 → 讀回整份文件正規化後比對。`-Group` 和 variant 名稱一樣不分大小寫比對。移除目前的 variant 會擋(`VARIANT_IS_CURRENT`)。寫前備份舊文件和 `.tsproj`(存檔後 variant 存在 `.tsproj` 的 `<Variants>` 與根元素 `TcProjectVariant` attribute,item 層的設定存在 item 所在的檔，例如 `_Config\NC\NC.xti`,probe 第 18 題)。
+- **切換**:`Set-TcCurrentVariant`(`SwitchVariant`)名稱大小寫敏感;不存在、大小寫錯、`[All]` 在 XAE 都是 E_FAIL,模組先查;`[Group1]` 可以設、`''` 清掉。
+- **Boot 目錄(#89)**:有 current variant 時 XAE 把 boot 包寫到 `_Boot\<Variant>\<Platform>\`(group 是 `_Boot\[Group1]\<Platform>\`;`.tsproj` 有 `<Variants SpecificLocalBootFolder="true">`)。`Enable-TcConfig` 的 boot-package 比對與 `New-TcBootProject` 的 boot 檔讀回都會看這個資料夾(存在時只用它，不存在才退回 `_Boot\<Platform>\` 並加 warning;`.tsproj` 明寫 `SpecificLocalBootFolder="false"` 時不看);修正前一律誤報 `BOOT_PACKAGE_MISMATCH` 並停在 Config(probe 第 18 題實測 target 的 boot 檔 SHA-256 和 `_Boot\Variant1\TwinCAT OS (x64)\` 相同)。
+
+### VARIANT_NOT_SUPPORTED
+
+- **現象**:讀 `CurrentProjectVariant` 丟例外，或讀到 `$null` 而且物件沒有這個成員(late binding 對不存在的名稱回 `$null` 不報錯;4024.71 / 4026.22 實測都回字串)。
+- **下一步**:XAE 要 4024 以上;否則在 XAE 的 Project Variants 工具列手動操作。
+
+### VARIANT_CONFIG_INVALID
+
+- **現象**:`ProjectVariantConfig` 不是 `<ProjectVariants>` 文件，或 XAE 拒絕寫入的文件(E_FAIL,原值不變，probe 第 17 題)。
+- **下一步**:`Get-TcProjectVariants` 看 `data.configXml`。
+
+### VARIANT_ALREADY_EXISTS
+
+- **現象**:`-AddVariant` 的名稱已存在(不分大小寫比對，避免只差大小寫的兩個 variant)。什麼都沒寫。
+- **下一步**:換名稱。
+
+### VARIANT_NOT_FOUND
+
+- **現象**:`-RemoveVariant` / `-Name` 不在 `ProjectVariantConfig`(大小寫要完全相同;只差大小寫時訊息會寫出正確的名稱),group 要寫成 `[Group1]`;或 XAE 對 `CurrentProjectVariant` 回 E_FAIL。
+- **下一步**:用 `data.variants` / `data.groups` 的名稱重跑。
+
+### VARIANT_IS_CURRENT
+
+- **現象**:要移除目前的 variant,或移除後目前的 group 會沒有成員。XAE 不會自己改 current(probe 第 17 題),所以模組擋。
+- **下一步**:`Set-TcCurrentVariant -Name <另一個> -DryRun $false`,再重跑。
+
+### VARIANT_VERIFY_FAILED
+
+- **現象**:寫入後讀回的 variant / group 清單和預期不同(`data.readback` vs `data.after`),或其餘內容(模組不認得的元素 / attribute,review S6)沒有讀回。不同的部分列在 `data.verifyDifferences`(`variants`、`groups`、`document`、`readback does not parse`)。比的是語意,不是 XML 字串:`''` / `$null` 和空的 `<ProjectVariants/>` 視為相同(4.6 N6:移除最後一個 variant 後 XAE 讀回空字串,實測 2026-11-01 4026 VS2022,phase3-4.6.md Retest;這種情況不回此碼)。
+- **下一步**:`Get-TcProjectVariants` 確認;還原用 `data.backupPath`(舊文件)。
+
+### VARIANT_SWITCH_FAILED
+
+- **現象**:設了 `CurrentProjectVariant`,讀回卻是別的值(`data.current`)。
+- **下一步**:`Get-TcProjectVariants` 確認後重跑。
+
+### VARIANT_READ_FAILED
+
+- **現象**:`Enable-TcConfig` / `New-TcBootProject` 讀 `CurrentProjectVariant` 失敗(屬性存在但讀取丟例外;IDE_BUSY / IDE_CRASHED / IDE_MODAL_DIALOG 仍回各自的碼)。不當成「沒有 variant」,因為 boot 目錄和 group 檢查都依它決定(review S2)。什麼都沒做。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog,`Get-TcProjectVariants` 確認讀得到，再重跑。
+
+### VARIANT_GROUP_ACTIVE
+
+- **現象**:`Enable-TcConfig` 時 current variant 是 group(`[Group1]`)。group 不能 Activate(VM 手冊 v1.4 p.7:不同 variant 的值會變成未定義),XAE 自己不擋(Build / Activate 都會跑，probe 第 18 題),所以模組在任何檢查與 Activate 之前回這個碼，什麼都沒做。
+- **下一步**:`Set-TcCurrentVariant -Name <variant> -DryRun $false`、`Build-TcProject`,再 `Enable-TcConfig -Force`。
+
+### Independent project file(task 4.4):做法
+
+- `Set-TcIndependentFile`(MCP `SetIndependentFile`)設 `ITcSmTreeItem6.SaveInOwnFile`(TE1000 v1.7.0 §5.2.4 p.62–63、§6.3.9 p.210;[InfoSys 21842602763](https://infosys.beckhoff.com/content/1033/tc3_automationinterface/21842602763.html))。手冊寫明不支援的 item「setter 什麼都不做、回 S_OK」(p.62),實測 PlcTask、Axes、TINC、TIRR 就是這樣;PLC project、NC 軸、NC task、TcCOM 實例(4024 另有 I/O device)可以(probe 第 20 題)。
+- **setter 當下就寫 `.xti`**(還沒存檔就出現在 `_Config\...`),所以備份(ProduceXml、`.tsproj`、這個 item 現有的 `.xti`)一定在 setter 之前。檔名:`<名稱>.xti`,NC task 是 `_Config\NC\NC.xti`。
+- **存哪一個 `.tsproj`**(phase3-4.6 B2,已修):依序看 (1) DTE `Solution.Projects` 裡 `FullName` 是 `.tsproj` 的專案、(2) `.sln` 參照的 `.tsproj`(`Project("{...}") = "<名稱>", "<相對路徑>.tsproj", ...`)、(3) solution 資料夾底下的 `.tsproj`(深度 3,`.tcauto-backup` 除外);第一個有結果的來源決定(`data.tsprojSource` = `dte` / `sln` / `folder`)。4.6 實測時 4026 副本資料夾有 3 個 `.tsproj`(兩個舊副本),`.sln` 只參照一個，舊版只掃資料夾所以回 `INDEPENDENT_FILE_TSPROJ_AMBIGUOUS`。`Set-TcProjectVariantConfig` / `Set-TcCurrentVariant` 與 `Add-TcAdsRoute -ProjectRoute` 的備份也只複製這一個 `.tsproj`。`.sln` 裡的絕對路徑直接採用、相對路徑以 `.sln` 資料夾為基準，解析失敗的那一行跳過、不影響其他行(review S3)。來源是 `dte` 時，存檔用 DTE 回報的 `FullName` 原樣去找專案，比對時兩邊都展開 8.3 短檔名(`ConvertTo-TcPathKey`,review S2),`data.tsproj` / `projectSaved` 一律是長檔名。
+- 之後模組用有 deadline 的 `Project.Save`(`Invoke-TcProjectSaveWithDeadline`)存檔,`.tsproj` 才會改成 `<... File="<x>.xti"/>`;關閉(False)要存檔 XAE 才會刪 `.xti` 和它的 `.bak`。最後比對存檔前後的 `.xti` 清單(`data.createdFiles` / `removedFiles`)。
+- ProduceXml 沒有對應欄位(`Set-TcTreeItemXml` 做不到);PLC project 獨立存檔後它的 mapping 改存到 `_Config\PLC\<Plc>.xti` 的 `<Mappings>`(probe 第 21 題,[InfoSys 7738192779](https://infosys.beckhoff.com/content/1033/tc3_userinterface/7738192779.html))。XAE 自己寫的檔，不需要 `Reset-TcSolution`。
+
+### INDEPENDENT_FILE_UNSUPPORTED
+
+- **現象**:`SaveInOwnFile` 讀不到，或 setter 回 S_OK 但讀回不變(這個 item 不能獨立存檔;`data.readback`)。磁碟沒有變。setter 已呼叫，所以有記 BUILD_REQUIRED。
+- **下一步**:改用可以獨立存檔的節點(PLC project `TIPC^<Plc>`、NC 軸、NC task、TcCOM 實例)。
+
+### INDEPENDENT_FILE_WRITE_FAILED
+
+- **現象**:setter 丟例外。`data.backupPath` / `backupFiles` 是改之前的備份。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog,再重跑。
+
+### INDEPENDENT_FILE_SAVE_FAILED
+
+- **現象**:讀回已經是要的值(開啟時 `.xti` 已寫出),但 `Project.Save` 失敗或逾時,`.tsproj` 還沒更新;改動在 XAE 記憶體。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog、確認 `.tsproj` 不是唯讀，再用同樣參數重跑(讀回相同會直接回 `written = false`,這時改用 XAE 的 Save All 或 `Reset-TcSolution -SaveProjectChanges`)。
+
+### INDEPENDENT_FILE_TSPROJ_AMBIGUOUS
+
+- **現象**:決定不了要存哪個 `.tsproj`。來源依序是 DTE 載入的專案、`.sln` 參照的 `.tsproj`、solution 資料夾底下的 `.tsproj`(見上面「做法」);第一個有結果的來源列出不只一個檔(`data.tsprojSource` 是那個來源,`data.tsprojFiles` 是它列出的檔)。設定之後要存檔，所以在備份與 setter 之前就停下(review S12),什麼都沒改。只有資料夾裡有舊副本、但 DTE 或 `.sln` 只指到一個時**不會**再回這個碼(4.6 B2)。
+- **下一步**:`tsprojSource` = `dte` / `sln`:solution 真的有多個 TwinCAT 專案，請在 XAE 手動勾 Independent Project File。`folder`(沒有 DTE 連線，`.sln` 也沒參照 `.tsproj`):先 `Connect-TcIde`(MCP `ConnectIde`)連上開著這個 solution 的 IDE 再重跑;仍是 `folder` 就把多餘的 `.tsproj` 移出 solution 資料夾後重跑。
+
+### INDEPENDENT_FILE_VERIFY_FAILED
+
+- **現象**:讀回對、也存檔了，但磁碟不符：開啟後 `_Config` 底下的 `data.expectedFile` 不是新寫出、大小 / LastWriteTime 也沒變(別的新 `.xti` 或原本就在、沒動過的同名檔都不算;`data.writtenFiles`);或關閉後原本的 `.xti` 還在。
+- **下一步**:看 solution 的 `_Config` 目錄;要還原就把 `data.backupFiles` 複製回去再 `Reset-TcSolution`。
+
+### ADS route(task 4.5):做法
+
+- **節點**:`TIRR`(ItemName `Routes`,ItemType 31;TE1000 v1.7.0 §6.3.11 p.211、§6.3.17 p.220–221、§6.4 p.222–225)。ProduceXml 是**目前 target**(`Set-TcTarget`)的 route 表:`RoutePrj/Target`、`ActualRoutes`、`StaticRoutes`(Name、Address、NetId、Type、有時 Flags)、`ProjectRoutes`、`TargetList`(probe 第 22 題)。`Get-TcAdsRoutes`(MCP `GetAdsRoutes`)唯讀。
+- **搜尋**:`Find-TcAdsTarget`(`FindAdsTargets`)送 `BroadcastSearch` 或 `Search`(4020.10 起)。**target 不是本機 system 時 XAE 直接拒絕**(本機 UmRT 也算不是;probe 第 23 題),模組不會自動切 target,回 `ROUTE_SEARCH_REQUIRES_LOCAL_TARGET`。本機時同步約 4.05 s;probe 一台都沒找到，所以空清單不代表網路上沒有 target。
+- **新增**:`Add-TcAdsRoute`(`AddAdsRoute`)送 `AddRoute`(要遠端帳密)或 `-ProjectRoute` 的 `AddProjectRoute`(只寫專案)。**未實測**(沒有第二台 target,probe 第 24、25、27 題)。密碼只收 `-PasswordEnv`(環境變數名稱，只讀 Process scope,名稱一定要是 `TCAUTO_ROUTE_PW` 或 `TCAUTO_ROUTE_PW_<後綴>`,其他名稱回 `INVALID_PARAMS`,避免拿它讀別的環境變數;MCP 要在 client 設定的 server `env` 裡設)或 PowerShell 的 `SecureString`,回傳、錯誤訊息、hint、log、備份都不含密碼與 XML。AddRoute 的帳密在網路上只用固定 key 保護(Beckhoff Security Advisory 2017-002,CVE-2017-16718),只在可信網路用。只能建未加密的 route(手冊 p.220)。
+- **密碼遮罩**:所有 tree tool 的 ProduceXml(`Get-TcTreeItemXmlText`)、備份檔、錯誤訊息都把 `*Password` / `*Pwd` 元素與 attribute 的值換成 `***`(AddRoute 的 `<Password>` 是明文,TISY 的 `<LogonPassword>`「stored in the project」,手冊 p.220、p.222)。
+- **刪除 route:不支援**。手冊 p.220:「It is not possible to delete items directly via the Automation Interface」,只能改 `StaticRoutes.xml` 再重啟 TwinCAT service——重啟會把本機 UmRT(`TcSystemServiceUm`)一起停掉，所以沒有做成 tool。實際路徑(probe 第 26 題，實測 2026-11-01 本機 TwinCAT 3.1 / Windows 11):
+  - XAR(TcSysSrv):`%TWINCAT3DIR%\Target\StaticRoutes.xml` = `C:\Program Files (x86)\Beckhoff\TwinCAT\3.1\Target\StaticRoutes.xml`,一般使用者只有讀(要 admin)。
+  - UmRT:`C:\ProgramData\Beckhoff\TwinCAT\3.1\Runtimes\<name>\3.1\Target\StaticRoutes.xml`(例如 `UmRT_Default`),一般使用者可寫([InfoSys TF6310 UmRT 範例路徑](https://infosys.beckhoff.com/content/1033/tc170x_tc3_usermode_runtime/15569027467.html))。
+  - 手冊寫的 `C:\TwinCAT\3.1\Target\StaticRoutes.xml` 在這台不存在，不要寫死。
+  - 手動刪除：先備份該檔，刪掉對應的 `<Route>`(Name + NetId),存檔後重啟 TwinCAT service(UmRT 要再照 [agent-brief-realmachine.md](agent-brief-realmachine.md)「UmRT 復原」啟動,`Enable-TcConfig -Force`)。
+
+### ROUTE_READ_FAILED
+
+- **現象**:`TIRR` 的 ProduceXml 沒有 `TreeItem/RoutePrj`。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog、`Get-TcTreeItem -Path TIRR` 確認後重跑。
+
+### ROUTE_SEARCH_REQUIRES_LOCAL_TARGET
+
+- **現象**:目前 target(`data.target`)不是本機 system(`data.localNetId`,registry `HKLM\SOFTWARE\[WOW6432Node\]Beckhoff\TwinCAT3\System` 的 AmsNetId),或 XAE 回 "Broadcast search only works on local target system"。什麼都沒送;模組不會自動切 target。
+- **下一步**:`Set-TcTarget -AmsNetId <data.localNetId> -NoPlatformSwitch` → `Find-TcAdsTarget` → `Set-TcTarget -AmsNetId <data.target>` 切回來(切回時平台檢查照常)。
+
+### ROUTE_SEARCH_FAILED
+
+- **現象**:搜尋的 ConsumeXml 丟了其他例外。
+- **下一步**:`Get-TcIdeModalDialog` 檢查 dialog 後重跑。
+
+### ROUTE_ALREADY_EXISTS
+
+- **現象**:TIRR(目前 target 的 route 表)已經有這個 NetId 的 route(`data.existingRoutes`)。什麼都沒送。
+- **下一步**:`Get-TcAdsRoutes` 確認;不需要再加。
+
+### ROUTE_PASSWORD_MISSING
+
+- **現象**:AddRoute 沒有密碼來源(或 PowerShell 同時給了 `-PasswordEnv` 和 SecureString 密碼),或 `-PasswordEnv` 指的環境變數在這個行程(Process scope,不看 User scope)是空的。message 只把 `-PasswordEnv` 寫成參數(MCP 端由 `mcp-server/lib/tools.js` 的 `rewriteResultHints` 改寫成 `PasswordEnv`);SecureString 密碼只有 PowerShell 有：沒給密碼來源的 message 完全不提它(MCP 也會看到這條),只有「兩個都給」(只有 PowerShell 能觸發)的 message 用文字提到，不寫成 `-Password`(phase3-4.6 N4 / review N5,已修:之前 MCP 會讀到不存在的 `-Password` 參數)。
+- **下一步**:在執行模組的行程設定環境變數(MCP:client 設定裡 server 的 `env`),變數名稱是 `TCAUTO_ROUTE_PW` 或 `TCAUTO_ROUTE_PW_<後綴>`,再 `Add-TcAdsRoute -PasswordEnv <名稱>`(MCP `AddAdsRoute PasswordEnv=<名稱>`);不要把密碼當參數值傳。
+
+### ROUTE_ADD_FAILED
+
+- **現象**:XAE 拒絕 AddRoute / AddProjectRoute。訊息已去掉密碼與 XML(`Protect-TcSecretText`)。
+- **下一步**:確認遠端 IP / NetId / 帳號與網路,`Get-TcIdeModalDialog` 檢查 dialog,`Get-TcAdsRoutes` 看目前狀態。
+
+### ROUTE_VERIFY_FAILED
+
+- **現象**:指令有返回，但 TIRR 讀回沒有這個 NetId(AddRoute 看 StaticRoutes / ActualRoutes,project route 看 ProjectRoutes)。TIRR 只顯示目前 target 的 route 表;AddRoute 實際改的是哪一端的表沒實測。
+- **下一步**:`Get-TcAdsRoutes`;必要時 `Set-TcTarget` 切到另一端再看。
 
 ## 已知限制
+
+使用者向的已知限制清單(現象、影響、繞過方式、issue)與真機驗證範圍:[known-limitations.md](known-limitations.md)。
 
 | 限制 | 說明 | 繞法 |
 |---|---|---|
@@ -520,11 +1400,14 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 | UIA 看不到的 dialog 仍會擋 quit | 標題為空等 UIA 掃描抓不到的 modal,`Disconnect-TcIde -Quit` 的事前檢查看不到,`Solution.Close` / `DTE.Quit` 照樣無限阻塞;經 MCP 時會先撞到 `BRIDGE_TIMEOUT`,走不到 `-Kill` | `Stop-Process -Id <data.ideProcessId>`(MCP 結果的 `data.lastIde.ideProcessId`),再重新 `Connect-TcIde` |
 | FB `VAR_INPUT` 寫不進去 | PLC 每個 scan 覆寫 FB 輸入 | 在 MAIN 宣告獨立變數餵 FB,寫 MAIN 層級變數 |
 | `Watch-TcVariable` 的 `samples` 被截短 | 預設只回最後 `-KeepLast` 筆(有 `-Until` 20、沒有 50),免得 50 筆 × 多變數塞爆 AI context;`sampleCount` 仍是總數,`truncated=true` 表示有丟 | 要全部就給大一點的 `-KeepLast`;等某個值用 `-Until "<Path> <op> <value>"`(`== != > < >= <=`,`<Path>` 要在 -Path 內,否則 `INVALID_PARAMS`),命中立刻返回 `untilMet=true` / `untilSample` / `elapsedMs` |
-| MCP 同回合平行 tool call 順序 | client 平行送出的 call 到達 server 的順序不保證;bridge 嚴格 FIFO 一次執行一個,但 FIFO 的順序 = 到達順序 | 看每個結果 `data.seq` / `startedAt` / `finishedAt` 判斷實際順序;有因果的步驟(寫參數 → 下命令 → 觀察)分回合送 |
+| `New-TcTestCase` / `Invoke-TcTest` 的 `-WaitMs` 是固定盲等 | 不建議使用(deprecated):不管 PLC 多快都等滿,太短又會誤判 | 改用 `-WaitUntil @{Path;Operator;Expected}` + `-WaitTimeoutMs`(預設 5000):條件成立立刻跑 assertions;逾時該 case 判 Fail,結果 `waitTimedOut=true`、`lastValues`(最後讀到的值)、`waitMs`(實際等待)。`WaitUntil` 格式錯(未知 key / Operator、缺 Path 或 Expected、`WaitTimeoutMs` 不在 1..600000)回 `INVALID_PARAMS`,不寫任何 setup |
+| MCP 同回合平行 tool call 順序 | client 平行送出的 call 到達 server 的順序不保證;bridge 嚴格 FIFO 一次執行一個,但 FIFO 的順序 = 到達順序 | 看每個結果的 `order.seq` / `order.startedAt` / `order.finishedAt` 判斷實際順序(data 是物件時 `data.seq` 等也有;data 是陣列時只在 `order`,#57);有因果的步驟(寫參數 → 下命令 → 觀察)分回合送 |
 
 ## 真機驗證腳本
 
-`tests/Integration/` 的手動腳本需要真實環境:`bool-write.ps1`、`write-verify.ps1`、`list-symbols.ps1`、`full-cycle.ps1`、`lifecycle-smoke.ps1`、`login-logout.ps1`、`build-errors.ps1`(注入 C0046 錯誤驗證 `Build-TcProject` 的 `errorItems`,只對複本跑)、`reload-experiment.ps1`(磁碟改 .TcPOU 的 reload 行為,S0a/S0b/S2a/S2b/S3/S3b 六種情境,只對複本跑)。用法見 `tests/Integration/README.md`。`false-success.ps1`:#28 / #32 的真機情境(少 Build.0、多 PLC readback、nested 讀值、Run 退回 Config);`tests/Unit/activate-timeout.ps1`:Activate deadline 的 mock 測試,不需 IDE。`tests/Unit/platform-project-mismatch.ps1`:solution platform / project platform 檢查(`PLATFORM_PROJECT_MISMATCH`、.sln index 對應、讀回失敗還原)的 mock 測試,不需 IDE。
+`tests/Integration/` 的手動腳本需要真實環境:`bool-write.ps1`、`write-verify.ps1`、`list-symbols.ps1`、`full-cycle.ps1`、`lifecycle-smoke.ps1`、`login-logout.ps1`、`build-errors.ps1`(注入 C0046 錯誤驗證 `Build-TcProject` 的 `errorItems`,只對複本跑)、`reload-experiment.ps1`(磁碟改 .TcPOU 的 reload 行為,S0a/S0b/S2a/S2b/S3/S3b 六種情境,只對複本跑)。用法見 `tests/Integration/README.md`。`false-success.ps1`:#28 / #32 的真機情境(少 Build.0、多 PLC readback、nested 讀值、Run 退回 Config);`tests/Unit/activate-timeout.ps1`:Activate deadline 的 mock 測試,不需 IDE。`tests/Unit/blocked-solution-ide.ps1`:`Connect-TcIde -SolutionPath` 遇到被擋住的 IDE(#29:session record / dialog 路徑 / 視窗標題、attach 與否、證據矛盾、pid 重用、失敗不留舊連線、不另開 IDE)的 mock 測試,不需 IDE。`tests/Unit/clear-project.ps1`:`Clear-TcProject` 讀回(`cleanVerified`、`LIBRARY_UNRESOLVED` 與 `-AllowUnresolvedLibrary`、`CLEAN_UNVERIFIED`、`CLEAN_FAILED`、`CLEAN_TIMEOUT`、`nullReads` 逾時)的 mock 測試,不需 IDE。`tests/Unit/platform-project-mismatch.ps1`:solution platform / project platform 檢查(`PLATFORM_PROJECT_MISMATCH`、.sln index 對應、讀回失敗還原)的 mock 測試,不需 IDE。
 
+- `lifecycle-smoke.ps1 -AllowUnresolvedLibrary`:`03a` 的 `Clear-TcProject` 帶 `-AllowUnresolvedLibrary`,給已知缺 library 的複本用(A 組 Festo NoVisu,見「CLEAN_LIBRARY_UNRESOLVED」)。
+- `lifecycle-smoke.ps1 -StopAfterBuild`:只跑到 `03b`(Connect、target、`Clear-TcProject`、Build),不 Activate。runtime 不能 Activate 時用(例如 license 過期:Activate 失敗的「Target system reports a fatal error」會跳到**所有**連這個 target 的 XAE,別的 session 的也會,實測 2026-10-25,4024 32-bit XAE Shell 與 4026 VS2022 同時連本機 UmRT)。
 - `lifecycle-smoke.ps1 -SolutionPlatform '<name>'`:在 Connect 與 Build 之間多一步 `02b-platform`(`Set-TcTarget -Platform`);`02-set-target` 改帶 `-NoPlatformSwitch`(只換 NetId,不會因 `PLATFORM_UNKNOWN` 失敗)。UmRT 必帶 `'TwinCAT OS (x64)'`(B 組 35/35;這台 UmRT 不支援 TARGETINFO)。smoke 與 `multi-ide.ps1` 的 Clean 都改成 `Clean($false)` + 輪詢(VS2022 的 wait 版不返回)。
 - `mcp-server/scripts/lifecycle-client.mjs`(手動,需真 IDE + runtime):經 MCP server 跑 `RunLifecycle` → `GetSystemState` → 兩次 `ReadVariable`(task cycle counter 必須增加)→ `DisconnectIde Quit=true`。參數 `--sln`(必填)、`--progid`(預設 `VisualStudio.DTE.17.0`)、`--netid`、`--platform`、`--read <path>`;`--expect-fail <CODE> [--fail-platform <platform>]` 先跑一次帶 `Platform=<fail-platform>` 的 `RunLifecycle` 並要求該 error code(例 `--expect-fail ACTIVATE_FAILED --fail-platform "TwinCAT RT (x64)"`)。環境變數 `TWINCAT_MODULE_PATH`、`TWINCAT_MCP_POWERSHELL`;exit code = 失敗步驟數。

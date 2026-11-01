@@ -9,7 +9,8 @@
 .PARAMETER Params
     JSON string of parameters to pass to the operation.
 .EXAMPLE
-    pwsh Invoke-TwinCATAutomation.ps1 --operation NewProject --params '{"name":"MyProject","path":"C:\\Projects"}'
+    pwsh Invoke-TwinCATAutomation.ps1 --operation ConnectIde --params '{"SolutionPath":"C:\\Projects\\MyProject\\MyProject.sln"}'
+    (NewProject only works on an IDE with no solution open, otherwise SOLUTION_ALREADY_OPEN, #70.)
 #>
 param(
     [Parameter(Mandatory = $false)]
@@ -42,6 +43,25 @@ $operationMap = @{
     'AddGvl'          = 'Add-TcGvl'
     'AddDut'          = 'Add-TcDut'
     'AddLibrary'      = 'Add-TcLibrary'
+    'AddInterface'    = 'Add-TcInterface'
+    'AddPouMember'    = 'Add-TcPouMember'
+    # Library Manager (the modifying ones except AddPlaceholder default to DryRun)
+    'GetLibraries'    = 'Get-TcLibraries'
+    'AddPlaceholder'  = 'Add-TcLibraryPlaceholder'
+    'RemoveReference' = 'Remove-TcLibraryReference'
+    'InstallLibrary'  = 'Install-TcLibrary'
+    'UninstallLibrary' = 'Uninstall-TcLibrary'
+    'FreezePlaceholder' = 'Lock-TcLibraryPlaceholder'
+    # PLC tasks and program calls (DryRun by default)
+    'AddPlcTask'      = 'Add-TcPlcTask'
+    'LinkProgramToTask' = 'Add-TcTaskProgram'
+    'UnlinkProgramFromTask' = 'Remove-TcTaskProgram'
+    # PLCopen XML (Import defaults to DryRun)
+    'ExportPlcOpen'   = 'Export-TcPlcOpen'
+    'ImportPlcOpen'   = 'Import-TcPlcOpen'
+    # Library file and archives (write a file, the project is not changed)
+    'SaveAsLibrary'   = 'Save-TcPlcLibrary'
+    'SaveArchive'     = 'Save-TcArchive'
     # PLC Code
     'WritePouCode'    = 'Write-TcPouCode'
     'GetPouCode'      = 'Get-TcPouCode'
@@ -49,8 +69,39 @@ $operationMap = @{
     'IoScan'          = 'Invoke-TcIoScan'
     'GetIoTree'       = 'Get-TcIoTree'
     'SetVariableLink' = 'Set-TcVariableLink'
+    'RemoveVariableLink' = 'Remove-TcVariableLink'
+    # NC axes (DryRun by default)
+    'AddNcTask'       = 'Add-TcNcTask'
+    'AddNcAxis'       = 'Add-TcNcAxis'
+    'SetNcAxisParameter' = 'Set-TcNcAxisParameter'
+    'LinkNcAxis'      = 'Connect-TcNcAxisToPlc'
+    # TcCOM modules (the modifying ones default to DryRun)
+    'AddTcComModule'  = 'Add-TcComModule'
+    'GetTcComParameter' = 'Get-TcComModuleParameter'
+    'SetTcComParameter' = 'Set-TcComModuleParameter'
+    'SetTcComContext' = 'Set-TcComModuleContext'
+    # Project variants (the modifying ones default to DryRun)
+    'GetVariants'     = 'Get-TcProjectVariants'
+    'SetVariantConfig' = 'Set-TcProjectVariantConfig'
+    'SwitchVariant'   = 'Set-TcCurrentVariant'
+    'SetIndependentFile' = 'Set-TcIndependentFile'
+    # ADS routes (AddAdsRoute defaults to DryRun; there is no remove, see docs/troubleshooting.md)
+    'GetAdsRoutes'    = 'Get-TcAdsRoutes'
+    'FindAdsTargets'  = 'Find-TcAdsTarget'
+    'AddAdsRoute'     = 'Add-TcAdsRoute'
+    # Generic tree items (prefer the dedicated tools; the modifying ones default to DryRun)
+    'LookupTreeItem'  = 'Get-TcTreeItem'
+    'ProduceXml'      = 'Get-TcTreeItemXml'
+    'CreateChild'     = 'New-TcTreeItem'
+    'ConsumeXml'      = 'Set-TcTreeItemXml'
+    'DeleteChild'     = 'Remove-TcTreeItem'
+    'ExportChild'     = 'Export-TcTreeItem'
+    'ImportChild'     = 'Import-TcTreeItem'
     # Build & Deploy
     'BuildProject'    = 'Build-TcProject'
+    'CleanProject'    = 'Clear-TcProject'
+    'CheckAllObjects' = 'Test-TcPlcProject'
+    'GenerateBootProject' = 'New-TcBootProject'
     'GetBuildErrors'  = 'Get-TcBuildErrors'
     'SetTarget'       = 'Set-TcTarget'
     'EnableConfig'    = 'Enable-TcConfig'

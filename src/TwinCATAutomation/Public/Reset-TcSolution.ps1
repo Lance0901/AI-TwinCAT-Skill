@@ -22,9 +22,11 @@ function Reset-TcSolution {
             you want to reload the project?" (Kind 'reload-prompt', reloadTarget 'project').
             This one is answered Yes: XAE reloads the project itself, so no close / reopen
             is needed.
-        Write-TcPouCode / Add-TcPou write into the IDE's edit buffer through COM (the file
-        on disk is only written when the IDE saves, e.g. before a Build), so they never
-        trigger the prompt and never need this.
+        Write-TcPouCode / Add-TcPou write through COM, so they never trigger the prompt and
+        never need this. Add-TcPou / Add-TcDut / Add-TcGvl / Add-TcLibrary save the project file
+        (.plcproj) themselves (#76); a new object whose .plcproj entry was never saved (e.g.
+        created in the XAE GUI or through raw COM) would be dropped by Solution.Close, which is
+        what step 1b guards against.
 
         Steps:
           1. Get-TcIdeModalDialog, repeated while reload prompts keep coming (at most 5):
@@ -44,6 +46,37 @@ function Reset-TcSolution {
           LookupTreeItem('TIPC'). If Connect-TcIde fails (the previous connection state is
           restored) or the probe fails, the full path below runs on the old DTE
           (data.yesPathError says why).
+          1b. unsaved project structure (#76; skipped with -DiscardProjectChanges): DTE
+             Project.Saved / IsDirty do not report an unsaved CreateChild (measured 2026-10-28,
+             4026 VisualStudio.DTE.17.0), so Get-TcUnsavedPlcObject compares the top-level PLC
+             objects in XAE (POU / DUT / GVL / ITF) with the <Compile Include>
+             list of each PLC's .plcproj on disk (data.projectCheck: per PLC checked / reason,
+             missingOnDisk [file, relativePath, path, fileExists], extraOnDisk, complete).
+             A PLC whose .plcproj cannot be located or read (e.g. an independent project file,
+             an .xti; not verified) gets checked = false + reason and is skipped, not an error.
+             "XAE has an object the .plcproj on disk does not list" cannot be told apart from
+             "someone deleted it on disk", so nothing is saved by default:
+             - no difference, or only extraOnDisk (the .plcproj lists objects XAE does not
+               have: the reopen loads the disk version, XAE loses nothing; recorded in
+               data.projectCheck only): go on.
+             - missingOnDisk not empty, no switch: PROJECT_UNSAVED_CHANGES,
+               nothing saved, nothing closed (the message and data list the differences).
+             - -SaveProjectChanges (the caller keeps the XAE version): Save-TcPlcProject (DTE
+               Project.Save of the .tsproj, deadline -> PROJECT_SAVE_TIMEOUT) and the .plcproj is
+               read back with the relative path of each object; data.savedProjects. Still
+               REFUSED (PROJECT_UNSAVED_CHANGES, data.saveRefused, nothing saved or closed) when a
+               reload prompt was handled in step 1 (dismissedReloadPrompt), when an object of
+               missingOnDisk has no .TcPOU / .TcDUT / .TcGVL / .TcIO on disk at its relative
+               path (deleted on disk), or when ANY PLC of the same .tsproj (Project.Save writes
+               the .tsproj and every .plcproj below it; a PLC whose .tsproj is unknown counts as
+               the same) could not be compared (checked = false), was compared incompletely
+               (complete = false) or has extraOnDisk.
+               Save / readback failure -> PROJECT_SAVE_FAILED (or IDE_MODAL_DIALOG), nothing closed.
+             - -DiscardProjectChanges (the disk version wins): step 1b is skipped.
+             Unsaved library references, tasks or I/O changes are not detected (known limit).
+             What Project.Save writes (measured 2026-10-28, 4026 VisualStudio.DTE.17.0): the
+             project files .tsproj and .plcproj; a dirty plain text document was NOT saved. Whether unsaved
+             content of a PLC editor (a POU edited in the GUI) is written was NOT verified.
           2. Documents.CloseAll(vsSaveChangesNo): XAE restores the document windows of
              the last session when a solution is (re)opened, so a changed .TcPOU that
              stays open would trigger the prompt again on the next disk edit.
@@ -58,11 +91,20 @@ function Reset-TcSolution {
              data.sameIde tells whether the previous IDE pid was reused.
         The ADS connection is not touched. No dialog, no Start-Sleep beyond the polls.
     .PARAMETER SolutionPath
-        .sln to reopen. Default: the solution Connect-TcIde / Open-TcProject opened
+        Solution file (.sln) to reopen. Default: the solution Connect-TcIde / Open-TcProject opened
         ($script:TcSolutionPath), else the solution currently open in the IDE.
     .PARAMETER TimeoutSec
         Expected upper bound for each of Documents.CloseAll, Solution.Close and
         Solution.Open (Invoke-TcComRetry -TimeoutSec). Default 120.
+    .PARAMETER DiscardProjectChanges
+        Skip step 1b: close without saving even when PLC objects in XAE are missing from
+        the .plcproj on disk (they are dropped). Use after PROJECT_UNSAVED_CHANGES when the disk
+        version is the one to keep. Not together with -SaveProjectChanges (INVALID_PARAMS).
+    .PARAMETER SaveProjectChanges
+        Step 1b keeps the XAE version: objects that XAE has and the .plcproj on disk does not
+        list are saved (project files only) before closing, unless the disk shows a change
+        (see step 1b: refused with PROJECT_UNSAVED_CHANGES, data.saveRefused). Use after
+        PROJECT_UNSAVED_CHANGES when the objects in XAE are the ones to keep.
     .EXAMPLE
         # AI changed MAIN.TcPOU on disk while it was open in an XAE editor:
         Reset-TcSolution
@@ -78,6 +120,15 @@ function Reset-TcSolution {
         data.answeredYes           the project reload prompt was answered Yes (our click was sent)
         data.reopenedSolution      Solution.Close + Solution.Open were done (false on the
                                    Yes-only path)
+        data.projectCheck          step 1b: checked, plcs[] (plc, checked, reason, plcproj, tsproj,
+                                   warning, missingOnDisk[], extraOnDisk, complete, visited),
+                                   visited, sec; or checked = false + reason ($null on the
+                                   Yes-only path)
+        data.savedProjects         project files saved by step 1b (-SaveProjectChanges only): plc,
+                                   plcproj, tsproj, savedFiles, savedObjects, plcprojChanged,
+                                   saveSec, warning (empty when nothing was saved)
+        data.saveRefused           -SaveProjectChanges refused: [{plc, reason}] (plc '*' = not one
+                                   PLC, e.g. a reload prompt handled in step 1)
         data.closedDocuments       documents closed before Solution.Close
         data.closed                Solution.Close returned
         data.closeSec              seconds for CloseAll + Solution.Close
@@ -91,10 +142,27 @@ function Reset-TcSolution {
                                    as reported by Connect-TcIde
         data.ownedBySession        this session launched the IDE (Disconnect-TcIde -Kill is
                                    allowed), even though selectedBy now says solution-match
-        Errors: NOT_CONNECTED, NO_SOLUTION, FILE_NOT_FOUND, IDE_MODAL_DIALOG,
+        Errors: INVALID_PARAMS (both -SaveProjectChanges and -DiscardProjectChanges), NOT_CONNECTED, NO_SOLUTION, FILE_NOT_FOUND, IDE_MODAL_DIALOG, RESET_SOLUTION_MISMATCH
+        (the IDE has another solution open than the module expected; nothing closed, #29),
+        RESET_SOLUTION_UNVERIFIED (the open solution could not be read to compare; nothing closed),
+        PROJECT_SAVE_FAILED / PROJECT_SAVE_TIMEOUT / PROJECT_UNSAVED_CHANGES (step 1b, nothing closed),
         SOLUTION_CLOSE_FAILED, PROJECT_OPEN_FAILED (or IDE_BUSY / IDE_TIMEOUT /
         IDE_CRASHED from the COM calls), and any Connect-TcIde error code when the
         reconnect fails (data.closed / data.reopened say how far it got).
+        BUILD_REQUIRED (#65): once XAE may hold project files reloaded from disk the solution
+        ($path, the .sln this call reopens; after a Yes reload - success or failure - ALSO the
+        module's solution path at the start and the one RESET_SOLUTION_MISMATCH read, every
+        distinct one of them) is recorded as 'code-changed' (Register-TcCodeChange;
+        data.buildRequired / data.stateWarning): success on either path; every failure after a
+        project reload prompt was answered Yes (data.answeredYes: modal dialog, reload prompt
+        handling, reconnect, solution check, Documents.CloseAll, Solution.Close, Solution.Open);
+        PROJECT_OPEN_FAILED in any case (the solution may be half open); a failed reconnect
+        after Solution.Open. Not recorded: a failure before anything was reloaded (NO_SOLUTION,
+        FILE_NOT_FOUND, a dialog / RESET_SOLUTION_* / close failure without a Yes). This cmdlet is the
+        way to pick up files changed ON DISK, which the module cannot see, so Enable-TcConfig
+        and Enter-TcPlcOnline refuse until a complete Build-TcProject. A disk edit that XAE
+        reloads by itself (file not open in an editor, no Reset-TcSolution) is not recorded
+        (known limit, docs/troubleshooting.md BUILD_REQUIRED).
     #>
     [CmdletBinding()]
     param(
@@ -103,8 +171,19 @@ function Reset-TcSolution {
 
         [Parameter()]
         [ValidateRange(5, 600)]
-        [int]$TimeoutSec = 120
+        [int]$TimeoutSec = 120,
+
+        [Parameter()]
+        [switch]$DiscardProjectChanges,
+
+        [Parameter()]
+        [switch]$SaveProjectChanges
     )
+
+    if ($DiscardProjectChanges -and $SaveProjectChanges) {
+        return New-TcResult -Success $false -ErrorCode 'INVALID_PARAMS' `
+            -ErrorMessage '-SaveProjectChanges (keep the XAE version) and -DiscardProjectChanges (keep the disk version) exclude each other; nothing was done.'
+    }
 
     try { Assert-TcConnection } catch {
         return New-TcResult -Success $false -ErrorMessage $_.Exception.Message -ErrorCode 'NOT_CONNECTED'
@@ -199,6 +278,49 @@ function Reset-TcSolution {
         $data
     }
 
+    # #65: a failure AFTER XAE reloaded the project from disk (answeredYes) is recorded as
+    # code-changed for $path (the files XAE now holds may differ from the last complete build);
+    # -Always for a failure that may have left the solution half open (Solution.Open).
+    # The Yes reload happened in the solution the IDE had open, i.e. the module's
+    # $script:TcSolutionPath at the start (Enable-TcConfig / Enter-TcPlcOnline check that key),
+    # or the solution the IDE reports (RESET_SOLUTION_MISMATCH). Which one XAE really reloaded is
+    # not known for sure, so after a Yes reload EVERY candidate is recorded: $path, the start
+    # solution and the reported one (empty ones dropped, one record per solution key).
+    $leaf = [IO.Path]::GetFileName([string]$path)
+    $startSolution = [string]$script:TcSolutionPath
+    function Register-TcResetChange {
+        param([object]$Result, [string]$Change, [string[]]$Solutions)
+        $seen = @{}
+        $warnings = [System.Collections.Generic.List[string]]::new()
+        $out = $Result
+        foreach ($s in $Solutions) {
+            if ([string]::IsNullOrWhiteSpace($s)) { continue }
+            $k = ConvertTo-TcSolutionKey $s
+            if ($seen.ContainsKey($k)) { continue }
+            $seen[$k] = $true
+            # each call may set data.stateWarning: clear it first, collect every one
+            if ($null -ne $out -and $null -ne $out.PSObject.Properties['data'] -and $null -ne $out.data -and $out.data -isnot [System.Collections.IDictionary]) {
+                $out.data.PSObject.Properties.Remove('stateWarning')
+            }
+            $out = Register-TcCodeChange -Result $out -SolutionPath $s -Change $Change
+            $wp = $out.data.PSObject.Properties['stateWarning']
+            if ($null -ne $wp -and -not [string]::IsNullOrWhiteSpace([string]$wp.Value) -and -not $warnings.Contains([string]$wp.Value)) { $warnings.Add([string]$wp.Value) }
+        }
+        if ($null -ne $out -and $warnings.Count -gt 0) { $out.data | Add-Member -NotePropertyName 'stateWarning' -NotePropertyValue ($warnings -join '; ') -Force }
+        $out
+    }
+    function Complete-TcResetFailure {
+        param([object]$Result, [string]$Step, [switch]$Always, [string]$ReloadedSolution)
+        if ($progress.answeredYes) {
+            $change = "Reset-TcSolution $leaf (project reloaded from disk, then $Step failed)"
+            return Register-TcResetChange -Result $Result -Change $change -Solutions @($path, $startSolution, $ReloadedSolution)
+        }
+        if ($Always) {
+            return Register-TcCodeChange -Result $Result -SolutionPath $path -Change "Reset-TcSolution $leaf ($Step failed, solution may be half open)"
+        }
+        $Result
+    }
+
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
     # --- 1. modal dialogs: reload prompts are answered (project: Yes, file: WM_CLOSE), anything else is reported ---
@@ -210,11 +332,11 @@ function Reset-TcSolution {
         if ($null -eq $dialog) { break }
         if ([string]$dialog.Kind -ne 'reload-prompt') {
             $op = if ($progress.dismissedReloadPrompt) { 'Reset-TcSolution (after dismissing the reload prompt)' } else { 'Reset-TcSolution (Documents.CloseAll / Solution.Close)' }
-            return New-TcModalDialogResult -Dialog $dialog -Operation $op -Data (Get-ProgressData)
+            return Complete-TcResetFailure -Step 'modal dialog check' -Result (New-TcModalDialogResult -Dialog $dialog -Operation $op -Data (Get-ProgressData))
         }
         $handled++
         if ($handled -gt 5) {
-            return New-TcModalDialogResult -Dialog $dialog -Operation 'Reset-TcSolution (reload prompts keep appearing; 5 dismissed)' -Data (Get-ProgressData)
+            return Complete-TcResetFailure -Step 'reload prompt handling' -Result (New-TcModalDialogResult -Dialog $dialog -Operation 'Reset-TcSolution (reload prompts keep appearing; 5 dismissed)' -Data (Get-ProgressData))
         }
         $target = [string]$dialog.ReloadTarget
         if ($target -eq 'project' -or [string]::IsNullOrWhiteSpace([string]$progress.reloadTarget)) { $progress.reloadTarget = $target }
@@ -244,8 +366,8 @@ function Reset-TcSolution {
 
         $closeResult = Close-TcReloadPrompt -Dialog $dialog
         if (-not $closeResult.Dismissed) {
-            return New-TcModalDialogResult -Dialog $dialog -Operation "Reset-TcSolution (reload prompt could not be dismissed: $($closeResult.Reason))" `
-                -Data (Get-ProgressData)
+            return Complete-TcResetFailure -Step 'reload prompt dismissal' -Result (New-TcModalDialogResult -Dialog $dialog -Operation "Reset-TcSolution (reload prompt could not be dismissed: $($closeResult.Reason))" `
+                -Data (Get-ProgressData))
         }
         $progress.dismissedReloadPrompt = $true
         $needReopen = $true
@@ -308,7 +430,8 @@ function Reset-TcSolution {
                 if ($null -ne $tipc) { try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($tipc) | Out-Null } catch { } }
             }
             if ($null -eq $probeError) {
-                return New-TcResult -Success $true -Data (New-ReconnectedData -ConnectData $connect.data -Extra ([ordered]@{ connectSec = $connectSec }) -Total $sw)
+                $ok = New-TcResult -Success $true -Data (New-ReconnectedData -ConnectData $connect.data -Extra ([ordered]@{ connectSec = $connectSec }) -Total $sw)
+                return Register-TcResetChange -Result $ok -Change "Reset-TcSolution $leaf (project reloaded from disk)" -Solutions @([string]$script:TcSolutionPath, $path, $startSolution)
             }
         }
         Write-Verbose "Reset-TcSolution: reconnect after the Yes reload failed ($probeError); doing the full close / reopen."
@@ -316,8 +439,144 @@ function Reset-TcSolution {
         $dte = $script:TcDte
         $progId = $script:TcProgId
         if ($null -eq $dte) {
-            return New-TcResult -Success $false -ErrorMessage "Project reload answered Yes, but the IDE is not usable afterwards: $probeError" `
-                -ErrorCode 'NOT_CONNECTED' -Data (Get-ProgressData -Extra @{ connectSec = $connectSec })
+            return Complete-TcResetFailure -Step 'reconnect' -Result (New-TcResult -Success $false -ErrorMessage "Project reload answered Yes, but the IDE is not usable afterwards: $probeError" `
+                -ErrorCode 'NOT_CONNECTED' -Data (Get-ProgressData -Extra @{ connectSec = $connectSec }))
+        }
+    }
+
+    # --- guard (#29): never close a solution the module did not expect in this IDE ---
+    # Connect-TcIde can attach a blocked IDE on evidence such as a session record; when the IDE
+    # turns out to have ANOTHER solution open than the module believes, closing it would hit
+    # someone else's work. Expected = the solution the module connected / opened (else $path).
+    $expected = if (-not [string]::IsNullOrWhiteSpace($script:TcSolutionPath)) { [string]$script:TcSolutionPath } else { $path }
+    # Fail closed: poll until Solution.FullName can be read (busy after a reload, $null for a
+    # moment), up to -TimeoutSec. Never readable -> RESET_SOLUTION_UNVERIFIED, nothing closed.
+    # '' (no solution open) is a valid answer and lets the reset go on.
+    $openNow = $null
+    $guardRead = $false
+    $guardError = $null
+    $guardSw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            $raw = Invoke-TcComRetry -MaxRetries 1 -OperationName 'Solution.FullName (guard)' -ScriptBlock { $gSol = $dte.Solution; if ($null -eq $gSol) { $null } else { $gSol.FullName } }
+            if ($null -ne $raw) { $openNow = [string]$raw; $guardRead = $true; break }
+            $guardError = 'Solution / Solution.FullName answered $null'
+        }
+        catch { $guardError = $_.Exception.Message }
+        if ($guardSw.Elapsed.TotalSeconds -ge $TimeoutSec) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $guardRead) {
+        return Complete-TcResetFailure -Step 'solution check' -Result (New-TcResult -Success $false `
+            -ErrorMessage "Reset-TcSolution not attempted: Solution.FullName of the IDE (pid $previousPid) could not be read within $TimeoutSec s ($guardError), so the open solution could not be compared with '$expected'. Nothing was closed." `
+            -ErrorCode 'RESET_SOLUTION_UNVERIFIED' -Hint (Get-TcErrorHint -Code 'RESET_SOLUTION_UNVERIFIED') `
+            -Data (Get-ProgressData -Extra @{ expectedSolution = $expected; guardError = $guardError; guardSec = [math]::Round($guardSw.Elapsed.TotalSeconds, 1) }))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($openNow)) {
+        $openNorm = try { [IO.Path]::GetFullPath($openNow) } catch { $openNow }
+        $expNorm = try { [IO.Path]::GetFullPath($expected) } catch { $expected }
+        if (-not [string]::Equals($openNorm, $expNorm, [StringComparison]::OrdinalIgnoreCase)) {
+            return Complete-TcResetFailure -Step 'solution check' -ReloadedSolution $openNorm -Result (New-TcResult -Success $false `
+                -ErrorMessage "Reset-TcSolution not attempted: the IDE (pid $previousPid) has '$openNorm' open, not '$expNorm' that the module expected. Nothing was closed." `
+                -ErrorCode 'RESET_SOLUTION_MISMATCH' -Hint (Get-TcErrorHint -Code 'RESET_SOLUTION_MISMATCH') `
+                -Data (Get-ProgressData -Extra @{ openSolution = $openNorm; expectedSolution = $expNorm }))
+        }
+    }
+
+    # --- 1b. unsaved project structure (#76): never save by default, never save editor documents ---
+    # "XAE has it, the .plcproj on disk does not" cannot be told apart from "someone deleted it on
+    # disk", so a difference stops the reset (PROJECT_UNSAVED_CHANGES) unless the caller chose a side.
+    $progress['projectCheck'] = $null
+    $progress['savedProjects'] = @()
+    if ($DiscardProjectChanges) {
+        $progress.projectCheck = [PSCustomObject]@{ checked = $false; reason = 'DiscardProjectChanges' }
+    }
+    else {
+        $checkSm = Get-TcSysManager
+        if ($null -eq $checkSm) {
+            $progress.projectCheck = [PSCustomObject]@{ checked = $false; reason = 'no ITcSysManager (no TwinCAT project in the solution)' }
+        }
+        else {
+            $unsaved = $null
+            try { $unsaved = Get-TcUnsavedPlcObject -SysManager $checkSm }
+            catch {
+                return Complete-TcResetFailure -Step 'project check' -Result (New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'PROJECT_SAVE_FAILED' -MessagePrefix 'Reset-TcSolution not attempted: comparing the PLC objects in XAE with the .plcproj on disk failed, nothing was closed' -Data (Get-ProgressData))
+            }
+            $plcInfo = @($unsaved.Plcs | ForEach-Object {
+                [PSCustomObject]@{ plc = $_.plc; checked = $_.checked; reason = $_.reason; plcproj = $_.plcproj; tsproj = $_.tsproj; warning = $_.warning
+                    missingOnDisk = @($_.missingOnDisk | ForEach-Object { [PSCustomObject]@{ file = $_.file; relativePath = $_.relativePath; path = $_.path; fileExists = $_.fileExists } })
+                    extraOnDisk = @($_.extraOnDisk); complete = $_.complete; visited = $_.visited }
+            })
+            $progress.projectCheck = [PSCustomObject]@{ checked = $true; plcs = $plcInfo; visited = $unsaved.Visited; sec = $unsaved.Sec }
+            # Only missingOnDisk stops the reset: extraOnDisk alone (the .plcproj lists objects XAE
+            # does not have) loses nothing, the reopen loads the disk version (it stays in projectCheck).
+            $diffs = @($unsaved.Plcs | Where-Object { $_.checked -and @($_.missingOnDisk).Count -gt 0 })
+            if ($diffs.Count -gt 0) {
+                $describe = @($diffs | ForEach-Object {
+                    $m = @($_.missingOnDisk | ForEach-Object { $_.file }); $x = @($_.extraOnDisk)
+                    $mText = if ($m.Count -gt 0) { $m -join ', ' } else { '-' }
+                    $xText = if ($x.Count -gt 0) { $x -join ', ' } else { '-' }
+                    "PLC '$($_.plc)' ($($_.plcproj)): in XAE but not in the .plcproj on disk: $mText; in the .plcproj but not in XAE: $xText"
+                }) -join '; '
+                if (-not $SaveProjectChanges) {
+                    return Complete-TcResetFailure -Step 'project check' -Result (New-TcResult -Success $false -ErrorCode 'PROJECT_UNSAVED_CHANGES' -Hint (Get-TcErrorHint -Code 'PROJECT_UNSAVED_CHANGES') -Data (Get-ProgressData) `
+                        -ErrorMessage ("Reset-TcSolution not attempted: the PLC objects in XAE and the .plcproj on disk differ. $describe. " +
+                            'Not saved (that could overwrite a change made on disk) and not closed (that would drop the XAE objects). Choose: -SaveProjectChanges keeps the XAE version, -DiscardProjectChanges the disk version.'))
+                }
+                # -SaveProjectChanges: still refuse when the disk shows signs of a deliberate change.
+                $refused = [System.Collections.Generic.List[object]]::new()
+                if ($progress.dismissedReloadPrompt) {
+                    $refused.Add([PSCustomObject]@{ plc = '*'; reason = "a reload prompt ($($progress.reloadTarget)) was handled in step 1: files were changed on disk while the solution was open" })
+                }
+                foreach ($d in $diffs) {
+                    $gone = @($d.missingOnDisk | Where-Object { -not $_.fileExists } | ForEach-Object { $_.relativePath })
+                    if ($gone.Count -gt 0) { $refused.Add([PSCustomObject]@{ plc = $d.plc; reason = "object file(s) not on disk (deleted on disk?): $($gone -join ', ')" }) }
+                }
+                # Project.Save() writes the whole .tsproj and every .plcproj below it: every PLC of the
+                # same .tsproj (an unknown .tsproj counts as the same) must be fully compared and clean
+                # of extraOnDisk, else the save could overwrite a change on disk of another PLC.
+                $affected = [ordered]@{}
+                foreach ($d in $diffs) {
+                    foreach ($q in @($unsaved.Plcs)) {
+                        $qTs = [string]$q.tsproj
+                        $same = [string]::IsNullOrWhiteSpace($qTs) -or [string]::Equals($qTs, [string]$d.tsproj, [StringComparison]::OrdinalIgnoreCase)
+                        if ($same -and -not $affected.Contains([string]$q.plc)) { $affected[[string]$q.plc] = $q }
+                    }
+                }
+                foreach ($q in $affected.Values) {
+                    $via = if (@($diffs | Where-Object { $_.plc -eq $q.plc }).Count -gt 0) { '' } else { ' (same .tsproj as a PLC to save: Project.Save writes its .plcproj too)' }
+                    if (-not $q.checked) { $refused.Add([PSCustomObject]@{ plc = $q.plc; reason = "its .plcproj could not be compared ($($q.reason))$via" }); continue }
+                    if (@($q.extraOnDisk).Count -gt 0) { $refused.Add([PSCustomObject]@{ plc = $q.plc; reason = "the .plcproj on disk lists objects XAE does not have: $(@($q.extraOnDisk) -join ', ')$via" }) }
+                    if (-not $q.complete) { $refused.Add([PSCustomObject]@{ plc = $q.plc; reason = "the comparison is incomplete ($($q.reason))$via" }) }
+                }
+                if ($refused.Count -gt 0) {
+                    $why = @($refused | ForEach-Object { if ($_.plc -and $_.plc -ne '*') { "PLC '$($_.plc)': $($_.reason)" } else { $_.reason } }) -join '; '
+                    return Complete-TcResetFailure -Step 'project check' -Result (New-TcResult -Success $false -ErrorCode 'PROJECT_UNSAVED_CHANGES' -Hint (Get-TcErrorHint -Code 'PROJECT_UNSAVED_CHANGES') `
+                        -Data (Get-ProgressData -Extra @{ saveRefused = $refused.ToArray() }) `
+                        -ErrorMessage "Reset-TcSolution not attempted: -SaveProjectChanges was given but saving is refused: $why. $describe. Nothing was saved or closed.")
+                }
+                $saved = [System.Collections.Generic.List[object]]::new()
+                foreach ($p in @($diffs | Where-Object { @($_.missingOnDisk).Count -gt 0 })) {
+                    $files = @($p.missingOnDisk | ForEach-Object { $_.relativePath })
+                    try {
+                        $s = Save-TcPlcProject -PlcName $p.plc -ExpectFile $files
+                        if ($s.Contains('ModalDialog')) {
+                            $progress.savedProjects = $saved.ToArray()
+                            return Complete-TcResetFailure -Step 'project save' -Result (New-TcModalDialogResult -Dialog $s.ModalDialog -Operation "Reset-TcSolution (saving the project file of PLC '$($p.plc)' before closing; nothing closed)" -Data (Get-ProgressData))
+                        }
+                        $saved.Add([PSCustomObject]@{ plc = $p.plc; plcproj = $s.plcproj; tsproj = $s.tsproj; savedFiles = $s.savedFiles; savedObjects = $files; plcprojChanged = $s.plcprojChanged; saveSec = $s.saveSec; warning = $s.warning })
+                    }
+                    catch {
+                        $progress.savedProjects = $saved.ToArray()
+                        $res = New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'PROJECT_SAVE_FAILED' -MessagePrefix "Reset-TcSolution not attempted: PLC '$($p.plc)' has unsaved objects ($($files -join ', ')) and saving its project file failed, nothing was closed" -Data (Get-ProgressData)
+                        if ($res.error.code -eq 'PROJECT_SAVE_TIMEOUT' -and $null -ne $script:TcLastProjectSaveDiagnostics) {
+                            $res.data | Add-Member -NotePropertyName 'saveDiagnostics' -NotePropertyValue $script:TcLastProjectSaveDiagnostics -Force
+                        }
+                        return Complete-TcResetFailure -Step 'project save' -Result $res
+                    }
+                }
+                $progress.savedProjects = $saved.ToArray()
+            }
         }
     }
 
@@ -336,7 +595,7 @@ function Reset-TcSolution {
         })
     }
     catch {
-        return New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'SOLUTION_CLOSE_FAILED' -MessagePrefix 'Documents.CloseAll failed' -Data (Get-ProgressData)
+        return Complete-TcResetFailure -Step 'Documents.CloseAll' -Result (New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'SOLUTION_CLOSE_FAILED' -MessagePrefix 'Documents.CloseAll failed' -Data (Get-ProgressData))
     }
 
     # --- 3. close the solution without saving ---
@@ -344,7 +603,7 @@ function Reset-TcSolution {
         Invoke-TcComRetry -OperationName 'Solution.Close' -TimeoutSec $TimeoutSec -ScriptBlock { $dte.Solution.Close($false) } | Out-Null
     }
     catch {
-        return New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'SOLUTION_CLOSE_FAILED' -MessagePrefix 'Solution.Close failed' -Data (Get-ProgressData)
+        return Complete-TcResetFailure -Step 'Solution.Close' -Result (New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'SOLUTION_CLOSE_FAILED' -MessagePrefix 'Solution.Close failed' -Data (Get-ProgressData))
     }
     $progress.closed = $true
     $closeSec = [math]::Round($closeSw.Elapsed.TotalSeconds, 1)
@@ -361,11 +620,15 @@ function Reset-TcSolution {
         Invoke-TcComRetry -OperationName 'Solution.Open' -TimeoutSec $TimeoutSec -ScriptBlock { $dte.Solution.Open($path) } | Out-Null
     }
     catch {
-        return New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'PROJECT_OPEN_FAILED' -MessagePrefix 'Solution closed but Solution.Open failed' `
-            -Data (Get-ProgressData -Extra @{ closeSec = $closeSec })
+        return Complete-TcResetFailure -Step 'Solution.Open' -Always -Result (New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'PROJECT_OPEN_FAILED' -MessagePrefix 'Solution closed but Solution.Open failed' `
+            -Data (Get-ProgressData -Extra @{ closeSec = $closeSec }))
     }
     $progress.reopened = $true
     $progress.reopenedSolution = $true
+    # The IDE has $path open now (maybe another .sln than before): keep the #29 record current
+    # even if the reconnect below fails.
+    $script:TcSolutionPath = $path
+    if ($previousPid -gt 0) { Save-TcIdeSolutionRecord -ProcessId $previousPid -Solution $path }
     $openSec = [math]::Round($openSw.Elapsed.TotalSeconds, 1)
 
     # --- 5. reconnect: the instance now has the target solution open -> 'solution-match' ---
@@ -375,13 +638,16 @@ function Reset-TcSolution {
     $connect = Connect-TcIde @connectParams
     $connectSec = [math]::Round($connectSw.Elapsed.TotalSeconds, 1)
 
+    $resetChange = "Reset-TcSolution $([IO.Path]::GetFileName([string]$path)) (solution reopened from disk)"
     if (-not $connect.success) {
-        return New-ReconnectFailedResult -Connect $connect -Extra @{ closeSec = $closeSec; openSec = $openSec; connectSec = $connectSec } -Where 'Solution reopened'
+        $failed = New-ReconnectFailedResult -Connect $connect -Extra @{ closeSec = $closeSec; openSec = $openSec; connectSec = $connectSec } -Where 'Solution reopened'
+        return Register-TcCodeChange -Result $failed -Change $resetChange
     }
 
-    New-TcResult -Success $true -Data (New-ReconnectedData -ConnectData $connect.data -Total $sw -Extra ([ordered]@{
+    $ok = New-TcResult -Success $true -Data (New-ReconnectedData -ConnectData $connect.data -Total $sw -Extra ([ordered]@{
         closeSec   = $closeSec
         openSec    = $openSec
         connectSec = $connectSec
     }))
+    Register-TcCodeChange -Result $ok -Change $resetChange
 }

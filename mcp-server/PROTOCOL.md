@@ -73,7 +73,7 @@ and converts the JSON value before splatting:
 | target type | JSON value | conversion |
 |---|---|---|
 | `switch` | bool | `[switch]$value` |
-| `hashtable` | object | recursive PSCustomObject → `[hashtable]`. Key order is **NOT** guaranteed (`[hashtable]` parameters lose it), so e.g. `AddDut.Fields` / `AddGvl.Variables` declaration order is not fixed. |
+| `hashtable` | object | recursive PSCustomObject → `[hashtable]`. Key order is **NOT** guaranteed (`[hashtable]` parameters lose it). Ordered input therefore uses an array: `AddDut.Fields` / `AddGvl.Variables` are `[object]` parameters that receive the JSON array as-is (#47). |
 | `hashtable[]` | array of object | each element → `[hashtable]` |
 | `PSCustomObject` / `PSCustomObject[]` | object / array | passed as-is from `ConvertFrom-Json` |
 | `string[]` | string or array | `[string[]]@(...)` |
@@ -112,9 +112,12 @@ refers to the IDE, the hint is "Run Connect-TcIde first (ConnectIde).").
 Parameter-binding failures (ValidateSet/ValidateRange violation, missing
 Mandatory) are reported as `INVALID_PARAMS`, not `EXECUTION_ERROR`.
 
-For `op:"call"` the bridge adds execution-order fields to `data` (a new `data` object is
-created when the result has none or it is not an object): `seq` (counter from 1, incremented only
-when the request is really written to PowerShell), `startedAt` and `finishedAt` (ISO 8601). The
+For `op:"call"` the bridge adds the execution order as a top-level `order` object
+`{seq, startedAt, finishedAt}`: `seq` (counter from 1, incremented only when the request is really
+written to PowerShell), `startedAt` and `finishedAt` (ISO 8601). The same three fields are also
+merged into `data` when `data` is an object (the historical `data.seq`), and become `data` when the
+result has none. Any other `data` is left exactly as the cmdlet returned it (#57): an array
+(`GetSymbols`, `ReadVariable` with several paths, `GetProjectTree`), a scalar or `null`. The
 bridge is strictly FIFO and runs one call at a time, so `seq` order = execution order. Timed-out /
 killed calls carry them too; calls that never left the queue (`CANCELLED`, queued `BRIDGE_DIED`)
 and `ping` / `state` / `modal` do not.
@@ -203,10 +206,12 @@ Common parameters (`Verbose`, `ErrorAction`, …) are not accepted as params.
     call continues. `ProgId` plays no role. All other probed tools always use kill mode.
   - **Scan.** The probe dot-sources `-ScanScript` and runs the module's `$script:TcUiaDialogScan`
     (single source of truth for window selection, the known-title list and text collection; the
-    probe exits 2 if the file is missing or does not define it). It waits one interval **before**
+    probe exits 2 if the file is missing or does not define it). Before that interval it warms up once (#24): loads the UIA assemblies, compiles the
+    P/Invoke helper types of the scan sources and runs one scan of its own pid, so the first real
+    scan does not pay that one-time cost inside its timeout. It waits one interval **before**
     its first scan (the cmdlet's own pre-call `Get-TcIdeModalDialog` check gets to answer cleanly
-    first), then scans every interval, each scan in a fresh STA runspace, abandoned after 4 s if
-    UIA hangs (normal while XAE's UI thread is busy building; logged for the first abandoned scan
+    first), then scans every interval, each scan in a fresh STA runspace, abandoned after 4 s
+    (`TWINCAT_MCP_PROBE_SCAN_TIMEOUT_SEC`, 1..30) if UIA hangs (normal while XAE's UI thread is busy building; logged for the first abandoned scan
     and then every 10th). Abandoned scans are disposed once they finish; while 10 still hang no new
     scan starts. The module scan only sees top-level windows of the pid; a dialog **owned** by the
     main window is a UIA child of the main window, so when the module scan found nothing the
@@ -268,8 +273,8 @@ Common parameters (`Verbose`, `ErrorAction`, …) are not accepted as params.
 * `RunLifecycle` steps: `ConnectIde`, `SetTarget` (only when `TargetAmsNetId` and/or `Platform` is a non-empty
   string; runs right after `ConnectIde` as `SetTarget {AmsNetId, Platform}` with `Platform`, or
   `SetTarget {AmsNetId, NoPlatformSwitch: true}` without it; `AmsNetId` falls back to the one `ConnectIde`
-  reported), `BuildProject` (unless `SkipBuild`), `EnableConfig` (no `Platform`: it checks the target platform
-  itself), `ConnectAds`. Without `TargetAmsNetId` and `Platform` there is no `SetTarget` step.
+  reported), `BuildProject` (unless `SkipBuild`), `EnableConfig` (gets the same `Platform` when one was given, so it adds no
+  "-Platform was not given" warning; without `Platform` it checks the target platform itself), `ConnectAds`. Without `TargetAmsNetId` and `Platform` there is no `SetTarget` step.
 * When the `tools/call` request carries `params._meta.progressToken` (SDK: `extra._meta.progressToken`
   in the request handler), the server sends `notifications/progress`
   `{progressToken, progress: <elapsed milliseconds, strictly increasing>, message: "<tool> running <n>s"}`

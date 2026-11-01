@@ -6,7 +6,7 @@
 
 ## 為什麼需要這個
 
-TwinCAT 3 有強大的 COM 自動化介面，但要寫腳本卻出了名的困難：模態對話框會阻擋自動化、COM 型別衝突會導致 PowerShell 當掉、而且生命週期有未文件化的順序要求。這個模組解決了所有問題，提供 36 個 cmdlet，讓任何 AI 工具都能自主建置、部署和測試 PLC 程式。
+TwinCAT 3 有強大的 COM 自動化介面，但要寫腳本卻出了名的困難：模態對話框會阻擋自動化、COM 型別衝突會導致 PowerShell 當掉、而且生命週期有未文件化的順序要求。這個模組解決了所有問題，提供 77 個 cmdlet，讓任何 AI 工具都能自主建置、部署和測試 PLC 程式。
 
 ## 功能
 
@@ -48,7 +48,7 @@ Read-TcVariable -Path "MAIN.nCounter"
 Write-TcVariable -Path "MAIN.bEnable" -Value $true
 ```
 
-出錯了？看 [docs/troubleshooting.md](docs/troubleshooting.md) — 錯誤碼表（`error.code` / `error.hint`）、Lifecycle 正確順序、環境矩陣、已知限制。需要真機的驗證腳本在 [tests/Integration](tests/Integration/README.md)。
+出錯了？先看 [docs/known-limitations.md](docs/known-limitations.md)(已知問題、繞過方式、真機驗證範圍)與 [docs/troubleshooting.md](docs/troubleshooting.md) — 錯誤碼表（`error.code` / `error.hint`）、Lifecycle 正確順序、環境矩陣、已知限制。需要真機的驗證腳本在 [tests/Integration](tests/Integration/README.md)。
 
 ### 自動化測試
 
@@ -84,7 +84,7 @@ Write-TcPouCode -PouName "MAIN" -PouPath "TIPC^MyPLC^MyPLC Project^POUs^MAIN" `
     -Declaration $newDecl -Implementation $newImpl
 ```
 
-## 所有指令（36 個）
+## 所有指令（62 個）
 
 ### 連線
 | 指令 | 說明 |
@@ -104,6 +104,21 @@ Write-TcPouCode -PouName "MAIN" -PouPath "TIPC^MyPLC^MyPLC Project^POUs^MAIN" `
 | `Add-TcGvl` | 新增全域變數列表 |
 | `Add-TcDut` | 新增資料型別（struct/enum/union） |
 | `Add-TcLibrary` | 新增程式庫參考 |
+| `Add-TcInterface` | 新增 INTERFACE(可給 `-Extends`) |
+| `Add-TcPouMember` | 在 POU 或 interface 底下新增 Method / Property / Action / property 的 Get、Set |
+| `Get-TcLibraries` | 列出 library reference / placeholder(`frozen` 從 .plcproj 讀);`-Repository [-Filter]` 列出本機已安裝的 library(ScanLibraries) |
+| `Add-TcLibraryPlaceholder` | 新增 library placeholder(已存在回 `alreadyPresent`),從 References 與 .plcproj 讀回 |
+| `Remove-TcLibraryReference` | 移除 library reference / placeholder(預設 dry-run,備份 .plcproj,讀回) |
+| `Install-TcLibrary` | 把 .library / .compiled-library 安裝到本機 repository(預設 dry-run,ScanLibraries 讀回) |
+| `Uninstall-TcLibrary` | 從 repository 移除一個完全符合的 library 版本(預設 dry-run,ScanLibraries 讀回) |
+| `Lock-TcLibraryPlaceholder` | 把一個 placeholder 或 `-All` 鎖在目前版本(預設 dry-run,備份 .plcproj,從 .plcproj 讀回) |
+| `Add-TcPlcTask` | 新增 PLC task:TIRT task(`-CycleTimeUs`、`-Priority`)加 `<Plc> Project` 底下連到它的 task 物件;預設 dry-run,讀回驗證，中途失敗會回滾(`TASK_CREATE_FAILED` / `TASK_VERIFY_FAILED`) |
+| `Add-TcTaskProgram` | 把 PROGRAM 掛到 PLC task(CreateChild 650);XAE 什麼名稱都收，模組先檢查(`TASK_PROGRAM_INVALID` not-found / not-a-program / case-mismatch、`TASK_PROGRAM_ALREADY_LINKED`、`TASK_NOT_FOUND`);預設 dry-run,備份 .TcTTO |
+| `Remove-TcTaskProgram` | 把 program 呼叫從 PLC task 拿掉(預設 dry-run;先備份 .TcTTO 並把該呼叫 ExportChild 成 .zip,讀回確認) |
+| `Export-TcPlcOpen` | 把物件 / 資料夾(`-Selection 'POUs.FB_A'`,資料夾層級用 `.`)或整個 PLC project 匯出成 PLCopen XML;`^` 和單獨的子物件先擋下;`-Overwrite` 把舊檔留成 `.bak`;讀回檔案(`data.objects`) |
+| `Import-TcPlcOpen` | 匯入 PLCopen XML;預設 dry-run:列出 `data.conflicts` 與 `-Option None\|Replace\|Rename\|Skip` 會怎麼處理(Replace 會刪掉哪些子物件);Replace 先備份;讀回(`data.renamed`、`data.skipped`) |
+| `Save-TcPlcLibrary` | 把 PLC 專案存成 `.library` / `.compiled-library`(`SaveAsLibrary(path, $false)`:不安裝，要裝用 `Install-TcLibrary`;不提供加密);`-Overwrite` 把舊檔留成 `.bak`;讀回檔案 |
+| `Save-TcArchive` | 把 solution(`-Kind Solution`,`.tnzip`)或 TwinCAT 專案(`-Kind Configuration`,`.tszip`)存成 archive,內容是 XAE 記憶體裡的狀態;少了專案時只有 Error List 會報，所以會讀 Error List(`ARCHIVE_INCOMPLETE`);`data.entries`(最多 200 筆) |
 
 ### 程式碼操作
 | 指令 | 說明 |
@@ -115,7 +130,10 @@ Write-TcPouCode -PouName "MAIN" -PouPath "TIPC^MyPLC^MyPLC Project^POUs^MAIN" `
 ### 建置與部署
 | 指令 | 說明 |
 |------|------|
-| `Build-TcProject` | 建置（RPC 忙碌時自動重試；輪詢 `BuildState`，`-TimeoutSec` 預設 600，逾時 `BUILD_TIMEOUT`）；`data.errorItems[]` 為 Error List 的錯誤明細（description/file/line） |
+| `Build-TcProject` | 建置（RPC 忙碌時自動重試；輪詢 `BuildState`，`-TimeoutSec` 預設 600，逾時 `BUILD_TIMEOUT`）；`data.errorItems[]` 為 Error List 的錯誤明細（description/file/line/category）；`data.errors` 只算 code error（#23，不再含 Library Manager 列）；缺 library 回 `LIBRARY_UNRESOLVED`，除非 `-AllowUnresolvedLibrary`（#45；這種 build 不算完整，Activate / Login 仍被擋，#61） |
+| `Clear-TcProject` | Clean 整個 solution（`Clean($false)` + 輪詢 `BuildState`，`-TimeoutSec` 預設 300，逾時 `CLEAN_TIMEOUT`）；DTE 回 `$null` 的 `Solution` / `SolutionBuild` 會先等它出現（`data.nullReads`；#18，原因未確認）；只有 library 解析失敗時回 `LIBRARY_UNRESOLVED`（`-AllowUnresolvedLibrary` 才放行成 success + `data.warningCode`），LastBuildInfo 讀不到 `CLEAN_UNVERIFIED`，其他錯誤 `CLEAN_FAILED` |
+| `Test-TcPlcProject` | 檢查 PLC 專案的所有物件(`CheckAllObjects`,連 build 不會編譯、沒被引用的物件也檢查);`data.errorItems[]` 格式同 `Build-TcProject`;回 `False` 時 `CHECK_FAILED`;不產生 code,不記也不清 BUILD_REQUIRED |
+| `New-TcBootProject` | 產生本機 boot project(在 `TIPC^<Plc>` 呼叫 `GenerateBootProject($false)`):只寫專案的 `_Boot\<platform>\Plc\Port_<port>.*`,不寫 target;**會存專案檔**;編譯錯誤回 `BOOTPROJECT_FAILED` 加 `data.errorItems`;讀回 boot 檔(`data.bootFiles`) |
 | `Get-TcBuildErrors` | 用 UI Automation 讀 XAE Error List（錯誤、`-IncludeWarnings`、`-IncludeMessages`） |
 | `Enable-TcConfig` | 透過 ADS 啟動組態（`-Force` 無對話框） |
 | `Enter-TcPlcOnline` | 登入 + 下載程式（`-LoginMode Regular|Download|OnlineChange` = 1/4/2；提示框由全域 `SilentMode` 處理，預設不加 `SILENT` 旗標，`-SilentFlag` 才加） |
@@ -145,7 +163,38 @@ Write-TcPouCode -PouName "MAIN" -PouPath "TIPC^MyPLC^MyPLC Project^POUs^MAIN" `
 |------|------|
 | `Invoke-TcIoScan` | 掃描 EtherCAT 裝置 |
 | `Get-TcIoTree` | 讀取 I/O 裝置樹 |
-| `Set-TcVariableLink` | 連結 PLC 變數到 I/O 通道 |
+| `Set-TcVariableLink` | 連結 PLC 變數到 I/O 變數(完整 tree path,ProduceMappingInfo 讀回確認) |
+| `Remove-TcVariableLink` | 移除 PLC 與 I/O 變數的 link(讀回確認) |
+
+### 系統組態(預設 dry-run;只有單元測試，真機驗證待 task 4.6)
+| 指令 | 說明 |
+|------|------|
+| `Add-TcNcTask` | 在 TINC 建 NC task(一個 TINC 只能有一個:`NC_TASK_ALREADY_EXISTS`) |
+| `Add-TcNcAxis` | 建 NC 軸(預設就是模擬軸，讀回確認);同名先擋 |
+| `Set-TcNcAxisParameter` | 設最大速度 / 加減速 / jerk / encoder、drive、controller 型別;送出前驗證、寫入後讀回 |
+| `Connect-TcNcAxisToPlc` | NC 軸 link 到 PLC 的 AXIS_REF(NcToPlc / PlcToNc 整個 struct,ProduceMappingInfo 讀回) |
+| `Add-TcComModule` | 用 class GUID 或型別名稱建 TcCOM 實例，回傳 XAE 實際給的名稱 |
+| `Get-TcComModuleParameter` | 列出 TcCOM module 的參數，或讀一個(專案值，或 `-Online` 讀執行中的 object) |
+| `Set-TcComModuleParameter` | 寫一個 TcCOM 參數(專案，或 `-Online` 只改執行中的 object);檢查大小 / 範圍、讀回 |
+| `Set-TcComModuleContext` | 把 task 指派給 TcCOM module 的 context(TMC Context Id),讀回 |
+| `Get-TcProjectVariants` | 讀專案 variant:current、variants、groups(唯讀) |
+| `Set-TcProjectVariantConfig` | 新增 / 移除 variant(整份覆蓋：讀出、修改、寫回、讀回) |
+| `Set-TcCurrentVariant` | 切換目前的 variant(大小寫敏感;group 可以設但不能 Activate) |
+| `Set-TcIndependentFile` | 讓 tree item 獨立存成 .xti(或關掉):先備份、存檔、確認磁碟上的 .xti |
+| `Get-TcAdsRoutes` | 列出目前 target 的 ADS route(TIRR;唯讀) |
+| `Find-TcAdsTarget` | 廣播 / 指定位址搜尋 ADS target(target 要是本機 system) |
+| `Add-TcAdsRoute` | 新增 ADS route 或 project route;密碼只收環境變數或 SecureString,不會回傳(未實測：沒有第二台 target)。不支援刪除 route |
+
+### 通用 tree 操作(先 dry-run,有專用指令就用專用的)
+| 指令 | 說明 |
+|------|------|
+| `Get-TcTreeItem` | LookupTreeItem:一個 tree item 的名稱、類型、子節點(唯讀) |
+| `Get-TcTreeItemXml` | ProduceXml:一個 tree item 的 XML(唯讀) |
+| `New-TcTreeItem` | CreateChild:預設 dry-run;備份父節點、建立、讀回 |
+| `Set-TcTreeItemXml` | ConsumeXml:送 `<TreeItem>` 片段;預設 dry-run,檢查路徑、備份、讀回比對 |
+| `Remove-TcTreeItem` | DeleteChild:要帶 `-ConfirmName`;預設 dry-run;備份(XML + .xti)、讀回 |
+| `Export-TcTreeItem` | ExportChild:把 tree item 匯出成 .xti |
+| `Import-TcTreeItem` | ImportChild:匯入 .xti;預設 dry-run;備份、讀回 |
 
 ### 測試
 | 指令 | 說明 |
@@ -159,7 +208,7 @@ Write-TcPouCode -PouName "MAIN" -PouPath "TIPC^MyPLC^MyPLC Project^POUs^MAIN" `
 ```
 src/TwinCATAutomation/          # 核心 PowerShell 模組（工具無關）
   TwinCATAutomation.psm1        # 模組載入器
-  Public/                       # 34 個匯出的 cmdlet
+  Public/                       # 77 個匯出的 cmdlet
   Private/                      # 內部輔助函式（COM、ADS、斷言）
 Invoke-TwinCATAutomation.ps1    # 統一 CLI 進入點（JSON 輸入/輸出）
 adapters/
@@ -229,7 +278,7 @@ pwsh ./TwinCATSetup-Antigravity.ps1
 
 ## MCP Server 安裝(Claude Desktop / 任何 MCP client)
 
-同一個模組也能以 TcAuto MCP server(stdio)提供:36 個 cmdlet 加 4 個複合 tool(`RunLifecycle`、`QuickRead`、`GetStatus`、`GetIdeModalDialog`)。單一常駐的 Windows PowerShell 5.1 子程序保存 IDE/ADS 連線狀態,跨 tool 呼叫不用重連。
+同一個模組也能以 TcAuto MCP server(stdio)提供:77 個 cmdlet 中的 76 個(`NewProject` 暫時不在 MCP 提供,#70)加 4 個複合 tool(`RunLifecycle`、`QuickRead`、`GetStatus`、`GetIdeModalDialog`)。單一常駐的 Windows PowerShell 5.1 子程序保存 IDE/ADS 連線狀態,跨 tool 呼叫不用重連。
 
 ```powershell
 cd mcp-server

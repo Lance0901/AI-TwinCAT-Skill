@@ -6,6 +6,10 @@ function Enable-TcConfig {
     .DESCRIPTION
         Without -Force only ITcSysManager::ActivateConfiguration() is called.
 
+        A current project variant that is a group ('[Group1]') returns VARIANT_GROUP_ACTIVE before
+        anything is checked or activated (a group cannot be activated, VM manual v1.4 p.7; XAE does
+        not refuse it itself, phase3-probe.md question 18). Switch with Set-TcCurrentVariant first.
+
         Before ActivateConfiguration() (both modes) the active solution platform
         (Get-TcSolutionPlatform) is compared with a reference platform
         (data.platformCheck):
@@ -39,10 +43,29 @@ function Enable-TcConfig {
                               data.platformMap); activation failed -> PLATFORM_SET_FAILED.
           platform-fix-build  Build-TcProject (same build as the cmdlet), because the PLC
                               output of the old platform must not be activated; a failing
-                              build stops here with its code (BUILD_FAILED ...).
+                              build stops here with its code (BUILD_FAILED ...), and a
+                              successful build that is not complete (data.completeBuild is
+                              not true, e.g. codeVerified = false) stops here with
+                              BUILD_REQUIRED (#61) before set-config / activate.
         Both steps are recorded in data.steps and are not part of the -TimeoutSec budget.
         The post-Activate LastBuildInfo check below (ACTIVATE_FAILED) stays in place and
         still catches a mismatch on the 'skipped' path.
+        After the platform check (both modes) nothing is activated while the BUILD_REQUIRED
+        state of the solution has an entry (Private/Set-TcBuildRequired.ps1): a solution
+        platform switch, or (#56) a Build-TcProject that finished without a complete success
+        (LIBRARY_UNRESOLVED, BUILD_FAILED, BUILD_STATUS_UNKNOWN, success with completeBuild =
+        false), or (#65) a change of the PLC code / project by Write-TcPouCode, Add-TcPou,
+        Add-TcDut, Add-TcGvl, Add-TcLibrary, New-TcProject or Reset-TcSolution, with no complete
+        Build-TcProject since; error.hint starts with the recorded kinds and reasons
+        ('Recorded: code-changed (PLC code changed by Write-TcPouCode MAIN [...])').
+        Only a complete build lifts that entry (the platform-fix-build, or a separate
+        Build-TcProject, with data.completeBuild = true: coverageComplete and codeVerified =
+        true). After a build the module recorded as not verified (codeVerified not true, e.g.
+        unresolved libraries) nothing is activated, downloaded or started until a complete build
+        (#61; there is no -AllowUnresolvedLibrary here; solutions never built through the module
+        are not covered, see the next sentence).
+        A solution never built or changed through the module has no entry:
+        Activate compiles it without a check (known limit, docs/troubleshooting.md BUILD_REQUIRED).
 
         With -Force every step is gated on the previous one and recorded in
         data.steps (@{ step; ok; elapsedMs; detail }). The first failing step stops
@@ -55,6 +78,9 @@ function Enable-TcConfig {
                             platform differs from the target platform) -> ACTIVATE_FAILED
                             (same check without -Force)
           3. set-run        Set-TcSystemState -State Run  (waits until port 10000 = Run)
+                            set-config / set-run: RUNTIME_CRASHED of Set-TcSystemState (local
+                            UmRT process gone, ADS 0x7) is returned with its code and hint,
+                            its data in data.runtimeCrash
           2b. boot-package  The project's _Boot\<platform> package is compared (SHA-256) with
                             the Boot folder of the target when the target runs on this PC
                             (Get-TcBootPackageDiff: CurrentConfig.xml, CurrentConfig.tszip,
@@ -62,6 +88,9 @@ function Enable-TcConfig {
                             did not write the new configuration: BOOT_PACKAGE_MISMATCH
                             (data.bootPackage lists every file with size / time / hash).
                             Remote targets: data.bootPackage.status = 'unavailable', step ok.
+                            With a current project variant the package is in
+                            _Boot\<Variant>\<platform> (#89, measured 2026-11-01, phase3-probe.md
+                            question 18); that folder is a candidate too, the newest wins.
                             Also done without -Force.
           4. login          Enter-TcPlcOnline for EVERY PLC project of the solution (or the
                             ones given with -PlcProjectPath), skipped with -NoLogin
@@ -177,6 +206,22 @@ function Enable-TcConfig {
         return New-TcNoSysManagerResult
     }
 
+    # VM manual v1.4 p.7: a selected variant group cannot be activated; XAE does not refuse it itself
+    # (measured 2026-11-01 4026 VS2022, self-built client, verification/phase3-probe.md question 18).
+    # Review S2: read with Invoke-TcComRetry; IDE_* keep their code, any other read error stops here
+    # (it must not look like "no variant": the boot folder and the group check depend on it).
+    $cv = $null
+    try { $cv = Read-TcCurrentVariant -SysManager $sm }
+    catch { return New-TcTreeItemErrorResult -ErrorRecord $_ -DefaultCode 'VARIANT_READ_FAILED' -Operation 'Enable-TcConfig (CurrentProjectVariant)' }
+    if ($null -ne $cv.Error) {
+        return New-TcResult -Success $false -ErrorCode 'VARIANT_READ_FAILED' -Data ([PSCustomObject]@{ activated = $false }) `
+            -ErrorMessage "CurrentProjectVariant could not be read ($($cv.Error)); nothing was activated." -Hint (Get-TcErrorHint -Code 'VARIANT_READ_FAILED')
+    }
+    $variantGroup = Test-TcVariantGroupActive -Current $cv.Value
+    if ($null -ne $variantGroup) { return $variantGroup }
+    # #89: a variant project has its boot package in _Boot\<Variant>\<Platform>
+    $currentVariant = [string]$cv.Value
+
     # --- cycle state (read by the nested helpers below via dynamic scope) ---
     $steps = New-Object System.Collections.ArrayList
     $activated = $false
@@ -253,7 +298,7 @@ function Enable-TcConfig {
         $bp = $null
         $ports = @()
         try { $ports = @(Get-TcPlcProjectList -SysManager $sm | Where-Object { -not $_.disabled -and $null -ne $_.adsPort } | ForEach-Object { [int]$_.adsPort }) } catch { $ports = @() }
-        try { $bp = Get-TcBootPackageDiff -SolutionPath $script:TcSolutionPath -Platform $plat -AmsNetId $TargetNetId -AdsPorts $ports }
+        try { $bp = Get-TcBootPackageDiff -SolutionPath $script:TcSolutionPath -Platform $plat -AmsNetId $TargetNetId -AdsPorts $ports -Variant $currentVariant }
         catch { Write-Verbose "Enable-TcConfig: boot package check failed ($($_.Exception.Message))" }
         Set-Variable -Name bootPackage -Value $bp -Scope 1
         if ($null -eq $bp -or $bp.status -ne 'mismatch') {
@@ -289,7 +334,7 @@ function Enable-TcConfig {
         if ([string]::IsNullOrWhiteSpace($plat)) { $plat = $solutionPlatform }
         if ([string]::IsNullOrWhiteSpace($plat)) { try { $cur = Get-TcSolutionPlatform; $plat = if ([string]::IsNullOrWhiteSpace($cur.projectPlatform)) { $cur.platform } else { $cur.projectPlatform } } catch { } }
         $ports = @($plcs | Where-Object { $null -ne $_.adsPort } | ForEach-Object { [int]$_.adsPort })
-        try { $diag.bootPackage = Get-TcBootPackageDiff -SolutionPath $script:TcSolutionPath -Platform $plat -AmsNetId $netId -AdsPorts $ports } catch { }
+        try { $diag.bootPackage = Get-TcBootPackageDiff -SolutionPath $script:TcSolutionPath -Platform $plat -AmsNetId $netId -AdsPorts $ports -Variant $currentVariant } catch { }
         Set-Variable -Name diagnostics -Value ([PSCustomObject]$diag) -Scope 1
         $extra = @()
         if ($null -ne $diag.dialog) { $extra += "dialog: $($diag.dialog.title) | $(([string]$diag.dialog.text) -replace '\s+', ' ')" }
@@ -478,6 +523,13 @@ function Enable-TcConfig {
         $conf = if ([string]::IsNullOrWhiteSpace($sol.configuration)) { 'Release' } else { [string]$sol.configuration }
         $srcArg = if ($null -ne $tp -and $wanted -eq [string]$tp.targetPlatform) { $srcText } else { $null }
         $r = Set-TcSolutionPlatform -Platform $wanted -Configuration $conf -PlatformSource $srcArg
+        $swp = $r.PSObject.Properties['stateWarning']
+        if ($null -ne $swp -and -not [string]::IsNullOrWhiteSpace([string]$swp.Value)) {
+            # BUILD_REQUIRED only in memory (state file not writable): reported on the success AND
+            # the failure path (a failed switch that could not be undone records it too), still
+            # enforced in this process
+            Set-Variable -Name platformWarning -Value ([string]$swp.Value) -Scope 1
+        }
         if (-not $r.success) {
             Set-Variable -Name platformMap -Value $r.platformMap -Scope 1
             # projectPlatform stays the ACTIVE one (unchanged / restored); the one under the
@@ -499,11 +551,50 @@ function Enable-TcConfig {
         # The PLC output of the old platform must not be activated: same build as Build-TcProject.
         $swBuild = [System.Diagnostics.Stopwatch]::StartNew()
         $b = Build-TcProject
+        $bsw = if ($null -ne $b.data) { $b.data.PSObject.Properties['stateWarning'] } else { $null }
+        if ($null -ne $bsw -and -not [string]::IsNullOrWhiteSpace([string]$bsw.Value)) {
+            # keep both: the switch's and the build's state warning (review N6)
+            $joined = if ([string]::IsNullOrWhiteSpace($platformWarning)) { [string]$bsw.Value }
+                      elseif ($platformWarning -eq [string]$bsw.Value) { $platformWarning }
+                      else { "$platformWarning | $([string]$bsw.Value)" }
+            Set-Variable -Name platformWarning -Value $joined -Scope 1
+        }
         if (-not $b.success) {
             Add-TcStepRecord -Name 'platform-fix-build' -Ok $false -Watch $swBuild -Detail ([string]$b.error.message)
-            return New-TcStepFailureFromResult -Result $b -Prefix 'Build after the automatic platform switch failed' -DefaultCode 'BUILD_FAILED'
+            # The platform IS switched now: running Enable-TcConfig again would find the platforms
+            # equal and skip this build, so the module keeps BUILD_REQUIRED until a COMPLETE build
+            # (Build-TcProject data.completeBuild: coverageComplete and codeVerified = $true).
+            $f = New-TcStepFailureFromResult -Result $b -Prefix "Build after the automatic platform switch to '$($r.platform)' failed (the solution platform stays switched; Enable-TcConfig refuses to activate until a complete Build-TcProject)" -DefaultCode 'BUILD_FAILED'
+            $platHint = "The solution platform was switched to '$($r.platform)'. A complete Build-TcProject (data.completeBuild = true: coverageComplete and codeVerified = true) must succeed before Enable-TcConfig activates again (with unresolved libraries: install them in the XAE Library Manager first). $([string]$f.error.hint)".TrimEnd()
+            $f.error | Add-Member -NotePropertyName 'hint' -NotePropertyValue $platHint -Force
+            return $f
         }
-        Add-TcStepRecord -Name 'platform-fix-build' -Ok $true -Watch $swBuild -Detail "Build-TcProject after the platform switch succeeded ($($b.data.buildSec) s)"
+        $verdict = Format-TcBuildVerdict -Data $b.data
+        $cbp = $b.data.PSObject.Properties['completeBuild']
+        if ($null -eq $cbp -or $cbp.Value -ne $true) {
+            # #61: a successful build that does not prove the code compiled (codeVerified not true,
+            # e.g. CODE_NOT_VERIFIED, a skipped PLC project) must never be activated. Build-TcProject
+            # recorded BUILD_REQUIRED (unverified-build) and did not clear an earlier entry; refuse
+            # here, before set-config, with the verdict in the message.
+            Add-TcStepRecord -Name 'platform-fix-build' -Ok $false -Watch $swBuild -Detail "Build-TcProject after the platform switch succeeded ($($b.data.buildSec) s) but is not complete; $verdict"
+            $wcs = @($(if ($null -ne $b.data.PSObject.Properties['warningCodes']) { $b.data.warningCodes } else { @() }))
+            $cv = if ($null -eq $b.data.codeVerified) { 'null' } else { ([string]$b.data.codeVerified).ToLowerInvariant() }
+            $msg = "Not activated: the build after the automatic platform switch to '$($r.platform)' succeeded but did not prove that the PLC code was compiled (codeVerified=$cv, warningCodes=[$($wcs -join ', ')]; $verdict). A build that is not complete (#61) is not activated, downloaded or started."
+            # next step per cause (warningCodes / codeVerified / coverageComplete), then the general BUILD_REQUIRED hint
+            $covp = $b.data.PSObject.Properties['coverageComplete']
+            $nextSteps = @()
+            if ($wcs -contains 'LIBRARY_UNRESOLVED') { $nextSteps += 'install the missing library (data.libraryErrorItems of Build-TcProject) in the XAE Library Manager first' }
+            if ($wcs -contains 'PROJECT_SKIPPED_BY_CONFIGURATION') { $nextSteps += 'a PLC project was skipped by the active solution configuration (data.skippedProjects): tick Build for it in the Configuration Manager' }
+            if ($wcs -contains 'CODE_NOT_VERIFIED') {
+                if ($null -eq $b.data.codeVerified) { $nextSteps += 'the Error List could not be read (data.errorListError of Build-TcProject): make it readable (Error List window open, English or zh-TW UI), then build again' }
+                elseif ($wcs -notcontains 'PROJECT_SKIPPED_BY_CONFIGURATION' -and $null -ne $covp -and $covp.Value -ne $true) { $nextSteps += 'the solution has no PLC project that took part in the build: add one or build a solution with a PLC project' }
+                else { $nextSteps += 'the Error List has code rows without a file/line (data.errorItems): fix or clear them' }
+            }
+            if ($nextSteps.Count -eq 0) { $nextSteps += 'read data.warningCodes / data.codeVerified / data.coverageComplete of Build-TcProject and fix what made the build incomplete' }
+            $hint = "$(($nextSteps | ForEach-Object { $_.Substring(0,1).ToUpperInvariant() + $_.Substring(1) }) -join '; '). Then run Build-TcProject until data.completeBuild = true and retry Enable-TcConfig. $(Get-TcErrorHint -Code 'BUILD_REQUIRED')".TrimEnd()
+            return New-TcStepFailure -Message $msg -Code 'BUILD_REQUIRED' -Hint $hint
+        }
+        Add-TcStepRecord -Name 'platform-fix-build' -Ok $true -Watch $swBuild -Detail "Build-TcProject after the platform switch succeeded ($($b.data.buildSec) s); $verdict"
         return $null
     }
 
@@ -514,6 +605,42 @@ function Enable-TcConfig {
         if ([string]::IsNullOrWhiteSpace($id)) { $id = $script:TcAdsAmsNetId }
         if ([string]::IsNullOrWhiteSpace($id)) { return $null }
         return [string]$id
+    }
+
+    # A platform switch (Set-TcTarget / platform-fix) or a build that was not a complete success
+    # (#56), without a complete build since then. Platform switch: the PLC output may still be
+    # that of the previous platform (inferred, not measured). Unverified build: Activate would
+    # compile again without anybody checking the result (measured 2026-10-26, TcXaeShell 4024,
+    # TwinCAT_Festo copy, local UmRT: activated + success after LIBRARY_UNRESOLVED). Code changed
+    # (#65, Write-TcPouCode / Add-TcPou / ...): Activate would compile the change unchecked. The
+    # hint names the recorded kinds and cmdlets (Get-TcBuildRequiredHint). A solution never built
+    # or changed through the module has no entry and is not refused (known limit). Returns a
+    # failure or $null.
+    function Test-TcBuildRequired {
+        $req = Get-TcBuildRequired
+        if ($null -eq $req) { return $null }
+        $at = if ([string]::IsNullOrWhiteSpace([string]$req.at)) { '' } else { " at $($req.at)" }
+        $sln = if ([string]::IsNullOrWhiteSpace([string]$req.solution)) { 'unknown solution' } else { [string]$req.solution }
+        # Why the last successful build of this session did not count (complete = coverageComplete
+        # and codeVerified = true; an -AllowUnresolvedLibrary build never counts, #61).
+        $last = ''
+        $lv = $script:TcLastBuildVerdict
+        if ($null -ne $lv -and -not $lv.completeBuild) {
+            $last = " The last successful Build-TcProject ($($lv.at)) did not count as complete: $(Format-TcBuildVerdict -Data $lv)."
+        }
+        Add-TcStepRecord -Name 'build-required' -Ok $false -Watch ([System.Diagnostics.Stopwatch]::StartNew()) -Detail "$($req.reason)$at ($sln); no complete Build-TcProject since.$last"
+        return New-TcStepFailure -Message "Not activated: $($req.reason)$at ($sln) and no complete Build-TcProject since; $(Get-TcBuildRequiredConsequence -Entry $req).$last" -Code 'BUILD_REQUIRED' -Hint (Get-TcBuildRequiredHint -Entry $req)
+    }
+
+    # "completeBuild=..., codeVerified=..., coverageComplete=..., warningCodes=[...]" of a
+    # Build-TcProject result data / $script:TcLastBuildVerdict.
+    function Format-TcBuildVerdict {
+        param([object]$Data)
+        $fmt = { param($v) if ($null -eq $v) { 'null' } else { ([string]$v).ToLowerInvariant() } }
+        $wc = @()
+        if ($null -ne $Data.PSObject.Properties['warningCodes']) { $wc = @($Data.warningCodes) }
+        $cb = if ($null -ne $Data.PSObject.Properties['completeBuild']) { $Data.completeBuild } else { $null }
+        "completeBuild=$(& $fmt $cb), codeVerified=$(& $fmt $Data.codeVerified), coverageComplete=$(& $fmt $Data.coverageComplete), warningCodes=[$($wc -join ', ')]"
     }
 
     # Failure of a nested cmdlet result: keep its code + hint
@@ -531,12 +658,23 @@ function Enable-TcConfig {
         New-TcStepFailure -Message "${Prefix}: $msg" -Code $code -Hint $hint
     }
 
+    # RUNTIME_CRASHED from Set-TcSystemState: its crash data (lastError, lastState,
+    # servicePidAtStart, runtimeName, unreachableMs) goes to data.runtimeCrash unchanged.
+    function Add-TcRuntimeCrashData {
+        param([object]$Result, [object]$StateResult)
+        if ($null -eq $StateResult -or $null -eq $StateResult.error -or [string]$StateResult.error.code -ne 'RUNTIME_CRASHED') { return }
+        if ($null -eq $Result.data) { return }
+        $Result.data | Add-Member -NotePropertyName 'runtimeCrash' -NotePropertyValue $StateResult.data -Force
+    }
+
     # ------------------------------------------------------------------
     # Activate only (no -Force): behaviour unchanged
     # ------------------------------------------------------------------
     if (-not $Force) {
         $netId = Resolve-TcCycleNetId
         $fail = Invoke-TcPlatformCheck -TargetNetId $netId
+        if ($null -ne $fail) { return $fail }
+        $fail = Test-TcBuildRequired
         if ($null -ne $fail) { return $fail }
         $fail = Test-TcStepModalDialog -Name 'activate'
         if ($null -ne $fail) { return $fail }
@@ -600,6 +738,8 @@ function Enable-TcConfig {
     # Solution platform vs target platform (may switch + rebuild; not part of -TimeoutSec)
     $fail = Invoke-TcPlatformCheck -TargetNetId $netId
     if ($null -ne $fail) { return $fail }
+    $fail = Test-TcBuildRequired
+    if ($null -ne $fail) { return $fail }
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
 
     # 1. set-config
@@ -609,7 +749,9 @@ function Enable-TcConfig {
     $r = Set-TcSystemState -State Config -AmsNetId $netId -TimeoutSec (Get-TcRemainingSec)
     if (-not $r.success) {
         Add-TcStepRecord -Name 'set-config' -Ok $false -Watch $sw -Detail ([string]$r.error.message)
-        return New-TcStepFailureFromResult -Result $r -Prefix 'Failed to switch to Config' -DefaultCode 'CONFIG_SWITCH_FAILED'
+        $res = New-TcStepFailureFromResult -Result $r -Prefix 'Failed to switch to Config' -DefaultCode 'CONFIG_SWITCH_FAILED'
+        Add-TcRuntimeCrashData -Result $res -StateResult $r
+        return $res
     }
     Add-TcStepRecord -Name 'set-config' -Ok $true -Watch $sw -Detail "system state $($r.data.currentState)"
 
@@ -655,6 +797,13 @@ function Enable-TcConfig {
     $r = Set-TcSystemState -State Run -AmsNetId $netId -TimeoutSec (Get-TcRemainingSec)
     if (-not $r.success) {
         Add-TcStepRecord -Name 'set-run' -Ok $false -Watch $sw -Detail ([string]$r.error.message)
+        if ([string]$r.error.code -eq 'RUNTIME_CRASHED') {
+            # the runtime is gone: no Error List / Boot package diagnostics (they would only add
+            # time and could rewrite the code), pass code + hint + crash data on as they are
+            $res = New-TcStepFailureFromResult -Result $r -Prefix 'Failed to switch to Run' -DefaultCode 'RUNTIME_CRASHED'
+            Add-TcRuntimeCrashData -Result $res -StateResult $r
+            return $res
+        }
         $code = if ([string]::IsNullOrWhiteSpace([string]$r.error.code)) { 'RUN_SWITCH_FAILED' } else { [string]$r.error.code }
         $hp = if ($null -ne $r.error) { $r.error.PSObject.Properties['hint'] } else { $null }
         return New-TcRuntimeFailure -Message "Failed to switch to Run: $([string]$r.error.message)" -Code $code -Hint $(if ($null -ne $hp) { [string]$hp.Value } else { $null })

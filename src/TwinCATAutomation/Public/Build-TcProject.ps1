@@ -21,8 +21,8 @@
         When BuildState does not reach Done within -TimeoutSec, BUILD_TIMEOUT is
         returned (data.buildState / buildSec).
         After the build the Error List window is read with Get-TcBuildErrors (UI
-        Automation): data.errors is the number of errors shown there and
-        data.errorItems lists them (code / description / project / file / line).
+        Automation): data.errorItems lists every error shown there (code / description /
+        project / file / line / category) and data.errors counts only the code errors (#23).
         Success is decided in this order:
           (a) SolutionBuild.LastBuildInfo (= number of projects that failed to build,
               data.failedProjects) when it could be read: > 0 = BUILD_FAILED;
@@ -31,19 +31,91 @@
           (c) when neither is readable: BUILD_STATUS_UNKNOWN (success = false) - look at
               the XAE Error List yourself before deciding.
     .OUTPUTS
-        data.buildSucceeded  $true / $false (the decision above); $null = BUILD_STATUS_UNKNOWN
-        data.errors          error count (Error List; fallback: failedProjects)
+        data.buildSucceeded  $true / $false (the decision above); $null = BUILD_STATUS_UNKNOWN,
+                             or LIBRARY_UNRESOLVED (below)
+        data.codeVerified    $true when the Error List was read, lists no library error and no
+                             code row without a line number, and every PLC project of the active
+                             solution configuration took part in the build, so a successful build
+                             also proves the PLC code was compiled; $false otherwise (also when a
+                             PLC project was skipped by the configuration or the solution has no
+                             PLC project, #58); $null when the Error List or the PLC project list
+                             (coverageError) is not readable. This applies to BUILD_FAILED results
+                             too (a failed build with a skipped PLC project has codeVerified $false)
+        data.solutionConfiguration  '<configuration>|<solution platform>' of the active solution
+                             configuration, read like Get-TcIdeInfo (Solution.Properties
+                             ('ActiveConfig')); data.solutionPlatform is its platform (same value
+                             as Get-TcIdeInfo data.solutionPlatform) and data.projectPlatform the
+                             project platform of the .tsproj under it (#58). The platform of each
+                             PLC project is in data.projects[].platform. data.platformSource is
+                             how the solution platform was read (Get-TcSolutionPlatform:
+                             ActiveConfig | PlatformName | context); with 'context' (a project
+                             platform, last resort) solutionConfiguration is only the
+                             configuration name.
+        data.warningCodes    every warning code of a successful result, in this order:
+                             PROJECT_SKIPPED_BY_CONFIGURATION, LIBRARY_UNRESOLVED (only with
+                             -AllowUnresolvedLibrary), CODE_NOT_VERIFIED (also next to
+                             LIBRARY_UNRESOLVED when a code row has no line number); data.warningCode is the
+                             first of them, data.warning its text (Write-Warning for each)
+
+        Unresolved libraries (#45): with library errors in the Error List the PLC code may not
+        have been compiled at all. Measured 2026-10-25 (TcXaeShell 4024, TwinCAT_Festo copy with
+        7 unresolved libraries): an undeclared identifier gave no C0046 and LastBuildInfo 0, while
+        the same edit in a project without missing libraries gave BUILD_FAILED + C0046. So a
+        build that would succeed but lists library errors returns LIBRARY_UNRESOLVED (success =
+        false, buildSucceeded = $null, codeVerified = $false). -AllowUnresolvedLibrary keeps
+        success = true instead, with data.warningCode = LIBRARY_UNRESOLVED (unless
+        PROJECT_SKIPPED_BY_CONFIGURATION is already set) and data.libraryWarning; data.projects
+        then still says 'built' (the build result), codeVerified = $false says the code is not proven.
+        Not verified otherwise (CODE_NOT_VERIFIED): a successful build whose Error List could not be
+        read (codeVerified = $null) or lists a code row without a line number (a row the
+        category rules do not recognise, e.g. a Library Manager row in another UI language), or
+        in which a PLC project was skipped by the configuration (all of them: no PLC code was
+        compiled at all) keeps success = true with data.warningCodes containing CODE_NOT_VERIFIED
+        (after PROJECT_SKIPPED_BY_CONFIGURATION, #58).
+        A complete success (coverageComplete and codeVerified = $true - never a build accepted with
+        -AllowUnresolvedLibrary, #61) also clears the "build required after
+        a platform switch" state that Enable-TcConfig checks before activating (BUILD_REQUIRED, a
+        state file per solution: Private/Set-TcBuildRequired.ps1). A skipped PLC project, an
+        unreadable project list or Error List, a code row without a line number or a solution
+        without PLC project does not clear it. data.completeBuild (successful results only) says
+        whether this build counted as complete.
+        A build that finished WITHOUT a complete success (#56) - LIBRARY_UNRESOLVED, BUILD_FAILED,
+        BUILD_STATUS_UNKNOWN, BUILD_COVERAGE_UNKNOWN after the build, success with
+        completeBuild = $false, and a started build that never finished (BUILD_TIMEOUT,
+        IDE_MODAL_DIALOG during the build, an exception during the build) - records the same state (kind 'unverified-build'), so that
+        Enable-TcConfig and Enter-TcPlcOnline refuse with BUILD_REQUIRED until a complete build:
+        Activate and Login compile by themselves, but nothing checks that compile (measured
+        2026-10-26, TcXaeShell 4024, TwinCAT_Festo copy, local UmRT: Enable-TcConfig -Force after
+        a LIBRARY_UNRESOLVED build activated and returned success without a warning). data.buildRequired
+        is the recorded reason, data.stateWarning is set when the state file could not be
+        written (the entry then lives in this process only). Not recorded for a solution
+        without PLC project (SolutionContexts and the TIPC tree both list none: there is no
+        PLC code to verify), nor when the build was never started (checks before the build,
+        IDE_BUSY on Build($false)).
+        data.warningCodes with accepted library rows AND a code row without a line number:
+        LIBRARY_UNRESOLVED, then CODE_NOT_VERIFIED (both, #56).
+        data.errors          number of CODE errors (errorItems with category 'code'); Library
+                             Manager rows are not counted (fallback when the Error List is not
+                             readable: failedProjects)
+        data.libraryErrors   number of library errors (category 'library'; $null when the Error
+                             List is not readable) - missing / unresolved libraries, they do not
+                             decide buildSucceeded
+        data.libraryErrorItems  errorItems with category 'library'
         data.warnings        warning count (Error List; fallback: warning lines of the build output)
         data.messages        lines of the DTE build output pane (usually empty)
         data.failedProjects  SolutionBuild.LastBuildInfo ($null when it could not be read)
-        data.errorItems      [ @{ severity; code; description; project; file; line; column } ]
-        data.codeErrors      errorItems without the "Library Manager" items (file like
-                             '*Library Manager' and line 0/empty) - the PLC code errors
+        data.errorItems      [ @{ severity; code; description; project; file; line; column; category } ]
+                             all errors of the Error List; category (Get-TcErrorItemCategory):
+                             code (has a file), library (file like '*Library Manager' with no
+                             line, or "Could not open library" without a line), other (no file)
+        data.codeErrors      errorItems with category 'code' - the PLC code errors
         data.warningItems    same shape as errorItems, the warnings of the Error List (@() when it could not be read)
         data.codeWarnings    warningItems without the "Library Manager" items and without the
                              rows that have no file (XAE build-summary rows such as "Project
                              'plc' build ... failed" stay in the Error List as Warning)
         data.errorListError  only when the Error List could not be read (its error code)
+        data.scanCleanupWarning  only when Get-TcBuildErrors dropped leftover timed-out UIA scans (#75); when one may still
+                             be running the Error List is not read in that call (errorListError = ERRORLIST_UNAVAILABLE, codeVerified = $null)
         data.buildSec        seconds from Build($false) until BuildState reported Done
 
         Coverage (#28): a solution Build only builds the projects that have a Build.0 entry
@@ -77,6 +149,13 @@
     .PARAMETER ExpectedProject
         PLC project name(s) that must take part in the build (e.g. 'FrameworkUnitTest').
         Matched against the .plcproj file name (without extension).
+    .PARAMETER AllowUnresolvedLibrary
+        Accept a build whose Error List shows unresolved libraries (missing / not installed)
+        as success, with data.warningCode = LIBRARY_UNRESOLVED and codeVerified = $false.
+        Without it such a build returns LIBRARY_UNRESOLVED (see above). The accepted build is
+        never complete (data.completeBuild = $false, #61): it records BUILD_REQUIRED
+        (unverified-build), so Enable-TcConfig and Enter-TcPlcOnline still refuse until the
+        library is installed and a complete Build-TcProject succeeds.
     #>
     [CmdletBinding()]
     param(
@@ -85,7 +164,10 @@
         [int]$TimeoutSec = 600,
 
         [Parameter()]
-        [string[]]$ExpectedProject
+        [string[]]$ExpectedProject,
+
+        [Parameter()]
+        [switch]$AllowUnresolvedLibrary
     )
 
     try { Assert-TcConnection } catch {
@@ -102,9 +184,27 @@
         return New-TcModalDialogResult -Dialog $dialog -Operation 'SolutionBuild.Build'
     }
 
+    # set again only by a successful build (Enable-TcConfig BUILD_REQUIRED message)
+    $script:TcLastBuildVerdict = $null
+
     # --- coverage: which PLC projects the active solution configuration builds (#28) ---
     try { $coverage = Get-TcBuildCoverage }
     catch { return New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'BUILD_FAILED' -MessagePrefix 'Build not started (reading SolutionContexts failed)' }
+    # Solution configuration of the result (#58): the same reading as Get-TcIdeInfo / Connect-TcIde
+    # data.solutionPlatform (Get-TcSolutionPlatform, DTE Solution.Properties('ActiveConfig')), not
+    # the platform of the PLC project contexts, which is the PROJECT platform (solution
+    # 'TwinCAT OS (x64)' -> project 'TwinCAT OS (ARMT2)', measured 2026-10-26, VisualStudio.DTE.17.0,
+    # TwinCAT_Festo 4026 copy). Get-TcBuildCoverage's label is only the fallback.
+    # platformSource 'context' means Get-TcSolutionPlatform fell back to a SolutionContext, i.e. a
+    # PROJECT platform: then only the configuration name is reported (data.platformSource says why).
+    $solPlat = Get-TcSolutionPlatform
+    $solutionConfiguration = $coverage.configuration
+    if (-not [string]::IsNullOrWhiteSpace([string]$solPlat.configuration)) {
+        if ([string]$solPlat.platformSource -ne 'context' -and -not [string]::IsNullOrWhiteSpace([string]$solPlat.platform)) {
+            $solutionConfiguration = "$($solPlat.configuration)|$($solPlat.platform)"
+        }
+        else { $solutionConfiguration = [string]$solPlat.configuration }
+    }
     $expected = @($ExpectedProject | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
     if ($expected.Count -gt 0) {
         $covData = [PSCustomObject]@{
@@ -112,7 +212,10 @@
             skippedProjects       = @($coverage.projects | Where-Object { $_.status -eq 'skipped' } | ForEach-Object { $_.name })
             coverageComplete      = $false
             expectedProjects      = $expected
-            solutionConfiguration = $coverage.configuration
+            solutionConfiguration = $solutionConfiguration
+            solutionPlatform      = $solPlat.platform
+            projectPlatform       = $solPlat.projectPlatform
+            platformSource        = $solPlat.platformSource
         }
         if ($null -ne $coverage.error) {
             $covData | Add-Member -NotePropertyName 'coverageError' -NotePropertyValue $coverage.error
@@ -127,8 +230,40 @@
         }
         $skippedExpected = @($expected | Where-Object { (Find-TcBuildCoverageEntry -Projects $coverage.projects -Name $_).status -eq 'skipped' })
         if ($skippedExpected.Count -gt 0) {
-            return New-TcResult -Success $false -ErrorMessage "Build not started: expected PLC project(s) $($skippedExpected -join ', ') are not built by the active solution configuration '$($coverage.configuration)' (no Build.0 entry / 'Build' unticked in Configuration Manager); a solution Build would report success without compiling them." `
+            return New-TcResult -Success $false -ErrorMessage "Build not started: expected PLC project(s) $($skippedExpected -join ', ') are not built by the active solution configuration '$solutionConfiguration' (no Build.0 entry / 'Build' unticked in Configuration Manager); a solution Build would report success without compiling them." `
                 -ErrorCode 'PROJECT_SKIPPED_BY_CONFIGURATION' -Hint (Get-TcErrorHint -Code 'PROJECT_SKIPPED_BY_CONFIGURATION') -Data $covData
+        }
+    }
+
+    # #56: a build that was started and did not end in a complete success is remembered per
+    # solution (Set-TcBuildRequired -Kind unverified-build), so a later Enable-TcConfig / PLC
+    # login does not use output that nobody verified: LIBRARY_UNRESOLVED, BUILD_FAILED,
+    # BUILD_STATUS_UNKNOWN, BUILD_COVERAGE_UNKNOWN after the build, success with completeBuild =
+    # $false, and also BUILD_TIMEOUT, IDE_MODAL_DIALOG during the build and any exception after
+    # the build was asked to start (outer catch). Not recorded: the checks before the build
+    # (nothing changed) and IDE_BUSY when Build($false) itself was rejected. Not for a solution
+    # without PLC project - the coverage list (SolutionContexts) read without error AND the TIPC
+    # tree has no PLC child (Get-TcPlcProjectList; unreadable -> recorded): there is no PLC code
+    # to verify, and such a solution can never reach completeBuild, so the entry could only be
+    # removed by hand.
+    $noPlcChecked = $false
+    $noPlcProject = $false
+    $recordUnverified = {
+        param([string]$What, [object]$Target)
+        if (-not $noPlcChecked) {
+            $noPlc = ($null -eq $coverage.error) -and (@($coverage.projects).Count -eq 0)
+            if ($noPlc) {
+                try { $noPlc = (@(Get-TcPlcProjectList -SysManager $sm).Count -eq 0) } catch { $noPlc = $false }
+            }
+            Set-Variable -Name noPlcProject -Value $noPlc -Scope 1
+            Set-Variable -Name noPlcChecked -Value $true -Scope 1
+        }
+        if ($noPlcProject) { return }
+        $reason = "the last Build-TcProject ($What) did not prove that the PLC code was compiled"
+        $sw = Set-TcBuildRequired -Kind 'unverified-build' -Reason $reason
+        if ($null -ne $Target) {
+            $Target | Add-Member -NotePropertyName 'buildRequired' -NotePropertyValue $reason -Force
+            if (-not [string]::IsNullOrWhiteSpace([string]$sw)) { $Target | Add-Member -NotePropertyName 'stateWarning' -NotePropertyValue ([string]$sw) -Force }
         }
     }
 
@@ -180,20 +315,26 @@
                 $nextModalCheckSec = $buildWatch.Elapsed.TotalSeconds + 5
                 $dialog = Get-TcIdeModalDialog
                 if ($null -ne $dialog) {
-                    return New-TcModalDialogResult -Dialog $dialog -Operation 'SolutionBuild.Build (build in progress, BuildState never reached Done)' `
+                    $res = New-TcModalDialogResult -Dialog $dialog -Operation 'SolutionBuild.Build (build in progress, BuildState never reached Done)' `
                         -Data ([PSCustomObject]@{ buildState = $buildState; buildSec = [math]::Round($buildWatch.Elapsed.TotalSeconds, 1) })
+                    & $recordUnverified 'IDE_MODAL_DIALOG during the build' $res.data
+                    return $res
                 }
             }
             if ($buildWatch.Elapsed.TotalSeconds -ge $TimeoutSec) {
                 $dialog = Get-TcIdeModalDialog
                 if ($null -ne $dialog) {
-                    return New-TcModalDialogResult -Dialog $dialog -Operation 'SolutionBuild.Build (build in progress, BuildState never reached Done)' `
+                    $res = New-TcModalDialogResult -Dialog $dialog -Operation 'SolutionBuild.Build (build in progress, BuildState never reached Done)' `
                         -Data ([PSCustomObject]@{ buildState = $buildState; buildSec = [math]::Round($buildWatch.Elapsed.TotalSeconds, 1) })
+                    & $recordUnverified 'IDE_MODAL_DIALOG during the build' $res.data
+                    return $res
                 }
+                $toData = [PSCustomObject]@{ buildState = $buildState; buildSec = [math]::Round($buildWatch.Elapsed.TotalSeconds, 1) }
+                & $recordUnverified 'BUILD_TIMEOUT' $toData
                 return New-TcResult -Success $false `
                     -ErrorMessage "Build did not finish within $TimeoutSec s (SolutionBuild.BuildState = $buildState; 1 NotStarted, 2 InProgress, 3 Done)." `
                     -ErrorCode 'BUILD_TIMEOUT' -Hint (Get-TcErrorHint -Code 'BUILD_TIMEOUT') `
-                    -Data ([PSCustomObject]@{ buildState = $buildState; buildSec = [math]::Round($buildWatch.Elapsed.TotalSeconds, 1) })
+                    -Data $toData
             }
             Start-Sleep -Milliseconds 750
         }
@@ -240,37 +381,29 @@
         # Error List (UI Automation): the PLC compiler does not report through DTE.
         # A build that is known to have succeeded only needs a short look (leftover
         # Library Manager items); a failed / undecided build gets the default timeout.
-        $errorCount = if ($null -ne $failedProjects) { $failedProjects } else { 0 }
-        $warningCount = @($messages | Where-Object { $_ -match 'warning' }).Count
-        $errorItems = @()
-        $warningItems = @()
-        $errorListError = $null
-        $severityUnknown = $false
-        $unclassifiedCount = 0
-        $el = if ($null -ne $failedProjects -and $failedProjects -eq 0) { Get-TcBuildErrors -IncludeWarnings -TimeoutSec 8 } else { Get-TcBuildErrors -IncludeWarnings }
-        if ($el.success) {
-            $errorItems = @($el.data.errors)
-            if ($null -ne $el.data.counts.errors) { $errorCount = [int]$el.data.counts.errors } else { $errorCount = $errorItems.Count }
-            if ($null -ne $el.data.PSObject.Properties['warnings']) { $warningItems = @($el.data.warnings) }
-            if ($null -ne $el.data.counts.warnings) { $warningCount = [int]$el.data.counts.warnings }
-            elseif ($warningItems.Count -gt 0) { $warningCount = $warningItems.Count }
-            if ($null -ne $el.data.PSObject.Properties['severityUnknown']) { $severityUnknown = [bool]$el.data.severityUnknown }
-            if ($null -ne $el.data.PSObject.Properties['unclassified']) { $unclassifiedCount = @($el.data.unclassified).Count }
+        # Read and classified by Get-TcErrorListSummary (shared with Test-TcPlcProject, task 3.7):
+        # every error row gets a category (#23); "Library Manager" rows are missing / unresolved
+        # libraries, not PLC code errors, so data.errors counts the code errors only.
+        $fallbackErrors = if ($null -ne $failedProjects) { [int]$failedProjects } else { 0 }
+        $fallbackWarnings = @($messages | Where-Object { $_ -match 'warning' }).Count
+        $elTimeout = if ($null -ne $failedProjects -and $failedProjects -eq 0) { 8 } else { 0 }
+        $els = Get-TcErrorListSummary -TimeoutSec $elTimeout -FallbackErrorCount $fallbackErrors -FallbackWarningCount $fallbackWarnings
+        $errorItems = $els.errorItems
+        $warningItems = $els.warningItems
+        $errorCount = $els.errorCount
+        $warningCount = $els.warningCount
+        $errorListError = $els.errorListError
+        $severityUnknown = $els.severityUnknown
+        $unclassifiedCount = $els.unclassifiedCount
+        if ($null -ne $errorListError) {
+            Write-Verbose "Build-TcProject: Error List not readable ($($els.errorListMessage)); errors falls back to LastBuildInfo."
         }
-        else {
-            $errorListError = [string]$el.error.code
-            Write-Verbose "Build-TcProject: Error List not readable ($($el.error.message)); errors falls back to LastBuildInfo."
-        }
-
-        # "Library Manager" items (file like '*Library Manager', no line) are missing /
-        # unresolved libraries, not PLC code errors; they stay listed after a successful
-        # build and never fail it on their own.
-        $codeErrors = @($errorItems | Where-Object { -not (Test-TcLibraryManagerItem $_) })
-        $libraryManagerCount = $errorItems.Count - $codeErrors.Count
-        # Warnings: also drop rows without a file (the XAE build-summary row "... build for
-        # platform ... failed" is listed as a Warning without project/file/line and survives
-        # the next successful build).
-        $codeWarnings = @($warningItems | Where-Object { -not (Test-TcLibraryManagerItem $_) -and -not [string]::IsNullOrWhiteSpace([string]$_.file) })
+        $codeErrors = $els.codeErrors
+        $libraryErrorItems = $els.libraryErrorItems
+        # code + other: what the failure summary and the per-project status look at
+        $nonLibraryErrors = $els.nonLibraryErrors
+        $libraryErrorCount = $els.libraryErrorCount
+        $codeWarnings = $els.codeWarnings
 
         # --- success decision: (a) LastBuildInfo, (b) Error List, (c) unknown ---
         $buildSucceeded = $null
@@ -280,7 +413,7 @@
             $decidedBy = 'LastBuildInfo'
         }
         elseif ($null -eq $errorListError) {
-            $realErrors = @($codeErrors | Where-Object { $_.file -notlike '*Library Manager' -and $null -ne $_.line -and $_.line -gt 0 })
+            $realErrors = @($codeErrors | Where-Object { $null -ne $_.line -and $_.line -gt 0 })
             if ($realErrors.Count -gt 0) {
                 $buildSucceeded = $false
                 $decidedBy = 'ErrorList'
@@ -295,6 +428,16 @@
             }
         }
 
+        # --- unresolved libraries (#45): a "successful" build may not have compiled the code ---
+        # A code row without a line number is not a located compiler message: it may be a
+        # library row in a UI language the category rules do not know (zh-TW file name of the
+        # Library Manager not measured), so it does not count as proof that the code compiled.
+        $unlocatedCode = @($codeErrors | Where-Object { $n = 0; -not ([int]::TryParse(([string]$_.line).Trim(), [ref]$n) -and $n -gt 0) })
+        $codeVerified = $null
+        if ($null -eq $errorListError) { $codeVerified = ($libraryErrorItems.Count -eq 0) -and ($unlocatedCode.Count -eq 0) }
+        $libraryUnresolved = ($buildSucceeded -eq $true) -and ($libraryErrorItems.Count -gt 0)
+        if ($libraryUnresolved -and -not $AllowUnresolvedLibrary) { $buildSucceeded = $null }
+
         # --- per PLC project status (coverage read before the build) ---
         $projects = @()
         foreach ($p in @($coverage.projects)) {
@@ -303,7 +446,7 @@
                 if ($buildSucceeded -eq $true) { $st = 'built' }
                 else {
                     $pattern = "[\\/]$([regex]::Escape($p.name))[\\/]"
-                    $hit = @($codeErrors | Where-Object { [string]$_.project -ieq $p.name -or ([string]$_.file -match $pattern) })
+                    $hit = @($nonLibraryErrors | Where-Object { [string]$_.project -ieq $p.name -or ([string]$_.file -match $pattern) })
                     $st = if ($hit.Count -gt 0) { 'failed' } else { 'unknown' }
                 }
             }
@@ -319,21 +462,54 @@
         $skippedProjects = @($projects | Where-Object { $_.status -eq 'skipped' } | ForEach-Object { $_.name })
         $coverageComplete = ($null -eq $coverage.error) -and ($projects.Count -gt 0) -and (@($projects | Where-Object { $_.status -ne 'built' }).Count -eq 0)
 
+        # --- coverage decides codeVerified too (#58) ---
+        # A clean Error List only proves the code of the PLC projects that were compiled. With a
+        # PLC project skipped by the configuration (XAE still says Build succeeded, its output is
+        # stale) or no PLC project in the solution, codeVerified is never true: $false. When the
+        # project list could not be read (coverageError) it is unknown: $null.
+        $coverageWhy = $null
+        if ($codeVerified -eq $true) {
+            if ($null -ne $coverage.error) {
+                $codeVerified = $null
+                $coverageWhy = "the PLC project list of the active solution configuration could not be read ($($coverage.error))"
+            }
+            elseif ($projects.Count -eq 0) {
+                $codeVerified = $false
+                $coverageWhy = 'the solution has no PLC project (.plcproj) in the active solution configuration'
+            }
+            elseif ($skippedProjects.Count -gt 0) {
+                $codeVerified = $false
+                $builtCount = @($projects | Where-Object { $_.status -eq 'built' }).Count
+                $coverageWhy = if ($builtCount -eq 0) { "no PLC project was compiled (all skipped by the active solution configuration: $($skippedProjects -join ', '))" }
+                               else { "PLC project(s) $($skippedProjects -join ', ') were skipped by the active solution configuration" }
+            }
+        }
+        # With accepted library rows (-AllowUnresolvedLibrary) LIBRARY_UNRESOLVED already says the
+        # code is not proven; a code row without a line number is a second, independent gap
+        # (#56 point 2), so CODE_NOT_VERIFIED is added after LIBRARY_UNRESOLVED in that case.
+        $codeNotVerified = ($buildSucceeded -eq $true) -and ($codeVerified -ne $true) -and (-not $libraryUnresolved -or $unlocatedCode.Count -gt 0)
+
         $data = [PSCustomObject]@{
             buildSucceeded = $buildSucceeded
             projects       = $projects
             skippedProjects = $skippedProjects
             coverageComplete = $coverageComplete
-            solutionConfiguration = $coverage.configuration
+            solutionConfiguration = $solutionConfiguration
+            solutionPlatform = $solPlat.platform
+            projectPlatform  = $solPlat.projectPlatform
+            platformSource   = $solPlat.platformSource
             errors         = $errorCount
+            libraryErrors  = $libraryErrorCount
             warnings       = $warningCount
             messages       = $messages
             failedProjects = $failedProjects
             errorItems     = $errorItems
             codeErrors     = $codeErrors
+            libraryErrorItems = $libraryErrorItems
             warningItems   = $warningItems
             codeWarnings   = $codeWarnings
             buildSec       = $buildSec
+            codeVerified   = $codeVerified
         }
         if ($null -ne $decidedBy) {
             $data | Add-Member -NotePropertyName 'decidedBy' -NotePropertyValue $decidedBy
@@ -341,35 +517,59 @@
         if ($null -ne $errorListError) {
             $data | Add-Member -NotePropertyName 'errorListError' -NotePropertyValue $errorListError
         }
+        # Leftover timed-out Error List scans that were dropped (#75); on a failed read it also
+        # explains ERRORLIST_UNAVAILABLE (codeVerified stays $null then).
+        $elScanWarning = $els.scanCleanupWarning
+        if ($null -ne $elScanWarning) {
+            $data | Add-Member -NotePropertyName 'scanCleanupWarning' -NotePropertyValue $elScanWarning
+        }
         if ($severityUnknown) {
             $data | Add-Member -NotePropertyName 'severityUnknown' -NotePropertyValue $true
-            $data | Add-Member -NotePropertyName 'unclassified' -NotePropertyValue @($el.data.unclassified)
+            $data | Add-Member -NotePropertyName 'unclassified' -NotePropertyValue @($els.unclassified)
         }
         if ($null -ne $coverage.error) {
             $data | Add-Member -NotePropertyName 'coverageError' -NotePropertyValue $coverage.error
         }
         if ($skippedProjects.Count -gt 0) {
-            $warn = "Build-TcProject: PLC project(s) $($skippedProjects -join ', ') are not built by the active solution configuration '$($coverage.configuration)' (PROJECT_SKIPPED_BY_CONFIGURATION); their compiled output is stale. $(Get-TcErrorHint -Code 'PROJECT_SKIPPED_BY_CONFIGURATION')"
-            $data | Add-Member -NotePropertyName 'warningCode' -NotePropertyValue 'PROJECT_SKIPPED_BY_CONFIGURATION'
-            $data | Add-Member -NotePropertyName 'warning' -NotePropertyValue $warn
-            Write-Warning $warn
+            $warn = "Build-TcProject: PLC project(s) $($skippedProjects -join ', ') are not built by the active solution configuration '$solutionConfiguration' (PROJECT_SKIPPED_BY_CONFIGURATION); their compiled output is stale. $(Get-TcErrorHint -Code 'PROJECT_SKIPPED_BY_CONFIGURATION')"
+            Add-TcBuildWarning -Data $data -Code 'PROJECT_SKIPPED_BY_CONFIGURATION' -Text $warn
         }
         if ($expected.Count -gt 0) {
             $data | Add-Member -NotePropertyName 'expectedProjects' -NotePropertyValue $expected
         }
 
+        $libNames = @($libraryErrorItems | Select-Object -First 3 | ForEach-Object { [string]$_.description }) -join '; '
+        if ($libraryErrorItems.Count -gt 3) { $libNames += " ... (+$($libraryErrorItems.Count - 3) more)" }
+        if ($libraryUnresolved -and -not $AllowUnresolvedLibrary) {
+            & $recordUnverified "LIBRARY_UNRESOLVED, $($libraryErrorItems.Count) unresolved library error(s)" $data
+            return New-TcResult -Success $false -ErrorMessage "Build not verified: the Error List shows $($libraryErrorItems.Count) unresolved library error(s), so the PLC code may not have been compiled (no code error would be reported). $libNames" `
+                -ErrorCode 'LIBRARY_UNRESOLVED' -Hint (Get-TcErrorHint -Code 'LIBRARY_UNRESOLVED') -Data $data
+        }
+        if ($libraryUnresolved) {
+            $libWarn = "Build-TcProject: $($libraryErrorItems.Count) unresolved library error(s); the PLC code may not have been compiled (LIBRARY_UNRESOLVED, accepted by -AllowUnresolvedLibrary; not a complete build, so Enable-TcConfig / Enter-TcPlcOnline refuse with BUILD_REQUIRED until the library is installed and the build is complete). $libNames"
+            $data | Add-Member -NotePropertyName 'libraryWarning' -NotePropertyValue $libWarn
+            Add-TcBuildWarning -Data $data -Code 'LIBRARY_UNRESOLVED' -Text $libWarn
+        }
+        if ($codeNotVerified) {
+            $why = if ($null -ne $errorListError) { "the Error List could not be read ($errorListError)" }
+                   elseif ($unlocatedCode.Count -gt 0) { "the Error List lists $($unlocatedCode.Count) code row(s) without a line number" }
+                   else { $coverageWhy }
+            Add-TcBuildWarning -Data $data -Code 'CODE_NOT_VERIFIED' -Text "Build-TcProject: build reported success but $why, so it is not confirmed that the PLC code was compiled (CODE_NOT_VERIFIED). $(Get-TcErrorHint -Code 'CODE_NOT_VERIFIED')"
+        }
+
         if ($null -eq $buildSucceeded) {
             $why = if ($null -ne $errorListError) { "LastBuildInfo not readable and Error List not readable ($errorListError)" }
                    else { "LastBuildInfo not readable and the Error List rows ($unclassifiedCount) have no usable severity" }
+            & $recordUnverified 'BUILD_STATUS_UNKNOWN' $data
             New-TcResult -Success $false -ErrorMessage "Build result could not be determined: $why." `
                 -ErrorCode 'BUILD_STATUS_UNKNOWN' -Hint (Get-TcErrorHint -Code 'BUILD_STATUS_UNKNOWN') -Data $data
         }
         elseif (-not $buildSucceeded) {
             $summary = "Build failed: $($codeErrors.Count) code error(s)"
-            if ($libraryManagerCount -gt 0) { $summary += " (+$libraryManagerCount Library Manager)" }
-            if ($codeErrors.Count -gt 0) {
+            if ($libraryErrorItems.Count -gt 0) { $summary += " (+$($libraryErrorItems.Count) library)" }
+            if ($nonLibraryErrors.Count -gt 0) {
                 $parts = @()
-                foreach ($item in @($codeErrors | Select-Object -First 3)) {
+                foreach ($item in @($nonLibraryErrors | Select-Object -First 3)) {
                     $loc = ''
                     if (-not [string]::IsNullOrWhiteSpace($item.file)) {
                         $loc = [IO.Path]::GetFileNameWithoutExtension([string]$item.file)
@@ -380,7 +580,7 @@
                     $parts += "$codeText$($item.description)$loc"
                 }
                 $summary += '. ' + ($parts -join '; ')
-                if ($codeErrors.Count -gt 3) { $summary += " ... (+$($codeErrors.Count - 3) more)" }
+                if ($nonLibraryErrors.Count -gt 3) { $summary += " ... (+$($nonLibraryErrors.Count - 3) more)" }
             }
             elseif ($null -ne $errorListError) {
                 $summary += " ($failedProjects project(s) failed; Error List not readable: $errorListError)"
@@ -388,6 +588,7 @@
             elseif ($null -ne $failedProjects) {
                 $summary += " ($failedProjects project(s) failed; no code error listed in the Error List)"
             }
+            & $recordUnverified 'BUILD_FAILED' $data
             New-TcResult -Success $false -ErrorMessage $summary -ErrorCode 'BUILD_FAILED' -Hint (Get-TcErrorHint -Code 'BUILD_FAILED_COMPILE') -Data $data
         }
         else {
@@ -397,8 +598,37 @@
                 if ($null -eq $e -or $e.status -ne 'built') { $_ }
             })
             if ($notBuilt.Count -gt 0) {
+                & $recordUnverified 'BUILD_COVERAGE_UNKNOWN' $data
                 return New-TcResult -Success $false -ErrorMessage "Build finished but expected PLC project(s) $($notBuilt -join ', ') were not confirmed as built (see data.projects)." `
                     -ErrorCode 'BUILD_COVERAGE_UNKNOWN' -Hint (Get-TcErrorHint -Code 'BUILD_COVERAGE_UNKNOWN') -Data $data
+            }
+            # The build that Enable-TcConfig waits for after a platform switch (BUILD_REQUIRED) must
+            # prove that every PLC project was compiled: coverageComplete (none skipped, the project
+            # list was read, the solution has PLC projects) and codeVerified. A skipped PLC project
+            # may still have the output of the previous platform (inferred, not measured). There is
+            # no exception (#61): a build accepted with -AllowUnresolvedLibrary has codeVerified =
+            # $false, so it is NOT complete and records 'unverified-build' below - otherwise the
+            # platform-fix-build of Enable-TcConfig cleared BUILD_REQUIRED and activated, downloaded
+            # and started code nobody had proven compiled (measured 2026-10-28, TcXaeShell 4024,
+            # BFH-1650 copy with an injected unresolved library, local UmRT).
+            $completeBuild = [bool]($coverageComplete -and ($codeVerified -eq $true))
+            $data | Add-Member -NotePropertyName 'completeBuild' -NotePropertyValue $completeBuild
+            if ($completeBuild) {
+                $cw = Clear-TcBuildRequired
+                if (-not [string]::IsNullOrWhiteSpace([string]$cw)) { $data | Add-Member -NotePropertyName 'stateWarning' -NotePropertyValue ([string]$cw) -Force }
+            }
+            else {
+                $wcText = @($(if ($null -ne $data.PSObject.Properties['warningCodes']) { $data.warningCodes } else { @() })) -join ', '
+                & $recordUnverified "success with completeBuild=false, warningCodes=[$wcText]" $data
+            }
+            # Why a successful build did not count, for the BUILD_REQUIRED message of Enable-TcConfig
+            $script:TcLastBuildVerdict = [PSCustomObject]@{
+                solution         = [string]$script:TcSolutionPath
+                at               = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+                completeBuild    = $completeBuild
+                codeVerified     = $codeVerified
+                coverageComplete = $coverageComplete
+                warningCodes     = @($(if ($null -ne $data.PSObject.Properties['warningCodes']) { $data.warningCodes } else { @() }))
             }
             New-TcResult -Success $true -Data $data
         }
@@ -408,6 +638,10 @@
         if ($null -ne $script:TcLastModalDialog) {
             $errData = [PSCustomObject]@{ dialogTitle = [string]$script:TcLastModalDialog.Title; dialogText = [string]$script:TcLastModalDialog.Text }
         }
-        New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'BUILD_FAILED' -MessagePrefix 'Build failed' -Data $errData
+        $res = New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'BUILD_FAILED' -MessagePrefix 'Build failed' -Data $errData
+        if ($null -eq $res.data) { $res | Add-Member -NotePropertyName 'data' -NotePropertyValue ([PSCustomObject]@{}) -Force }
+        $code = if ($null -ne $res.error) { [string]$res.error.code } else { 'BUILD_FAILED' }
+        try { & $recordUnverified "$code, exception during the build" $res.data } catch { Write-Verbose "Build-TcProject: BUILD_REQUIRED not recorded ($($_.Exception.Message))" }
+        $res
     }
 }

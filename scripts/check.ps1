@@ -10,6 +10,9 @@
                   there, so this also blocks it.
       encoding    Those files are ASCII or UTF-8 with BOM (5.1 reads BOM-less files in the ANSI
                   code page, so the parse result would depend on the machine).
+      generics    No New-Object of a System.Collections.Generic.* type in src/ and mcp-server/ *.ps1 / *.psm1
+                  (AST based; "New-Object $type" is rejected too). Measured 2026-10-28, PS 5.1.26100.9711:
+                  @() on a New-Object List[object] throws ArgumentException; use [System.Collections.Generic.List[...]]::new() (#75).
       cmdlets     The module imports (it must not depend on TwinCAT being installed) and the
                   number of exported cmdlets equals the number written in CLAUDE.md / AGENTS.md
                   "Available Commands (N)", README.md "All Commands (N)" and
@@ -20,10 +23,18 @@
                   "UmRT v4026", "UmRT 3.1.4026", "4026 UmRT" ... are rejected. A hit whose
                   version is part of a "TcSystemServiceUm.exe file version x.y.z" phrase is
                   allowed (only that hit, not the whole line).
+      help        Every exported cmdlet has comment-based help that PowerShell can read: a
+                  non-empty Synopsis (not the generated syntax line) and a description for each
+                  of its parameters. A help line that starts with "." (e.g. ".sln to reopen")
+                  is read as an unknown keyword and silently drops the whole help block; the
+                  MCP tool descriptions in tools.json come from this help.
       errorcodes  Every key of $script:TcErrorHints (ConvertTo-TcAdsErrorCode.ps1) appears in a
                   heading of docs/troubleshooting.md.
       tools.json  mcp-server/tools.json equals a fresh Export-ToolSchema.ps1 output
                   (generatedAt and line endings ignored).
+      unit        every tests/Unit/*.ps1 in its own powershell.exe (no IDE / runtime needed):
+                  PASS when each exits 0 (and its "failed: N" line, if any, says 0); a script
+                  that runs longer than 300 s is killed and fails. Skipped with -Fast (#43).
       npm test    mcp-server unit tests (npm ci first when node_modules is missing).
                   Skipped with -Fast.
     Exit code 0 when nothing failed, 1 otherwise. SKIP never counts as PASS; with -Strict a
@@ -32,7 +43,7 @@
     The checks read the WORKING TREE, not the git index.
 
 .PARAMETER Fast
-    Skip npm test (used by the pre-commit hook).
+    Skip unit and npm test (used by the pre-commit hook).
 .PARAMETER Strict
     Treat SKIP as a failure (used by CI).
 
@@ -61,7 +72,7 @@ $scriptDir = Split-Path -Parent $PSCommandPath
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir '..')).ProviderPath
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
-$results = New-Object System.Collections.Generic.List[object]
+$results = [System.Collections.Generic.List[object]]::new()
 function Add-CheckResult {
     param([string]$Name, [ValidateSet('PASS', 'FAIL', 'SKIP')][string]$Status, [string]$Detail, [string[]]$Lines)
     $results.Add([pscustomobject]@{ Name = $Name; Status = $Status; Detail = $Detail })
@@ -131,12 +142,13 @@ function Invoke-Native {
 # parse (Windows PowerShell 5.1 parser)
 # ---------------------------------------------------------------------------
 $psFiles = @()
+$parsedAsts = @{}
 try {
     $psFiles = @(Get-RepoFiles -Root $repoRoot -Extensions @('.ps1', '.psm1', '.psd1') | Sort-Object)
     $parseErrors = New-Object System.Collections.Generic.List[string]
     foreach ($f in $psFiles) {
         $tokens = $null; $errors = $null
-        [void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$tokens, [ref]$errors)
+        $parsedAsts[$f] = [System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$tokens, [ref]$errors)
         foreach ($e in $errors) {
             $parseErrors.Add(('{0}:{1} {2}' -f (Get-RelativePath $f), $e.Extent.StartLineNumber, $e.Message))
         }
@@ -176,6 +188,70 @@ try {
 }
 catch {
     Add-CheckResult 'encoding' 'FAIL' "check crashed: $($_.Exception.Message)"
+}
+
+# ---------------------------------------------------------------------------
+# generics: no New-Object for System.Collections.Generic.* in src/ and mcp-server/ *.ps1 / *.psm1
+# (#75). Measured 2026-10-28, Windows PowerShell 5.1.26100.9711: @() around a List[object]
+# built with New-Object throws ArgumentException ("Argument types do not match");
+# [List[object]]::new() does not. AST based: only real New-Object commands are looked at
+# (comments and strings that merely mention the name never hit). Every argument of the command
+# is checked for "Collections.Generic." (-TypeName:, -Type, 'System.' omitted, ("..."),
+# -ArgumentList first, backtick continuation); in a file with
+# "using namespace System.Collections.Generic" the bare names (List[..], Dictionary[..], ...)
+# are rejected too; "New-Object $type" cannot be checked and is rejected as well.
+# ---------------------------------------------------------------------------
+try {
+    $genericPattern = New-Object System.Text.RegularExpressions.Regex('Collections\.Generic\.', 'IgnoreCase')
+    $genericBarePattern = New-Object System.Text.RegularExpressions.Regex('(^|[^\w.])(List|Dictionary|HashSet|Queue|Stack|SortedDictionary|SortedList|SortedSet|LinkedList|KeyValuePair|SynchronizedCollection)\s*\[', 'IgnoreCase')
+    $genericHits = [System.Collections.Generic.List[string]]::new()
+    $genericFiles = @($psFiles | Where-Object { (Get-RelativePath $_) -match '^(src|mcp-server)/' -and ($_ -like '*.ps1' -or $_ -like '*.psm1') })
+    foreach ($f in $genericFiles) {
+        $ast = $parsedAsts[$f]
+        if ($null -eq $ast) { continue }
+        $usesGenericNs = $false
+        foreach ($u in @($ast.UsingStatements)) {
+            if ($u.UsingStatementKind -eq 'Namespace' -and [string]$u.Name.Value -eq 'System.Collections.Generic') { $usesGenericNs = $true }
+        }
+        $commands = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'New-Object' }, $true)
+        foreach ($cmd in $commands) {
+            $typeArg = $null
+            $positional = 0
+            $allText = New-Object System.Text.StringBuilder
+            $els = @($cmd.CommandElements)
+            for ($i = 1; $i -lt $els.Count; $i++) {
+                $el = $els[$i]
+                [void]$allText.Append(' ').Append($el.Extent.Text)
+                if ($el -is [System.Management.Automation.Language.CommandParameterAst]) {
+                    $value = $el.Argument
+                    if ($null -eq $value -and ($i + 1) -lt $els.Count) { $i++; $value = $els[$i]; [void]$allText.Append(' ').Append($value.Extent.Text) }
+                    if ($el.ParameterName.Length -gt 0 -and 'TypeName'.StartsWith($el.ParameterName, [System.StringComparison]::OrdinalIgnoreCase)) { $typeArg = $value }
+                }
+                else {
+                    if ($positional -eq 0 -and $null -eq $typeArg) { $typeArg = $el }
+                    $positional++
+                }
+            }
+            $text = $allText.ToString()
+            $dynamic = ($typeArg -is [System.Management.Automation.Language.VariableExpressionAst])
+            $typeText = if ($null -ne $typeArg) { $typeArg.Extent.Text } else { '' }
+            if ($genericPattern.IsMatch($text) -or ($usesGenericNs -and $genericBarePattern.IsMatch($typeText)) -or $dynamic) {
+                $why = if ($dynamic) { ' (type is a variable: cannot be checked, rewrite)' } else { '' }
+                $genericHits.Add(('{0}:{1} {2}{3}' -f (Get-RelativePath $f), $cmd.Extent.StartLineNumber, ($cmd.Extent.Text -replace '\s+', ' ').Trim(), $why))
+            }
+        }
+    }
+    if ($genericHits.Count -eq 0) {
+        Add-CheckResult 'generics' 'PASS' "$($genericFiles.Count) src/ + mcp-server/ .ps1/.psm1 files, no New-Object of a System.Collections.Generic type"
+    }
+    else {
+        $n = $genericHits.Count
+        $genericHits.Add('use [System.Collections.Generic.List[object]]::new() instead: measured 2026-10-28 (PS 5.1.26100.9711), @() around a New-Object List[object] throws ArgumentException and broke Get-TcBuildErrors permanently (#75)')
+        Add-CheckResult 'generics' 'FAIL' "$n New-Object generic collection hit(s)" $genericHits
+    }
+}
+catch {
+    Add-CheckResult 'generics' 'FAIL' "check crashed: $($_.Exception.Message)"
 }
 
 # ---------------------------------------------------------------------------
@@ -279,6 +355,40 @@ catch {
 }
 
 # ---------------------------------------------------------------------------
+# help: every exported cmdlet has readable comment-based help (Synopsis + parameter descriptions)
+# ---------------------------------------------------------------------------
+try {
+    $helpModule = Import-Module (Join-Path $repoRoot 'src\TwinCATAutomation\TwinCATAutomation.psm1') -Force -PassThru -DisableNameChecking -ErrorAction Stop
+    $common = @([System.Management.Automation.PSCmdlet]::CommonParameters) + @([System.Management.Automation.PSCmdlet]::OptionalCommonParameters)
+    $helpProblems = New-Object System.Collections.Generic.List[string]
+    $helpCommands = @(Get-Command -Module $helpModule.Name -CommandType Function)
+    foreach ($cmd in $helpCommands) {
+        $help = Get-Help $cmd.Name -Full -ErrorAction Stop
+        $synopsis = ([string]$help.Synopsis).Trim()
+        # without readable help, Get-Help puts the syntax line ("Name [-Param] ...") into Synopsis
+        if ([string]::IsNullOrWhiteSpace($synopsis) -or $synopsis.StartsWith($cmd.Name)) {
+            $helpProblems.Add("$($cmd.Name): no readable comment-based help (Synopsis empty; a help line starting with '.' breaks the whole block)")
+            continue
+        }
+        foreach ($pn in @($cmd.Parameters.Keys | Where-Object { $common -notcontains $_ })) {
+            $ph = @($help.parameters.parameter) | Where-Object { $_.name -eq $pn } | Select-Object -First 1
+            $desc = if ($null -ne $ph) { (@($ph.description) | ForEach-Object { $_.Text }) -join '' } else { '' }
+            if ([string]::IsNullOrWhiteSpace($desc)) { $helpProblems.Add("$($cmd.Name) -$($pn): no .PARAMETER description") }
+        }
+    }
+    Remove-Module $helpModule.Name -Force -ErrorAction SilentlyContinue
+    if ($helpProblems.Count -eq 0) {
+        Add-CheckResult 'help' 'PASS' "$($helpCommands.Count) cmdlets, each with a Synopsis and parameter descriptions"
+    }
+    else {
+        Add-CheckResult 'help' 'FAIL' "$($helpProblems.Count) comment-based help problem(s)" $helpProblems
+    }
+}
+catch {
+    Add-CheckResult 'help' 'FAIL' "check crashed: $($_.Exception.Message)"
+}
+
+# ---------------------------------------------------------------------------
 # error codes: every $script:TcErrorHints key has a heading in docs/troubleshooting.md
 # ---------------------------------------------------------------------------
 try {
@@ -355,6 +465,74 @@ catch {
 }
 
 # ---------------------------------------------------------------------------
+# unit: tests/Unit/*.ps1 (no IDE / runtime; exit code = number of failed checks, #43)
+# ---------------------------------------------------------------------------
+if ($Fast) {
+    Add-CheckResult 'unit' 'SKIP' '-Fast'
+}
+else {
+    try {
+        $unitFiles = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'tests\Unit') -Filter '*.ps1' | Sort-Object Name)
+        if ($unitFiles.Count -eq 0) { throw 'no tests/Unit/*.ps1 found' }
+        $unitTimeoutMs = 300000
+        $unitFailed = New-Object System.Collections.Generic.List[string]
+        $unitLines = New-Object System.Collections.Generic.List[string]
+        foreach ($uf in $unitFiles) {
+            # Own process per file (each imports the module with its own mocks). Output goes to
+            # files: reading redirected pipes synchronously can dead-lock on a full buffer.
+            $outFile = Join-Path ([IO.Path]::GetTempPath()) ("unit-{0}.out" -f [guid]::NewGuid().ToString('N'))
+            $errFile = "$outFile.err"
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process -FilePath 'powershell.exe' -PassThru -NoNewWindow -WorkingDirectory $repoRoot `
+                -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
+                -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$($uf.FullName)`"")
+            # Windows PowerShell 5.1: without a handle taken while the process runs, ExitCode of a
+            # Start-Process -PassThru object reads back as $null after the exit.
+            $null = $p.Handle
+            try {
+                $done = $p.WaitForExit($unitTimeoutMs)
+                $killed = $true
+                if (-not $done) {
+                    try { $p.Kill() } catch { }
+                    # bounded: a process that does not die after Kill must not hang the check
+                    $killed = $p.WaitForExit(10000)
+                }
+                $code = if ($done) { $p.ExitCode } else { -1 }
+                if (-not $killed) { $unitLines.Add("$($uf.Name): still running 10 s after Kill (pid $($p.Id))") }
+                $out = @()
+                foreach ($f in @($outFile, $errFile)) { if (Test-Path -LiteralPath $f) { $out += @(Get-Content -LiteralPath $f) } }
+                # "failed: N" is printed by most of them; exit 0 is what counts
+                $failLine = @($out | Where-Object { $_ -match '^failed:\s*\d+' } | Select-Object -Last 1)
+                $secs = [int]$sw.Elapsed.TotalSeconds
+                if ($code -eq 0 -and -not ($failLine.Count -gt 0 -and $failLine[0] -notmatch '^failed:\s*0\s*$')) {
+                    $unitLines.Add("$($uf.Name): ok ($secs s)")
+                }
+                else {
+                    $why = if (-not $done) { "timeout after $($unitTimeoutMs / 1000) s" } else { "exit $code" }
+                    $unitFailed.Add($uf.Name)
+                    $unitLines.Add("$($uf.Name): $why ($secs s)")
+                    foreach ($l in @($out | Where-Object { $_ -match '^\s*FAIL\b' } | Select-Object -First 10)) { $unitLines.Add("  $l") }
+                    foreach ($l in @($out | Select-Object -Last 5)) { $unitLines.Add("  | $l") }
+                }
+            }
+            finally {
+                $p.Dispose()
+                Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if ($unitFailed.Count -eq 0) {
+            Add-CheckResult 'unit' 'PASS' "$($unitFiles.Count) tests/Unit scripts, exit 0" @($unitLines)
+        }
+        else {
+            Add-CheckResult 'unit' 'FAIL' "$($unitFailed.Count) of $($unitFiles.Count) tests/Unit scripts failed: $($unitFailed -join ', ')" @($unitLines)
+        }
+    }
+    catch {
+        Add-CheckResult 'unit' 'FAIL' "check crashed: $($_.Exception.Message)"
+    }
+}
+
+# ---------------------------------------------------------------------------
 # npm test (mcp-server)
 # ---------------------------------------------------------------------------
 if ($Fast) {
@@ -364,7 +542,7 @@ else {
     $mcpDir = Join-Path $repoRoot 'mcp-server'
     $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
     if (-not $npm) {
-        Add-CheckResult 'npm test' 'FAIL' 'npm not found on PATH (install Node.js >= 21, or run with -Fast)'
+        Add-CheckResult 'npm test' 'FAIL' 'npm not found on PATH (install Node.js >= 22 (package.json engines), or run with -Fast)'
     }
     else {
         Push-Location $mcpDir

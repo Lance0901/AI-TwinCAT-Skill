@@ -12,6 +12,29 @@ function Add-TcPou {
         Tree path of the folder the POU is created in, e.g. TIPC^<Plc>^<Plc> Project^POUs
         (same format on 4024 and 4026). Auto-detected if omitted: <Plc> Project^POUs, or the
         <Plc> Project node itself when it has no POUs folder (see data.folderPath).
+    .NOTES
+        Project file (#76): CreateChild writes the new .TcPOU at once but changes the .plcproj
+        only in XAE memory. After the readback the project file is saved (Save-TcPlcProject:
+        DTE Project.Save of the .tsproj, deadline -> PROJECT_SAVE_TIMEOUT) and the .plcproj is
+        read back from disk: success only when it has a <Compile Include> with the object's
+        relative path (<folders>\<Name>.TcPOU, e.g. POUs\FB_Motor.TcPOU; data.projectSaved: plc,
+        tsproj, plcproj, savedFiles, verifiedFiles [file, preExisting], plcprojChanged,
+        lastWriteBefore / lastWriteAfter, saveSec, warning). What else Project.Save writes
+        (measured 2026-10-28, 4026 VisualStudio.DTE.17.0): a dirty plain text document was NOT
+        saved; whether unsaved content of a PLC editor (a POU edited in the GUI) is written was
+        NOT verified. Otherwise PROJECT_SAVE_FAILED (or PROJECT_SAVE_TIMEOUT / IDE_MODAL_DIALOG / IDE_*),
+        data.objectPath / createdInMemory / savedToDisk = false: the POU exists only in XAE memory
+        (closing the solution without saving would drop it).
+        BUILD_REQUIRED (#65): after CreateChild was called (success, or a failure from the
+        lookup / kind / language / declare step on, or CreateChild failing with an IDE_* busy /
+        crash / modal / timeout error) the solution
+        is recorded as 'code-changed' (Register-TcCodeChange): Enable-TcConfig and
+        Enter-TcPlcOnline refuse until a complete Build-TcProject. data.buildRequired /
+        data.stateWarning as in Build-TcProject. A failure before CreateChild, or an error
+        returned by CreateChild itself (XAE refused it, nothing created), records nothing.
+        PLC_LOGGED_IN: XAE refuses CreateChild while the PLC is logged in ("... affects a device
+        you are currently logged into", measured 2026-10-29, 4026 XAE in VS2022): call
+        Exit-TcPlcOnline first, then add the object again.
     #>
     [CmdletBinding()]
     param(
@@ -38,47 +61,73 @@ function Add-TcPou {
         return New-TcNoSysManagerResult
     }
 
-    # POU sub-type values for ITcSmTreeItem::CreateChild
+    # Sub types = the ItemType values of InfoSys "ITcSmTreeItem Item Types"
+    # (https://infosys.beckhoff.com/content/1033/tcautomationinterface/12425810699.html); the
+    # CreateChild page confirms 603 / 604 as CreateChild sub types, 602 is measured (2026-10-25,
+    # 4024 TcXaeShell.DTE.15.0 and 4026 VisualStudio.DTE.17.0).
     $pouSubTypes = @{
-        'Program'       = 604   # CYCLIC_PRG
-        'FunctionBlock' = 602   # FUNCTION_BLOCK
-        'Function'      = 603   # FUNCTION
+        'Program'       = 602   # TREEITEMTYPE_PLCPOUPROG
+        'Function'      = 603   # TREEITEMTYPE_PLCPOUFUNC
+        'FunctionBlock' = 604   # TREEITEMTYPE_PLCPOUFB
     }
+    # vInfo = IEC language as integer (IECLANGUAGETYPES); a Function takes string[2]
+    # { language, return type } (InfoSys ITcSmTreeItem::CreateChild,
+    # https://infosys.beckhoff.com/content/1033/tcautomationinterface/12425844363.html; that
+    # page lists 604 and 603, 602 takes the same integer - measured 2026-10-25 on 4024 and 4026).
+    # IECLANGUAGE_ST = 1: TCatSysManagerLib 3.4.0.0 interop enum IECLANGUAGETYPES, read by
+    # reflection 2026-10-25 (6 is LD). A declaration string as vInfo is parsed as a language
+    # name and fails with "Requested value '...' was not found" (E_FAIL, measured 2026-10-25 on 4024).
+    $iecLanguageSt = 1
 
+    $createProgress = @{}   # CreateCalled: set by New-TcPlcObject (#65)
     try {
         # Find POUs folder (TIPC^<Plc>^<Plc> Project^POUs on 4024 and 4026)
         $folderInfo = Resolve-TcPlcProjectFolder -SysManager $sm -FolderName 'POUs' -ExplicitPath $PlcProjectPath
-        $pouFolder = $folderInfo.Item
 
         $subType = $pouSubTypes[$Type]
-
-        # Build XML declaration for the POU
-        $langId = 'st'  # Structured Text
-        $declXml = "<Declaration><![CDATA["
-        switch ($Type) {
-            'Program' {
-                $declXml += "PROGRAM $Name`nVAR`nEND_VAR"
-            }
-            'FunctionBlock' {
-                $declXml += "FUNCTION_BLOCK $Name`nVAR_INPUT`nEND_VAR`nVAR_OUTPUT`nEND_VAR`nVAR`nEND_VAR"
-            }
-            'Function' {
-                $declXml += "FUNCTION $Name : $ReturnType`nVAR_INPUT`nEND_VAR`nVAR`nEND_VAR"
-            }
+        # assigned in the branches: an if-expression would unroll the array into object[]
+        $vInfo = $iecLanguageSt
+        $declPattern = $null
+        if ($Type -eq 'Function') {
+            [string[]]$vInfo = @([string]$iecLanguageSt, $ReturnType)
+            # read back: the header XAE writes is "FUNCTION <name> :<type>" (measured 2026-10-25,
+            # 4024 TcXaeShell.DTE.15.0 and 4026 VisualStudio.DTE.17.0)
+            $declPattern = '(?im)^\s*FUNCTION\s+' + [regex]::Escape($Name) + '\s*:\s*' + [regex]::Escape($ReturnType) + '(?![A-Za-z0-9_])'
         }
-        $declXml += "]]></Declaration>"
 
-        $newItem = Invoke-TcComRetry -OperationName "CreateChild $Name" -ScriptBlock { Write-Output -NoEnumerate $pouFolder.CreateChild($Name, $subType, '', $declXml) }
+        # the language is read back from the new item (ITcSmTreeItem.Language) and must be ST
+        $created = New-TcPlcObject -SysManager $sm -ParentPath $folderInfo.Path -Name $Name -SubType $subType -VInfo $vInfo -ExpectedLanguage 'ST' -DeclarationPattern $declPattern -Progress $createProgress
+        if ($created.ContainsKey('ModalDialog')) {
+            return New-TcModalDialogResult -Dialog $created.ModalDialog -Operation "CreateChild $Name"
+        }
+        $kind = Get-TcPlcObjectKind -ItemType $created.ItemType
 
-        $itemPath = try { Invoke-TcComRetry -OperationName 'PathName' -ScriptBlock { $newItem.PathName } } catch { '' }
-        New-TcResult -Success $true -Data ([PSCustomObject]@{
-            name       = $Name
-            type       = $Type
-            path       = $itemPath
-            folderPath = $folderInfo.Path
+        # #76: CreateChild only changes the .plcproj in XAE memory; save the project file and
+        # read the new <Compile Include> back from disk before reporting success.
+        $save = Invoke-TcPlcObjectSave -ObjectPath $created.Path -ExpectFile "$Name.TcPOU" -What "POU '$Name'"
+        if ($null -ne $save.Error) { return Register-TcCodeChange -Result $save.Error -Change "Add-TcPou $Name [created, project file not saved]" }
+
+        $ok = New-TcResult -Success $true -Data ([PSCustomObject]@{
+            name        = $Name
+            type        = $Type
+            path        = $created.Path
+            folderPath  = $folderInfo.Path
+            objectKind  = $kind.ObjectKind
+            itemType    = $created.ItemType
+            language    = $created.Language
+            declaration = $created.Declaration
+            duplicateCheckScope        = $created.DuplicateCheckScope
+            duplicateCheckSkippedNodes = $created.DuplicateCheckSkippedNodes
+            duplicateCheckNote         = $created.DuplicateCheckNote
+            projectSaved               = $save.Saved
         })
+        Register-TcCodeChange -Result $ok -Change "Add-TcPou $Name"
     }
     catch {
-        New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'POU_CREATE_FAILED' -MessagePrefix 'Failed to add POU'
+        $res = New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'POU_CREATE_FAILED' -MessagePrefix 'Failed to add POU'
+        # conservative (#65): CreateChild was called, the object may exist in the tree; not when
+        # CreateChild itself returned an error (CreateFailed: XAE refused, e.g. PLC_LOGGED_IN, task 1.8)
+        if ($createProgress['CreateCalled'] -and -not $createProgress['CreateFailed']) { return Register-TcCodeChange -Result $res -Change "Add-TcPou $Name [failed after CreateChild]" }
+        $res
     }
 }

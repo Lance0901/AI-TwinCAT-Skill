@@ -19,6 +19,25 @@
         'Add-TcGvl',
         'Add-TcDut',
         'Add-TcLibrary',
+        'Add-TcInterface',
+        'Add-TcPouMember',
+        # Library Manager (ITcPlcLibraryManager)
+        'Get-TcLibraries',
+        'Add-TcLibraryPlaceholder',
+        'Remove-TcLibraryReference',
+        'Install-TcLibrary',
+        'Uninstall-TcLibrary',
+        'Lock-TcLibraryPlaceholder',
+        # PLC tasks and program calls
+        'Add-TcPlcTask',
+        'Add-TcTaskProgram',
+        'Remove-TcTaskProgram',
+        # PLCopen XML
+        'Export-TcPlcOpen',
+        'Import-TcPlcOpen',
+        # Library file and archives
+        'Save-TcPlcLibrary',
+        'Save-TcArchive',
         # PLC Code
         'Write-TcPouCode',
         'Get-TcPouCode',
@@ -26,8 +45,40 @@
         'Invoke-TcIoScan',
         'Get-TcIoTree',
         'Set-TcVariableLink',
+        'Remove-TcVariableLink',
+        # NC axes (phase 3, task 4.1)
+        'Add-TcNcTask',
+        'Add-TcNcAxis',
+        'Set-TcNcAxisParameter',
+        'Connect-TcNcAxisToPlc',
+        # TcCOM modules (phase 3, task 4.2)
+        'Add-TcComModule',
+        'Get-TcComModuleParameter',
+        'Set-TcComModuleParameter',
+        'Set-TcComModuleContext',
+        # Project variants (phase 3, task 4.3)
+        'Get-TcProjectVariants',
+        'Set-TcProjectVariantConfig',
+        'Set-TcCurrentVariant',
+        # Independent project file (phase 3, task 4.4)
+        'Set-TcIndependentFile',
+        # ADS routes (phase 3, task 4.5)
+        'Get-TcAdsRoutes',
+        'Find-TcAdsTarget',
+        'Add-TcAdsRoute',
+        # Generic tree items (LookupTreeItem / ProduceXml / CreateChild / ConsumeXml / DeleteChild / ExportChild / ImportChild)
+        'Get-TcTreeItem',
+        'Get-TcTreeItemXml',
+        'New-TcTreeItem',
+        'Set-TcTreeItemXml',
+        'Remove-TcTreeItem',
+        'Export-TcTreeItem',
+        'Import-TcTreeItem',
         # Build & Deploy
         'Build-TcProject',
+        'Clear-TcProject',
+        'Test-TcPlcProject',
+        'New-TcBootProject',
         'Get-TcBuildErrors',
         'Set-TcTarget',
         'Enable-TcConfig',

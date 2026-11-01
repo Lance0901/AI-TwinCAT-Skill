@@ -34,6 +34,17 @@
         otherwise a download is assumed (data.downloaded = $true). This is a
         best-effort indication only.
 
+        BUILD_REQUIRED (#56): every LoginMode is refused while the BUILD_REQUIRED state of the
+        solution has an entry (a solution platform switch, a Build-TcProject that was not a
+        complete success, or (#65) a cmdlet that changed the PLC code / project such as
+        Write-TcPouCode or Add-TcPou, with no complete Build-TcProject since; error.hint names
+        the recorded kinds and cmdlets; same state as Enable-TcConfig,
+        Private/Set-TcBuildRequired.ps1). XAE compiles before Login / Download by itself
+        (InfoSys "Command Login" https://infosys.beckhoff.com/content/1033/tc3_plc_intro/2531393419.html,
+        "Command Download" https://infosys.beckhoff.com/content/1033/tc3_plc_intro/2531438987.html),
+        but that compile is not checked by the module. A solution never built or changed
+        through the module has no entry and is not refused (known limit).
+
         NOTE: with SilentMode on, calling Enter-TcPlcOnline directly against a PLC that is
         already in Run with a mismatching project lets XAE take its default answer to its own
         "online change / download" prompt; Enable-TcConfig is not affected (login happens
@@ -46,9 +57,14 @@
         that PLC's own ADS port (<AdsPort> of the PLC node, 851 when unknown).
     .PARAMETER LoginMode
         Regular (default): PLC_LOGIN_FLAGS_REGULAR - login, download only when the runtime has
-        no program (XAE decides). Download: FORCEDOWNLOAD - always a full download
-        (used by Send-TcPlcProgram). OnlineChange: FORCEONLINECHANGE.
+        no program (XAE decides). Download: FORCEDOWNLOAD (used by Send-TcPlcProgram); measured
+        2026-10-28 (4026 VS2022, UmRT): with code unchanged since the running program XAE does
+        not download (data.downloaded = $false, _AppInfo.AppTimestamp unchanged); after a code
+        change it downloads and the PLC is left in Stop. OnlineChange: FORCEONLINECHANGE.
         SILENT (256) is only OR-ed in with -SilentFlag.
+    .PARAMETER SilentFlag
+        OR PLC_LOGIN_FLAGS_SILENT (256) into the login flags. Off by default: prompts are
+        answered by the global ITcAutomationSettings.SilentMode that Connect-TcIde enables.
     .PARAMETER TimeoutSec
         Expected upper bound of the Login COM call (Invoke-TcComRetry -TimeoutSec), default 300.
         Enable-TcConfig passes the rest of its overall -TimeoutSec budget.
@@ -91,6 +107,32 @@
     $sm = Get-TcSysManager
     if ($null -eq $sm) {
         return New-TcNoSysManagerResult
+    }
+
+    # BUILD_REQUIRED (#56 point 1): same state as Enable-TcConfig. XAE compiles by itself before
+    # a login or download when the project changed (InfoSys "Command Login",
+    # https://infosys.beckhoff.com/content/1033/tc3_plc_intro/2531393419.html; "Command Download",
+    # https://infosys.beckhoff.com/content/1033/tc3_plc_intro/2531438987.html), but nobody checks
+    # that compile here (with unresolved libraries it reports no code error, #45). Under
+    # SilentMode XAE's own "log in without loading?" question on compile errors is presumably
+    # answered with its default button (inferred, not measured). Every LoginMode is refused:
+    # Regular downloads too when XAE decides to.
+    $req = Get-TcBuildRequired
+    if ($null -ne $req) {
+        $at = if ([string]::IsNullOrWhiteSpace([string]$req.at)) { '' } else { " at $($req.at)" }
+        $sln = if ([string]::IsNullOrWhiteSpace([string]$req.solution)) { 'unknown solution' } else { [string]$req.solution }
+        $kp = $req.PSObject.Properties['kind']
+        $msg = if ($null -ne $kp -and [string]$kp.Value -eq 'state-unreadable') {
+            # lock timeout / unreadable file: fail-closed, but not because of a build (review N2)
+            "Not logged in (LoginMode $LoginMode): STATE UNREADABLE - $($req.reason); the BUILD_REQUIRED state file could not be checked, so the login is refused (fail-closed). This is not a build problem: retry, or see docs/troubleshooting.md BUILD_REQUIRED (lock / state file)."
+        }
+        else {
+            "Not logged in (LoginMode $LoginMode): $($req.reason)$at ($sln) and no complete Build-TcProject since; $(Get-TcBuildRequiredConsequence -Entry $req)."
+        }
+        return New-TcResult -Success $false `
+            -ErrorMessage $msg `
+            -ErrorCode 'BUILD_REQUIRED' -Hint (Get-TcBuildRequiredHint -Entry $req) `
+            -Data ([PSCustomObject]@{ online = $false; loginMode = $LoginMode; buildRequired = $req })
     }
 
     # AdsState of port 851 as [int] (Invalid=0 ... Run=5, Stop=6) or $null when unreachable.

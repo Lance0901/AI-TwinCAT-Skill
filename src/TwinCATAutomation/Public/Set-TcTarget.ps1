@@ -58,7 +58,7 @@ function Set-TcTarget {
         data.platform (active solution platform afterwards), data.projectPlatform (project
         platform of the ACTIVE .tsproj afterwards; $null without .tsproj), data.platformChanged (bool).
         After a switch attempt also data.requestedProjectPlatform (project platform of the
-        .tsproj under the requested solution platform).
+        TwinCAT project (.tsproj) under the requested solution platform).
         When a platform was activated also data.configuration, data.previousPlatform,
         data.availablePlatforms (solution platform names of that configuration),
         data.projectCheck ('ok' | 'mismatch' | 'no-tsproj'), data.platformMatchedBy,
@@ -159,6 +159,12 @@ function Set-TcTarget {
     $data | Add-Member -NotePropertyName 'platformMatchedBy' -NotePropertyValue $sw.platformMatchedBy
     $data | Add-Member -NotePropertyName 'platformMap' -NotePropertyValue $sw.platformMap
     if ($null -ne $sw.restored) { $data | Add-Member -NotePropertyName 'restored' -NotePropertyValue $sw.restored }
+    $swp = $sw.PSObject.Properties['stateWarning']
+    if ($null -ne $swp -and -not [string]::IsNullOrWhiteSpace([string]$swp.Value)) {
+        $prev = $data.PSObject.Properties['warning']
+        $text = if ($null -ne $prev -and -not [string]::IsNullOrWhiteSpace([string]$prev.Value)) { "$([string]$prev.Value) $([string]$swp.Value)" } else { [string]$swp.Value }
+        $data | Add-Member -NotePropertyName 'warning' -NotePropertyValue $text -Force
+    }
     if (-not $sw.success) {
         $err = $sw.error
         if ([string]$err.code -eq 'PLATFORM_NOT_FOUND') {

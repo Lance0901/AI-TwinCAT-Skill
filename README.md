@@ -6,7 +6,7 @@ A PowerShell module that lets **any AI coding tool** (Claude Code, Codex, Antigr
 
 ## Why
 
-TwinCAT 3 has a powerful COM-based Automation Interface, but it's notoriously hard to script: modal dialogs block automation, COM type conflicts crash PowerShell, and the lifecycle has undocumented ordering requirements. This module solves all of that, providing 36 cmdlets that any AI tool can call to build, deploy, and test PLC programs autonomously.
+TwinCAT 3 has a powerful COM-based Automation Interface, but it's notoriously hard to script: modal dialogs block automation, COM type conflicts crash PowerShell, and the lifecycle has undocumented ordering requirements. This module solves all of that, providing 77 cmdlets that any AI tool can call to build, deploy, and test PLC programs autonomously.
 
 ## Features
 
@@ -49,7 +49,7 @@ Read-TcVariable -Path "MAIN.nCounter"
 Write-TcVariable -Path "MAIN.bEnable" -Value $true
 ```
 
-Something failed? See [docs/troubleshooting.md](docs/troubleshooting.md) — error code table (`error.code` / `error.hint`), correct lifecycle order, environment matrix, known limits. Hardware-in-the-loop checks live in [tests/Integration](tests/Integration/README.md).
+Something failed? See [docs/known-limitations.md](docs/known-limitations.md) (known issues, workarounds, real-hardware coverage) and [docs/troubleshooting.md](docs/troubleshooting.md) — error code table (`error.code` / `error.hint`), correct lifecycle order, environment matrix, known limits. Hardware-in-the-loop checks live in [tests/Integration](tests/Integration/README.md).
 
 ### Automated Testing
 
@@ -85,7 +85,7 @@ Write-TcPouCode -PouName "MAIN" -PouPath "TIPC^MyPLC^MyPLC Project^POUs^MAIN" `
     -Declaration $newDecl -Implementation $newImpl
 ```
 
-## All Commands (36)
+## All Commands (77)
 
 ### Connection
 | Command | Description |
@@ -105,6 +105,21 @@ Write-TcPouCode -PouName "MAIN" -PouPath "TIPC^MyPLC^MyPLC Project^POUs^MAIN" `
 | `Add-TcGvl` | Add Global Variable List |
 | `Add-TcDut` | Add Data Unit Type (struct/enum/union) |
 | `Add-TcLibrary` | Add library reference |
+| `Add-TcInterface` | Add an INTERFACE (optional `-Extends`) |
+| `Add-TcPouMember` | Add a Method / Property / Action / property Get or Set to a POU or interface |
+| `Get-TcLibraries` | List library references / placeholders (`frozen` read from the .plcproj); `-Repository [-Filter]` lists installed libraries (ScanLibraries) |
+| `Add-TcLibraryPlaceholder` | Add a library placeholder (`alreadyPresent` when it exists), read back from References and the .plcproj |
+| `Remove-TcLibraryReference` | Remove a library reference / placeholder (dry-run by default, .plcproj backup, read back) |
+| `Install-TcLibrary` | Install a .library / .compiled-library into a repository of this machine (dry-run by default, ScanLibraries readback) |
+| `Uninstall-TcLibrary` | Uninstall one exact library version from a repository (dry-run by default, ScanLibraries readback) |
+| `Lock-TcLibraryPlaceholder` | Freeze one placeholder or `-All` to the current version (dry-run by default, .plcproj backup, read back from the .plcproj) |
+| `Add-TcPlcTask` | Add a PLC task: TIRT task (`-CycleTimeUs`, `-Priority`) plus the `<Plc> Project` task object linked to it; dry-run by default, read back, rolled back when a step fails (`TASK_CREATE_FAILED` / `TASK_VERIFY_FAILED`) |
+| `Add-TcTaskProgram` | Link a PROGRAM to a PLC task (CreateChild 650); XAE accepts any name, so the module checks it first (`TASK_PROGRAM_INVALID` not-found / not-a-program / case-mismatch, `TASK_PROGRAM_ALREADY_LINKED`, `TASK_NOT_FOUND`); dry-run by default, .TcTTO backup |
+| `Remove-TcTaskProgram` | Remove a program call from a PLC task (dry-run by default; .TcTTO backup and ExportChild .zip of the call first, read back) |
+| `Export-TcPlcOpen` | Export objects / folders (`-Selection 'POUs.FB_A'`, `.` between folder levels) or the whole PLC project to PLCopen XML; `^` and members alone are refused first; `-Overwrite` keeps the old file as `.bak`; the file is read back (`data.objects`) |
+| `Import-TcPlcOpen` | Import a PLCopen XML file; dry-run by default: `data.conflicts` and what `-Option None\|Replace\|Rename\|Skip` will do (Replace: the children it deletes); Replace backs up first; read back (`data.renamed`, `data.skipped`) |
+| `Save-TcPlcLibrary` | Save the PLC project as `.library` / `.compiled-library` (`SaveAsLibrary(path, $false)`: not installed, use `Install-TcLibrary`; no encryption); `-Overwrite` keeps the old file as `.bak`; file read back; also saves the .plcproj (unsaved XAE changes reach the disk, measured 2026-10-31 with 4026 VS2022 and 4024 XAE, registered tcauto; `data.projectSaved`) |
+| `Save-TcArchive` | Save the solution (`-Kind Solution`, `.tnzip`) or the TwinCAT project (`-Kind Configuration`, `.tszip`) as an archive of the state in XAE memory; reads the Error List because a missing project is only reported there (`ARCHIVE_INCOMPLETE`); `data.entries` (first 200) |
 
 ### Code Operations
 | Command | Description |
@@ -116,7 +131,10 @@ Write-TcPouCode -PouName "MAIN" -PouPath "TIPC^MyPLC^MyPLC Project^POUs^MAIN" `
 ### Build & Deploy
 | Command | Description |
 |---------|-------------|
-| `Build-TcProject` | Build (auto-retry on RPC busy; polls `BuildState`, `-TimeoutSec` default 600 -> `BUILD_TIMEOUT`); `data.errorItems[]` lists the Error List errors (description/file/line) |
+| `Build-TcProject` | Build (auto-retry on RPC busy; polls `BuildState`, `-TimeoutSec` default 600 -> `BUILD_TIMEOUT`); `data.errorItems[]` lists the Error List errors (description/file/line/category); `data.errors` counts code errors only (#23, no longer the Library Manager rows); unresolved libraries -> `LIBRARY_UNRESOLVED` unless `-AllowUnresolvedLibrary` (#45; such a build is never complete, so Activate / Login stay refused, #61) |
+| `Clear-TcProject` | Clean the solution (`Clean($false)` + `BuildState` polling, `-TimeoutSec` default 300 -> `CLEAN_TIMEOUT`); waits while the DTE answers `$null` for `Solution` / `SolutionBuild` (`data.nullReads`; #18, cause not confirmed); unresolved libraries only -> `LIBRARY_UNRESOLVED` (`-AllowUnresolvedLibrary`: success + `data.warningCode`), LastBuildInfo unreadable -> `CLEAN_UNVERIFIED`, other errors -> `CLEAN_FAILED` |
+| `Test-TcPlcProject` | Check every PLC object (`CheckAllObjects`, also the unreferenced ones a build skips); `data.errorItems[]` in the `Build-TcProject` shape; `False` -> `CHECK_FAILED`; generates no code, never sets or clears BUILD_REQUIRED |
+| `New-TcBootProject` | Generate the local boot project (`GenerateBootProject($false)` on `TIPC^<Plc>`): writes the project's `_Boot\<platform>\Plc\Port_<port>.*`, not the target; **saves the project files**; compile errors -> `BOOTPROJECT_FAILED` with `data.errorItems`; boot files read back (`data.bootFiles`) |
 | `Get-TcBuildErrors` | Read the XAE Error List (errors, `-IncludeWarnings`, `-IncludeMessages`) via UI Automation |
 | `Enable-TcConfig` | Activate configuration via ADS (no dialogs with `-Force`) |
 | `Enter-TcPlcOnline` | Login + download program (`-LoginMode Regular|Download|OnlineChange` = 1/4/2; prompts handled by the global `SilentMode`, no `SILENT` flag unless `-SilentFlag`) |
@@ -146,7 +164,38 @@ Write-TcPouCode -PouName "MAIN" -PouPath "TIPC^MyPLC^MyPLC Project^POUs^MAIN" `
 |---------|-------------|
 | `Invoke-TcIoScan` | Scan for EtherCAT devices |
 | `Get-TcIoTree` | Read I/O device tree |
-| `Set-TcVariableLink` | Link PLC variable to I/O channel |
+| `Set-TcVariableLink` | Link PLC variable to I/O variable (full tree paths, verified via ProduceMappingInfo) |
+| `Remove-TcVariableLink` | Remove a PLC / I/O variable link (verified via ProduceMappingInfo) |
+
+### System configuration (dry-run by default; unit tests only, real-target check pending)
+| Command | Description |
+|---------|-------------|
+| `Add-TcNcTask` | Add the NC task below TINC (only one per TINC: `NC_TASK_ALREADY_EXISTS`) |
+| `Add-TcNcAxis` | Add an NC axis (simulation axis by default, read back); refuses a duplicate name |
+| `Set-TcNcAxisParameter` | Set max velocity / acceleration / deceleration / jerk / encoder, drive, controller type; validated before, read back after |
+| `Connect-TcNcAxisToPlc` | Link an NC axis to a PLC AXIS_REF (NcToPlc / PlcToNc struct links, verified via ProduceMappingInfo) |
+| `Add-TcComModule` | Create a TcCOM module instance from its class GUID or type name; returns the name XAE gave it |
+| `Get-TcComModuleParameter` | List the parameters of a TcCOM module, or read one (project value, or `-Online` from the running object) |
+| `Set-TcComModuleParameter` | Write one TcCOM parameter (project, or `-Online` running object only); size / range checked, read back |
+| `Set-TcComModuleContext` | Assign a task to a TcCOM module context (TMC Context Id), read back |
+| `Get-TcProjectVariants` | Read the project variants: current, variants, groups (read-only) |
+| `Set-TcProjectVariantConfig` | Add / remove project variants (the config is replaced as a whole: read, change, write back, read back) |
+| `Set-TcCurrentVariant` | Switch the current project variant (case-sensitive; a group can be set but not activated) |
+| `Set-TcIndependentFile` | Store a tree item in its own .xti (or back): backup first, save, check the .xti on disk |
+| `Get-TcAdsRoutes` | List the ADS routes of the current target (TIRR; read-only) |
+| `Find-TcAdsTarget` | Broadcast / direct search for ADS targets (only with the local system as target) |
+| `Add-TcAdsRoute` | Add an ADS route or a project route; password only via an environment variable or SecureString, never returned (not measured: no second target). Removing routes is not supported |
+
+### Generic tree items (dry-run first, prefer the dedicated commands)
+| Command | Description |
+|---------|-------------|
+| `Get-TcTreeItem` | LookupTreeItem: name, type and children of one tree item (read-only) |
+| `Get-TcTreeItemXml` | ProduceXml: XML description of one tree item (read-only) |
+| `New-TcTreeItem` | CreateChild: dry-run by default; backs up the parent, creates, reads back |
+| `Set-TcTreeItemXml` | ConsumeXml: send a `<TreeItem>` fragment; dry-run by default, path check, backup, read-back compare |
+| `Remove-TcTreeItem` | DeleteChild: needs `-ConfirmName`; dry-run by default; backup (XML + .xti), reads back |
+| `Export-TcTreeItem` | ExportChild: write a tree item to an .xti file |
+| `Import-TcTreeItem` | ImportChild: import an .xti file; dry-run by default; backup, reads back |
 
 ### Testing
 | Command | Description |
@@ -160,7 +209,7 @@ Write-TcPouCode -PouName "MAIN" -PouPath "TIPC^MyPLC^MyPLC Project^POUs^MAIN" `
 ```
 src/TwinCATAutomation/          # Core PowerShell module (tool-agnostic)
   TwinCATAutomation.psm1        # Module loader
-  Public/                       # 36 exported cmdlets
+  Public/                       # 77 exported cmdlets
   Private/                      # Internal helpers (COM, ADS, assertions)
 Invoke-TwinCATAutomation.ps1    # Unified CLI entry point (JSON in/out)
 adapters/
@@ -230,7 +279,7 @@ To uninstall: `pwsh ./TwinCATSetup-Antigravity.ps1 -Uninstall`
 
 ## MCP Server Setup (Claude Desktop / any MCP client)
 
-The same module is also available as the TcAuto MCP server (stdio) exposing all 36 cmdlets plus 4 composite tools (`RunLifecycle`, `QuickRead`, `GetStatus`, `GetIdeModalDialog`). One long-lived Windows PowerShell 5.1 process keeps the IDE/ADS connection state across tool calls.
+The same module is also available as the TcAuto MCP server (stdio) exposing 76 of the 77 cmdlets (`NewProject` is temporarily not offered over MCP, #70) plus 4 composite tools (`RunLifecycle`, `QuickRead`, `GetStatus`, `GetIdeModalDialog`). One long-lived Windows PowerShell 5.1 process keeps the IDE/ADS connection state across tool calls.
 
 ```powershell
 cd mcp-server
@@ -256,7 +305,7 @@ Run `powershell -File scripts/install-hooks.ps1` once per clone: the pre-commit 
 
 - **Codex desktop integration**: `TwinCATSetup-Codex.ps1` installer -- checks prerequisites and installs skill + AGENTS.md to user-level (`~/.agents/skills/`, `~/.codex/`) so Codex can use TwinCAT automation in any project
 - **AGENTS.md**: project instructions for Codex (auto-discovered at repo and user level)
-- **.agents/skills/twincat/SKILL.md**: full 36-command API reference as Codex skill
+- **.agents/skills/twincat/SKILL.md**: full 77-command API reference as Codex skill
 - **Fix Test 2 root cause**: ADS writes to FB `VAR_INPUT` are overwritten by PLC each scan cycle. Must write MAIN-level standalone variables instead (Decision #17)
 - **Fix full automated test cycle**: Correct lifecycle order is Build -> Activate -> Login -> ADS -> Start -> Test (ADS connection must come after Login+Download)
 - **Fix `Enter-TcPlcOnline`**: Use `LookupTreeItem` with constructed path instead of child enumeration (Project child hidden after TwinCAT restart)

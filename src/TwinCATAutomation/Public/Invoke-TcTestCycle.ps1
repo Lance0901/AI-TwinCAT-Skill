@@ -11,6 +11,15 @@
         Skip the build step (if already built).
     .PARAMETER KeepRunning
         Don't stop the PLC after tests complete.
+    .NOTES
+        No -AllowUnresolvedLibrary (#61): a build that does not prove the PLC code was compiled
+        (codeVerified not true, e.g. unresolved libraries) is never activated, so the cycle
+        stops at Build (LIBRARY_UNRESOLVED) or at Activate (BUILD_REQUIRED).
+        A failing Activate returns ACTIVATION_FAILED (the Enable-TcConfig code is in the message),
+        except RUNTIME_CRASHED (local UmRT process gone), which is returned as it is with
+        data.runtimeCrash.
+        Test cases that wait with the deprecated WaitMs: each result has data.warning (as
+        Invoke-TcTest) and the report lists them in data.warnings ("<name>: <warning>").
     #>
     [CmdletBinding()]
     param(
@@ -39,13 +48,21 @@
         $steps += [PSCustomObject]@{ step = 'Build'; success = $buildResult.success }
 
         if (-not $buildResult.success) {
-            return New-TcResult -Success $false `
-                -ErrorMessage "Build failed: $($buildResult.error.message)" `
-                -ErrorCode 'BUILD_FAILED' `
-                -Data ([PSCustomObject]@{
-                    steps      = $steps
+            # keep the Build error code + hint (LIBRARY_UNRESOLVED, BUILD_TIMEOUT, ...)
+            $code = if ([string]::IsNullOrWhiteSpace([string]$buildResult.error.code)) { 'BUILD_FAILED' } else { [string]$buildResult.error.code }
+            $hp = $buildResult.error.PSObject.Properties['hint']
+            $buildHint = if ($null -ne $hp -and -not [string]::IsNullOrWhiteSpace([string]$hp.Value)) { [string]$hp.Value } else { Get-TcErrorHint -Code $code }
+            $params = @{
+                Success      = $false
+                ErrorMessage = "Build failed: $($buildResult.error.message)"
+                ErrorCode    = $code
+                Data         = ([PSCustomObject]@{
+                    steps       = $steps
                     buildErrors = $buildResult.data
                 })
+            }
+            if (-not [string]::IsNullOrWhiteSpace($buildHint)) { $params['Hint'] = $buildHint }
+            return New-TcResult @params
         }
     }
 
@@ -53,9 +70,22 @@
     $activateResult = Enable-TcConfig -Force
     $steps += [PSCustomObject]@{ step = 'Activate'; success = $activateResult.success }
     if (-not $activateResult.success) {
-        return New-TcResult -Success $false `
-            -ErrorMessage "Activation failed: $($activateResult.error.message)" `
-            -ErrorCode 'ACTIVATION_FAILED' -Data ([PSCustomObject]@{ steps = $steps })
+        # code stays ACTIVATION_FAILED; the Enable-TcConfig code (e.g. BUILD_REQUIRED) is in the message, its hint is kept.
+        # Exception RUNTIME_CRASHED (local UmRT gone, task 1.8): passed on as it is, with data.runtimeCrash.
+        $ahp = $activateResult.error.PSObject.Properties['hint']
+        $aCode = [string]$activateResult.error.code
+        $aData = [PSCustomObject]@{ steps = $steps }
+        if ($aCode -eq 'RUNTIME_CRASHED' -and $null -ne $activateResult.data -and $null -ne $activateResult.data.PSObject.Properties['runtimeCrash']) {
+            $aData | Add-Member -NotePropertyName 'runtimeCrash' -NotePropertyValue $activateResult.data.runtimeCrash
+        }
+        $aParams = @{
+            Success      = $false
+            ErrorMessage = "Activation failed ($aCode): $($activateResult.error.message)"
+            ErrorCode    = $(if ($aCode -eq 'RUNTIME_CRASHED') { 'RUNTIME_CRASHED' } else { 'ACTIVATION_FAILED' })
+            Data         = $aData
+        }
+        if ($null -ne $ahp -and -not [string]::IsNullOrWhiteSpace([string]$ahp.Value)) { $aParams['Hint'] = [string]$ahp.Value }
+        return New-TcResult @aParams
     }
 
     # Step 2.5: Reconnect IDE (Activate restarts TwinCAT, COM references become stale)
@@ -80,9 +110,18 @@
     $loginResult = Enter-TcPlcOnline
     $steps += [PSCustomObject]@{ step = 'Login'; success = $loginResult.success }
     if (-not $loginResult.success) {
-        return New-TcResult -Success $false `
-            -ErrorMessage "Login failed: $($loginResult.error.message)" `
-            -ErrorCode 'LOGIN_FAILED' -Data ([PSCustomObject]@{ steps = $steps })
+        # keep the Enter-TcPlcOnline error code + hint (BUILD_REQUIRED, PLC_PROJECT_AMBIGUOUS, ...), like the Build step
+        $lcode = if ([string]::IsNullOrWhiteSpace([string]$loginResult.error.code)) { 'LOGIN_FAILED' } else { [string]$loginResult.error.code }
+        $lhp = $loginResult.error.PSObject.Properties['hint']
+        $loginHint = if ($null -ne $lhp -and -not [string]::IsNullOrWhiteSpace([string]$lhp.Value)) { [string]$lhp.Value } else { Get-TcErrorHint -Code $lcode }
+        $lParams = @{
+            Success      = $false
+            ErrorMessage = "Login failed: $($loginResult.error.message)"
+            ErrorCode    = $lcode
+            Data         = ([PSCustomObject]@{ steps = $steps })
+        }
+        if (-not [string]::IsNullOrWhiteSpace($loginHint)) { $lParams['Hint'] = $loginHint }
+        return New-TcResult @lParams
     }
 
     # Step 4: Wait for PLC runtime port 851 to become reachable after Login+Download
@@ -136,14 +175,20 @@
             if ($result.data.result -eq 'Pass') { $passed++ } else { $failed++ }
         }
         else {
-            $testResults += [PSCustomObject]@{
+            $errEntry = [PSCustomObject]@{
                 name   = $tc.name
                 result = 'Error'
                 reason = $result.error.message
             }
+            $tw = Get-TcWaitMsWarning -TestCase $tc
+            if ($null -ne $tw) { $errEntry | Add-Member -NotePropertyName 'warning' -NotePropertyValue $tw }
+            $testResults += $errEntry
             $failed++
         }
     }
+    # WaitMs deprecation (task 1.8): each result carries its own warning; the report lists them once
+    $warnings = @($testResults | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['warning'] -and -not [string]::IsNullOrWhiteSpace([string]$_.warning) } |
+        ForEach-Object { "$($_.name): $($_.warning)" })
 
     # Step 8: Stop PLC (unless KeepRunning)
     if (-not $KeepRunning) {
@@ -163,6 +208,7 @@
         steps      = $steps
         results    = $testResults
     }
+    if ($warnings.Count -gt 0) { $report | Add-Member -NotePropertyName 'warnings' -NotePropertyValue $warnings }
 
     New-TcResult -Success ($failed -eq 0) -Data $report
 }

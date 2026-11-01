@@ -1,11 +1,11 @@
 # TcAuto MCP Setup
 
-Run the `TwinCATAutomation` module as the TcAuto MCP server so Claude Desktop, Claude Code or any MCP client can call the 36 cmdlets (plus 4 composite tools) as tools, with IDE and ADS state kept between calls. Full reference: [mcp-server/README.md](../mcp-server/README.md).
+Run the `TwinCATAutomation` module as the TcAuto MCP server so Claude Desktop, Claude Code or any MCP client can call 76 of the 77 cmdlets (plus 4 composite tools; `NewProject` is not offered, #70) as tools, with IDE and ADS state kept between calls. Full reference: [mcp-server/README.md](../mcp-server/README.md).
 
 ## Prerequisites
 
 - Windows 10/11 with TwinCAT 3.1 XAE (verified on 4026)
-- Node.js >= 18 (`node --version`)
+- Node.js >= 22 (`node --version`; 18 and 20 are end-of-life, CI tests 22 and 24)
 - Windows PowerShell 5.1 at `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` (`pwsh` is not used)
 - This repo cloned locally; the module stays at `src/TwinCATAutomation/TwinCATAutomation.psm1`
 

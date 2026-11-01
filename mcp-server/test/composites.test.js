@@ -5,6 +5,29 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { QuickRead } from '../lib/composites.js';
+
+// #57: QuickRead adds connectedOnDemand without changing the shape of data (same rule as stampOrder).
+describe('QuickRead data shape (no bridge)', () => {
+  const run = (data) => QuickRead.run({ callTool: async () => (data === undefined ? { success: true } : { success: true, data }) }, { Path: ['MAIN.a', 'MAIN.b'] });
+
+  test('array data stays an array, connectedOnDemand at the top level', async () => {
+    const r = await run([{ path: 'MAIN.a', value: 1 }, { path: 'MAIN.b', error: 'x', code: 'SYMBOL_NOT_FOUND' }]);
+    assert.ok(Array.isArray(r.data));
+    assert.equal(r.data.length, 2);
+    assert.equal(r.connectedOnDemand, false);
+  });
+
+  test('null data stays null; missing data becomes {connectedOnDemand}; object data gets it merged', async () => {
+    const n = await run(null);
+    assert.equal(n.data, null);
+    assert.equal(n.connectedOnDemand, false);
+    const u = await run(undefined);
+    assert.deepEqual(u.data, { connectedOnDemand: false });
+    const o = await run({ path: 'MAIN.a', value: 1 });
+    assert.deepEqual(o.data, { path: 'MAIN.a', value: 1, connectedOnDemand: false });
+  });
+});
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const INDEX = path.join(__dirname, '..', 'index.js');
@@ -48,6 +71,16 @@ describe('RunLifecycle TargetAmsNetId', () => {
     assert.equal(body.data.steps[3].result.data.params.Platform, undefined);
   });
 
+  test('RunLifecycle has no AllowUnresolvedLibrary and never passes it on (#61)', async () => {
+    const tools = await client.listTools();
+    const rl = tools.tools.find((t) => t.name === 'RunLifecycle');
+    assert.equal(rl.inputSchema.properties.AllowUnresolvedLibrary, undefined);
+    const off = parse(await client.callTool({ name: 'RunLifecycle', arguments: {} }));
+    const offBy = Object.fromEntries(off.data.steps.map((s) => [s.name, s]));
+    assert.equal(offBy.BuildProject.result.data.params.AllowUnresolvedLibrary, undefined);
+    assert.equal(offBy.EnableConfig.result.data.params.AllowUnresolvedLibrary, undefined);
+  });
+
   test('without TargetAmsNetId (or empty): no SetTarget step', async () => {
     for (const args of [{}, { TargetAmsNetId: '' }]) {
       const body = parse(await client.callTool({ name: 'RunLifecycle', arguments: args }));
@@ -69,6 +102,10 @@ describe('RunLifecycle TargetAmsNetId', () => {
     assert.equal(body.success, true);
     assert.deepEqual(body.data.steps.map((s) => s.name), ['ConnectIde', 'SetTarget', 'BuildProject', 'EnableConfig', 'ConnectAds']);
     assert.deepEqual(body.data.steps[1].result.data.params, { AmsNetId: '5.1.2.3.1.1', Platform: 'TwinCAT OS (x64)' });
+    // task 1.8: EnableConfig gets the same Platform (no "-Platform was not given" warning)
+    assert.equal(body.data.steps[3].name, 'EnableConfig');
+    assert.equal(body.data.steps[3].result.data.params.Platform, 'TwinCAT OS (x64)');
+    assert.equal(body.data.steps[3].result.data.params.Force, true);
   });
 
   test('Platform without TargetAmsNetId and no AmsNetId from ConnectIde: AMS_NETID_REQUIRED before BuildProject', async () => {

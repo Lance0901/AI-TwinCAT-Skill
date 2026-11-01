@@ -44,7 +44,7 @@ $script:TcUiaErrorListScan = {
     $ae = [System.Windows.Automation.AutomationElement]
     $ct = [System.Windows.Automation.ControlType]
     $scope = [System.Windows.Automation.TreeScope]
-    $notes = New-Object System.Collections.Generic.List[string]
+    $notes = [System.Collections.Generic.List[string]]::new()
 
     function Get-UiaName {
         param($el)
@@ -206,7 +206,7 @@ $script:TcUiaErrorListScan = {
             $entireNameCond = New-Object System.Windows.Automation.OrCondition -ArgumentList (, $entireNames)
             $entireParts = [System.Windows.Automation.Condition[]]@($listItemCond, $entireNameCond)
             $entireCond = New-Object System.Windows.Automation.AndCondition -ArgumentList (, $entireParts)
-            $candidates = New-Object System.Collections.Generic.List[object]
+            $candidates = [System.Collections.Generic.List[object]]::new()
             try { foreach ($c in $combo.FindAll($scope::Descendants, $entireCond)) { $candidates.Add($c) } } catch { }
             $winsNow = $null
             try { $winsNow = $ae::RootElement.FindAll($scope::Children, $pidCond) } catch { $winsNow = $null }
@@ -251,7 +251,7 @@ $script:TcUiaErrorListScan = {
     $notes.Add("buttons: errors=$($counts.errors) warnings=$($counts.warnings) messages=$($counts.messages)")
 
     # --- 4. header row -> column ids ---
-    $headerIds = New-Object System.Collections.Generic.List[string]
+    $headerIds = [System.Collections.Generic.List[string]]::new()
     $headerCond = New-Object System.Windows.Automation.PropertyCondition($ae::ControlTypeProperty, $ct::HeaderItem)
     $headerItems = $grid.FindAll($scope::Descendants, $headerCond)
     foreach ($hi in $headerItems) {
@@ -413,7 +413,7 @@ $script:TcUiaErrorListScan = {
     if ($WantWarnings) { $wanted += 'Warning' }
     if ($WantMessages) { $wanted += 'Message' }
 
-    $rowsOut = New-Object System.Collections.Generic.List[object]
+    $rowsOut = [System.Collections.Generic.List[object]]::new()
     $truncatedAny = $false
     $toggleUsed = $false
     $original = @{}
@@ -577,41 +577,138 @@ function Test-TcLibraryManagerItem {
     return $true
 }
 
+# Library-resolution messages listed without a code location. Measured 2026-10-18 (TcXaeShell
+# 15.0, GantryCylinder project, English UI): "Could not open library '#System_VisuElemTrace' ..."
+# and "Library '#IecSfc' 3.4.2.0 has not been installed" rows with file 'plc.Library Manager' and
+# line 0; see docs/troubleshooting.md "BUILD_FAILED". Other UI languages are not measured.
+$script:TcLibraryErrorPattern = '(?i)\bCould not open library\b|\bhas not been installed\b'
+
+function Add-TcBuildWarning {
+    <#
+    .SYNOPSIS
+        Adds a warning to a Build-TcProject result: data.warningCodes[] (all, in order),
+        data.warningCode / data.warning (the first one) and Write-Warning.
+    #>
+    [CmdletBinding()]
+    param([object]$Data, [string]$Code, [string]$Text)
+    if ($null -eq $Data.PSObject.Properties['warningCodes']) {
+        $Data | Add-Member -NotePropertyName 'warningCodes' -NotePropertyValue @()
+    }
+    $Data.warningCodes = @($Data.warningCodes) + $Code
+    if ($null -eq $Data.PSObject.Properties['warningCode']) {
+        $Data | Add-Member -NotePropertyName 'warningCode' -NotePropertyValue $Code
+        $Data | Add-Member -NotePropertyName 'warning' -NotePropertyValue $Text
+    }
+    Write-Warning $Text
+}
+
+function Get-TcErrorItemCategory {
+    <#
+    .SYNOPSIS
+        Category of one Error List item (#23):
+          library  a Library Manager row (Test-TcLibraryManagerItem: file like
+                   '*Library Manager', no line) or a "Could not open library" message
+                   without a line number - a missing / unresolved library, not a code error
+          code     any other row with a file - a PLC code error the compiler located
+          other    rows without a file (e.g. XAE build-summary rows)
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        [object]$Item
+    )
+    if ($null -eq $Item) { return 'other' }
+    if (Test-TcLibraryManagerItem $Item) { return 'library' }
+    $n = 0
+    $hasLine = [int]::TryParse(([string]$Item.line).Trim(), [ref]$n) -and $n -gt 0
+    if (-not $hasLine -and ([string]$Item.description) -match $script:TcLibraryErrorPattern) { return 'library' }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Item.file)) { return 'code' }
+    return 'other'
+}
+
 # Abandoned UIA scans (timed out; the STA thread may still be stuck inside UIA).
 # Invoke-TcUiaScan parks them here with BeginStop issued; Clear-TcUiaAbandonedScans
 # disposes the ones that have since stopped. $script:TcErrorListScanBusy stays $true
 # while any of them is still running.
-$script:TcUiaAbandonedScans = New-Object System.Collections.Generic.List[object]
+$script:TcUiaAbandonedScans = [System.Collections.Generic.List[object]]::new()
 $script:TcErrorListScanBusy = $false
+# Set by Clear-TcUiaAbandonedScans when it had to drop entries it could not handle;
+# Get-TcBuildErrors reports it as data.scanCleanupWarning (#75).
+$script:TcUiaCleanupWarning = $null
+# Set by Clear-TcUiaAbandonedScans when a dropped entry may still be running (its state could
+# not be read, or the whole list was reset). Get-TcBuildErrors then does NOT start a new scan in
+# that call (ERRORLIST_UNAVAILABLE): a second scan would race the old thread for the
+# Errors / Warnings / Messages filter buttons and could read a list with the Errors filter off,
+# i.e. errors = 0 on a failed build (false success, CODING_STANDARDS section 2). The next call scans
+# normally: the old thread is no longer tracked then, so a residual race remains possible but
+# only after one call has already been refused (#75).
+$script:TcUiaCleanupMayBeRunning = $false
 
 function Clear-TcUiaAbandonedScans {
     <#
     .SYNOPSIS
         Disposes timed-out UIA scan runspaces that have stopped since; returns the number
         still running (and keeps $script:TcErrorListScanBusy in sync).
+    .DESCRIPTION
+        Never leaves the list or the busy flag stuck (#75): an entry whose state cannot be
+        read or that fails to dispose is dropped (not retried on every call), and if the
+        list itself cannot be walked it is reset. Either case is written to Write-Verbose
+        and kept in $script:TcUiaCleanupWarning for the caller to report.
+        $script:TcUiaCleanupMayBeRunning is $true when a dropped entry may still be running
+        (state unreadable / list reset); a dispose failure after the state was read as stopped
+        does not set it.
     #>
     [CmdletBinding()]
     param()
-    $still = New-Object System.Collections.Generic.List[object]
-    foreach ($entry in @($script:TcUiaAbandonedScans)) {
-        $running = $false
-        try {
-            $state = $entry.PowerShell.InvocationStateInfo.State
-            $running = ($state -eq [System.Management.Automation.PSInvocationState]::Running -or
-                        $state -eq [System.Management.Automation.PSInvocationState]::Stopping -or
-                        $state -eq [System.Management.Automation.PSInvocationState]::NotStarted)
+    $script:TcUiaCleanupWarning = $null
+    $script:TcUiaCleanupMayBeRunning = $false
+    $still = [System.Collections.Generic.List[object]]::new()
+    $dropped = 0
+    try {
+        # .ToArray(), not @(): @() on a List[object] built with New-Object threw
+        # ArgumentException in PS 5.1.26100 and left this function stuck forever (#75).
+        foreach ($entry in $script:TcUiaAbandonedScans.ToArray()) {
+            $running = $false
+            try {
+                $state = $entry.PowerShell.InvocationStateInfo.State
+                if ($null -eq $state) { throw 'InvocationStateInfo.State is not available' }
+                $running = ($state -eq [System.Management.Automation.PSInvocationState]::Running -or
+                            $state -eq [System.Management.Automation.PSInvocationState]::Stopping -or
+                            $state -eq [System.Management.Automation.PSInvocationState]::NotStarted)
+            }
+            catch {
+                # State unknown: the thread may still be inside UIA.
+                $dropped++
+                $script:TcUiaCleanupMayBeRunning = $true
+                Write-Verbose "Clear-TcUiaAbandonedScans: dropped scan started $($entry.Started), state unreadable ($($_.Exception.Message))."
+                continue
+            }
+            if ($running) { $still.Add($entry); continue }
+            # Stopped: dispose each part on its own so one failure does not skip the other.
+            $failed = $false
+            try { $entry.PowerShell.Dispose() }
+            catch { $failed = $true; Write-Verbose "Clear-TcUiaAbandonedScans: PowerShell.Dispose failed ($($_.Exception.Message))." }
+            try { $entry.Runspace.Dispose() }
+            catch { $failed = $true; Write-Verbose "Clear-TcUiaAbandonedScans: Runspace.Dispose failed ($($_.Exception.Message))." }
+            if ($failed) { $dropped++ }
+            else { Write-Verbose "Clear-TcUiaAbandonedScans: disposed scan started $($entry.Started)." }
         }
-        catch { $running = $false }
-        if ($running) { $still.Add($entry); continue }
-        try { $entry.PowerShell.Dispose() } catch { }
-        try { $entry.Runspace.Dispose() } catch { }
-        Write-Verbose "Clear-TcUiaAbandonedScans: disposed scan started $($entry.Started)."
+        if ($dropped -gt 0) {
+            $script:TcUiaCleanupWarning = "$dropped abandoned Error List scan(s) could not be inspected or disposed and were dropped (#75)."
+        }
     }
-    $script:TcUiaAbandonedScans = $still
-    $script:TcErrorListScanBusy = ($still.Count -gt 0)
+    catch {
+        $script:TcUiaCleanupMayBeRunning = $true
+        $script:TcUiaCleanupWarning = "abandoned Error List scan list could not be walked and was reset; a timed-out UIA thread may still be running ($($_.Exception.Message)) (#75)."
+        Write-Verbose "Clear-TcUiaAbandonedScans: $script:TcUiaCleanupWarning"
+    }
+    finally {
+        $script:TcUiaAbandonedScans = $still
+        $script:TcErrorListScanBusy = ($still.Count -gt 0)
+    }
     return $still.Count
 }
-
 function Invoke-TcUiaScan {
     <#
     .SYNOPSIS
