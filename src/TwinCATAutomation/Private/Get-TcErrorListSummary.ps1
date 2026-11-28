@@ -174,8 +174,11 @@
         if (Test-TcXaeBuildLogRow $w) { $xaeLogItems += $w }
         elseif (Test-TcProjectSettingWarningRow $w) { $projectSettingItems += $w }
     }
+    # Get-TcBuildErrors (COM) already leaves them out of counts.warnings (#336); only a count taken from the rows (no counts.warnings: UIA
+    # without a button total, or the fallback) still has them in
+    $countsHadThem = ($rs.usable -and $null -ne $el.data.counts.warnings -and $null -ne $el.data.PSObject.Properties['projectSettingItems'])
     $notCounted = $xaeLogItems.Count + $projectSettingItems.Count
-    if ($notCounted -gt 0 -and $null -ne $warningCount) { $warningCount = [Math]::Max(0, [int]$warningCount - $notCounted) }
+    if ($notCounted -gt 0 -and $null -ne $warningCount -and -not $countsHadThem) { $warningCount = [Math]::Max(0, [int]$warningCount - $notCounted) }
 
     # Category per item (#23): "Library Manager" rows are missing / unresolved libraries, not PLC
     # code errors; they stay listed after a successful build and never fail it on their own.

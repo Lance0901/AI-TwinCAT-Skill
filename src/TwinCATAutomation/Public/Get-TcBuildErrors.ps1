@@ -98,6 +98,10 @@
         accepted only when -BuildPaneText has an end summary line (see .DESCRIPTION). Without it COM is not used.
     .OUTPUTS
         data.counts      @{ errors; warnings; messages } from the summary buttons
+                         Source COM (#336): counts.warnings does not count the rows of data.xaeLogItems (XAE build-result rows left by an earlier
+                         failed build) and data.projectSettingItems (Warning rows on a .plcproj file without a compiler code); both stay in
+                         data.warnings and are listed in their own fields, so counts.warnings matches Build-TcProject data.warnings and the compiler's
+                         "Build complete -- N errors, M warnings" line. Only fetched warning rows can be told (IncludeWarnings)
         data.errors      [ @{ severity; code; description; project; file; line; column } ]
         data.warnings    same shape, present unless -IncludeWarnings:$false (may be empty)
         data.messages    same shape, only with -IncludeMessages

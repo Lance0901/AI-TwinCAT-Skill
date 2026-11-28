@@ -290,6 +290,18 @@ try {
     }
     function ViaCom([hashtable]$p = @{}) { & $mod { param($h) Get-TcErrorListViaCom @h } $p }
 
+    # #336: counts.warnings of a COM read leaves out the .plcproj project-setting warning and the XAE build-result row (same as Build-TcProject data.warnings)
+    Set-Com @{ allCount = 5
+        errors = @(); warnings = @((Row 2 'unused w' 'C:\p\FB.TcPOU@M (Impl)' 46), (Row 2 'The option "Minimize Id changes in TwinCAT files" is incompatible with visualization files.' 'AxisInterface.plcproj' 1),
+            (Row 2 "11/6/2026 9:12:34 AM 453 ms | 'TwinCAT XAE': Project 'x' build for platform 'TwinCAT OS (x64)' failed." '' 0), (Row 2 'warn in plcproj cl' 'AxisInterface.plcproj' 1)); messages = @((Row 2 'm' '' 0)) }
+    $global:PaneRead = [PSCustomObject]@{ status = 'read'; text = "Build complete -- 0 errors, 1 warnings`n========== Build: 1 succeeded, 0 failed, 0 up-to-date, 0 skipped ==========" }
+    $r = ViaCom @{ IncludeMessages = $true; BuildPaneText = $global:PaneRead.text }
+    Check 'F336 counts.warnings 4 rows - 2 plcproj rows - 1 XAE row = 1 (the compiler warning); data.warnings keeps all 4; projectSettingItems 2, xaeLogItems 1' ($r.accepted -and $r.data.counts.warnings -eq 1 -and @($r.data.warnings).Count -eq 4 -and @($r.data.projectSettingItems).Count -eq 2 -and @($r.data.xaeLogItems).Count -eq 1) (J @{ acc = $r.accepted; reason = $r.reason; counts = $r.data.counts; w = @($r.data.warnings).Count; ps = @($r.data.projectSettingItems).Count; xae = @($r.data.xaeLogItems).Count })
+    Set-Com @{ allCount = 5; errors = @(); warnings = @(); warningCount = 4; messages = @((Row 2 'm' '' 0)) }   # the real reader fetches no warning rows when they are not asked for
+    $r = ViaCom @{ IncludeWarnings = $false; BuildPaneText = $global:PaneRead.text }
+    Check 'F336 warnings not fetched (IncludeWarnings false): the rows cannot be told, counts.warnings stays the Error List count, the two fields are empty' ($r.accepted -and $r.data.counts.warnings -eq 4 -and @($r.data.projectSettingItems).Count -eq 0 -and @($r.data.xaeLogItems).Count -eq 0) (J $r.data.counts)
+    $global:PaneRead = [PSCustomObject]@{ status = 'unreadable'; text = '' }
+
     # F1 4026: ErrorLevel is 2 everywhere -> flags decide, no level table
     Set-Com @{ allCount = 4
         errors = @((Row 2 "Identifier 'a' not defined"), (Row 2 "Identifier 'b' not defined" 'C:\p\FB.TcPOU@M (Impl)' 46))

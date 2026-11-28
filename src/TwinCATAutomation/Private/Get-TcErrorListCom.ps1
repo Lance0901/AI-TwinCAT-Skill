@@ -905,7 +905,13 @@ function Get-TcErrorListViaCom {
 
         $unresolvedCodes = @($items.Error | Where-Object { [string]::IsNullOrWhiteSpace([string]$_.code) }).Count
 
-        $counts = [PSCustomObject]@{ errors = [int]$com.errorCount; warnings = [int]$com.warningCount; messages = [int]$com.messageCount }
+        # #336: warnings that are not compiler warnings stay in data.warnings (the Error List as it is) but are not counted, so counts.warnings
+        # matches the "Build complete -- N errors, M warnings" line (and Build-TcProject data.warnings): the XAE build-result rows of earlier failed
+        # builds (xaeLogItems) and the project-setting warnings on a .plcproj file (projectSettingItems). Only rows that were fetched can be told.
+        $xaeLogItems = @($items.Warning | Where-Object { Test-TcXaeBuildLogRow $_ })
+        $projectSettingItems = @($items.Warning | Where-Object { -not (Test-TcXaeBuildLogRow $_) -and (Test-TcProjectSettingWarningRow $_) })
+        $notCounted = $xaeLogItems.Count + $projectSettingItems.Count
+        $counts = [PSCustomObject]@{ errors = [int]$com.errorCount; warnings = [Math]::Max(0, [int]$com.warningCount - $notCounted); messages = [int]$com.messageCount }
         $data = [PSCustomObject]@{
             counts    = $counts
             errors    = $items.Error.ToArray()
@@ -914,6 +920,8 @@ function Get-TcErrorListViaCom {
             scope     = [PSCustomObject]@{ before = [string]$com.caption; after = [string]$com.caption; entire = $true; switched = $false }
         }
         if ($IncludeWarnings) { $data | Add-Member -NotePropertyName 'warnings' -NotePropertyValue $items.Warning.ToArray() }
+        $data | Add-Member -NotePropertyName 'xaeLogItems' -NotePropertyValue $xaeLogItems
+        $data | Add-Member -NotePropertyName 'projectSettingItems' -NotePropertyValue $projectSettingItems
         if ($IncludeMessages) { $data | Add-Member -NotePropertyName 'messages' -NotePropertyValue $items.Message.ToArray() }
         $notes = [System.Collections.Generic.List[string]]::new()
         foreach ($n in @($verdict.notes)) { $notes.Add([string]$n) }
