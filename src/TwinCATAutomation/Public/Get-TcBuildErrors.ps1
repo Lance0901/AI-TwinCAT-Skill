@@ -106,7 +106,13 @@
         data.warnings    same shape, present unless -IncludeWarnings:$false (may be empty)
         data.messages    same shape, only with -IncludeMessages
         data.truncated   $true when not every row could be read (no ScrollPattern / cap)
-        data.source      'ErrorList(COM)' or 'ErrorList(UIA)'
+        data.source      'ErrorList(COM)', 'ErrorList(UIA)' or 'BuildPane' (re #335: the COM read was ERRORLIST_UNAVAILABLE - error, timeout,
+                         partial, no Error List window - and the Build pane of the Output window stands in: success only when the pane is provably
+                         the last build, no window touched, also in a hidden IDE. Then data.fallbackReason = why COM was not used, data.paneRead =
+                         { comReason, comPartialRows, freshBy, summaryLines, summaryErrors / summaryFailed / summaryWarnings, warningsMatchSummary,
+                         staticAnalysisLastSectionOnly, droppedStaticAnalysisLines, notes }; items have the pane's line number, project / column
+                         $null, counts.messages $null. An ERRORLIST_UNVERIFIED read is never replaced. A pane that cannot stand in leaves the COM
+                         failure as it was, plus data.paneFallback = { used = $false; reason }. Get-TcErrorListSummary callers do not use it.)
         data.fallbackReason  only on a UIA result after a COM attempt (failures included): why COM was not used, e.g.
                          'scope-not-entire: ...', 'scope-unknown: ...', 'expected-errors-none-read: ...',
                          'build-summary-missing: ...', 'fewer-errors-than-build-summary: ...',
