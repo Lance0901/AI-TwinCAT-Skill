@@ -84,7 +84,7 @@ function Get-TcOnlineScreenshotCommands {
     #>
     [CmdletBinding()]
     param([ValidateSet('Watch', 'Pou')][string]$View, [int]$WatchIndex = 1)
-    if ($View -eq 'Watch') { return @("Debug.Watch.Watch$WatchIndex", "Debug.Watch$WatchIndex") }
+    if ($View -eq 'Watch') { return @("PLC.PLCWatch$WatchIndex") }
     return @('View.OpenFile')
 }
 

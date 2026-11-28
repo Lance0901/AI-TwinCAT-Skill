@@ -21,7 +21,7 @@ function Get-TcOnlineScreenshot {
         data: imagePath, width, height, view, watchIndex, command (the DTE command that opened the view),
         plcProjectPath, loggedIn (true), values[] { path, value, type, readAt (ISO 8601) } (same conversion as
         Read-TcVariable: IEC literal for TIME/DATE, enum name in name), valuesReadAfterShot (true: read after the
-        image was saved, so a fast-changing variable can differ from the picture), foregroundTouched (always false).
+        image was saved, so a fast-changing variable can differ from the picture), foregroundTouched (always false), variablesInView (false: the variables are only in values[], see viewNote; DTE cannot add a variable to a Watch window, measured 2026-11-29 TcXaeShell 4026.22).
     .PARAMETER Path
         Variable path(s) to show, e.g. "MAIN.fbCylinder.eState". Every path must be readable (ADS) before anything is opened.
     .PARAMETER View
@@ -203,6 +203,8 @@ function Get-TcOnlineScreenshot {
                 loggedIn             = $true
                 values               = $values
                 valuesReadAfterShot  = $true
+                variablesInView      = $false
+                viewNote             = $(if ($View -eq 'Watch') { 'The Watch window was opened but DTE has no command to add a variable to it (PLC.AddWatch needs a selected variable): the image shows the window as it is; the variables are only in data.values.' } else { 'The POU online view shows the variables the POU declares; a variable that is not declared there or is scrolled out of view is only in data.values.' })
                 foregroundTouched    = $false
             })
     }
