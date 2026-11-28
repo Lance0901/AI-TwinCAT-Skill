@@ -22,7 +22,9 @@
 # PLC compiler end line with the warning count: 'Build complete -- 0 errors, 24 warnings : Ready for download'
 $script:TcBuildPanePlcWarningsPattern = '(?im)^\s*Build complete\s*--\s*\d+\s+errors?\s*,\s*(?<w>\d+)\s+warnings?\b'
 # End line of a static analysis section: 'Static analysis complete -- 190 errors, 0 warnings', 'Additional code checks complete -- 342 errors' (English in zh-TW VS2022 too)
-$script:TcBuildPaneSaSummaryPattern = '(?im)^\s*(?:Additional code checks|Static analysis)\s+complete\s*--\s*(?<e>\d+)\s+errors?'
+$script:TcBuildPaneSaSummaryPattern = '(?im)^\s*(?:Additional code checks|Static analysis)\s+(?:complete|could not be completed[^-\r\n]*)\s*--\s*(?<e>\d+)\s+errors?'
+# Banner of one compile of a PLC application: '------ Build started: Application: AxisInterface_Type01_Library.AxisInterface -------' (English in zh-TW VS2022, measured 2026-11-29)
+$script:TcBuildPaneAppBannerPattern = '(?i)^\s*-{3,}\s*Build started:\s*Application:\s*(?<app>.+?)\s*-{3,}\s*$'
 
 function Get-TcBuildPaneLastBuild {
     <#
@@ -45,6 +47,38 @@ function Get-TcBuildPaneLastBuild {
     if ($ends.Count -ge 2) { $from = $ends[$ends.Count - 2] + 1 }
     $to = $ends[$ends.Count - 1]
     [PSCustomObject]@{ text = (@($lines[$from..$to]) -join "`n"); delimited = $true; builds = $ends.Count }
+}
+
+function Select-TcBuildPaneLastPasses {
+    <#
+    .SYNOPSIS
+        The pane text of the last build with every PLC application compiled once: { text; droppedPasses }.
+    .DESCRIPTION
+        A build with Static Analysis compiles the application twice in the same pane (measured 2026-11-29, 4026 + TE1200 Light, broken code:
+        two '------ Build started: Application: X -------' blocks, each with the same error lines and its own 'Build complete -- 6 errors, 23 warnings').
+        The Error List holds the last compile only, so the earlier block of an application that has a later one is dropped. Different applications
+        (several PLC projects) all stay. Panes without such a banner are returned as they are.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return [PSCustomObject]@{ text = ''; droppedPasses = 0 } }
+    $lines = @($Text -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+    $starts = [System.Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $m = [regex]::Match($lines[$i], $script:TcBuildPaneAppBannerPattern)
+        if ($m.Success) { $starts.Add([PSCustomObject]@{ index = $i; app = $m.Groups['app'].Value.Trim().ToLowerInvariant() }) }
+    }
+    if ($starts.Count -lt 2) { return [PSCustomObject]@{ text = ($lines -join "`n"); droppedPasses = 0 } }
+    $lastOfApp = @{}
+    for ($k = 0; $k -lt $starts.Count; $k++) { $lastOfApp[$starts[$k].app] = $k }
+    $kept = [System.Collections.Generic.List[string]]::new()
+    $dropped = 0
+    for ($k = 0; $k -lt $starts.Count; $k++) {
+        if ($lastOfApp[$starts[$k].app] -ne $k) { $dropped++; continue }
+        $to = if ($k + 1 -lt $starts.Count) { $starts[$k + 1].index - 1 } else { $lines.Count - 1 }
+        foreach ($ln in $lines[$starts[$k].index..$to]) { $kept.Add($ln) }
+    }
+    [PSCustomObject]@{ text = ($kept -join "`n"); droppedPasses = $dropped }
 }
 
 function Get-TcBuildPaneWarningTotal {
@@ -187,14 +221,17 @@ function Get-TcBuildPaneResult {
     if ([string]::IsNullOrWhiteSpace($text)) { return (& $no 'pane-empty: the Build pane has no text (no build in this IDE, or the pane was cleared)') }
 
     $last = Get-TcBuildPaneLastBuild -Text $text
-    $summary = ConvertFrom-TcBuildPaneSummary -Text $last.text
+    # an application compiled twice in the build (Static Analysis): the Error List holds the last compile only
+    $passes = Select-TcBuildPaneLastPasses -Text $last.text
+    $paneText = $passes.text
+    $summary = ConvertFrom-TcBuildPaneSummary -Text $paneText
     if (-not [bool]$summary.found) { return (& $no 'pane-no-summary: the last build in the Build pane has no end summary line (Build complete -- N errors / ========== Build: ... failed), it is not a finished build or not a language this module knows') }
     # the output of a Clean has the same end line ('========== Clean: 2 succeeded, 0 failed ... =========='): it is not a build with 0 errors
     if (($summary.lines -join ' ') -match '(?i)\bclean\b') { return (& $no 'pane-is-clean-output: the last operation in the Build pane is a Clean, not a build') }
     $fresh = Test-TcBuildPaneFresh -Summary $summary -State $State -Failed $Failed
     if (-not [bool]$fresh.fresh) { return (& $no ([string]$fresh.reason)) }
 
-    $all = ConvertFrom-TcBuildPaneLines -Text $last.text   # returns ,array: no @() around the call
+    $all = ConvertFrom-TcBuildPaneLines -Text $paneText   # returns ,array: no @() around the call
     $all = @($all)
     $current = Select-TcCurrentPaneDiagnostics -PaneLines $all
     $current = @($current)
@@ -211,7 +248,7 @@ function Get-TcBuildPaneResult {
     $saErrorCount = @($current | Where-Object { (& $isErr $_) -and (& $isSa $_) }).Count
     $compErrorCount = $errors.Count - $saErrorCount
     $saSummary = $null
-    foreach ($m in [regex]::Matches($last.text, $script:TcBuildPaneSaSummaryPattern)) { $saSummary = [int]$m.Groups['e'].Value }
+    foreach ($m in [regex]::Matches($paneText, $script:TcBuildPaneSaSummaryPattern)) { $saSummary = [int]$m.Groups['e'].Value }
     if ($null -ne $summary.errors) {
         if ($compErrorCount -ne [int]$summary.errors) {
             return (& $no "pane-errors-differ-from-summary: $compErrorCount compiler error line(s) in the pane, the end summary says $([int]$summary.errors)")
@@ -227,21 +264,28 @@ function Get-TcBuildPaneResult {
     }
     if ($ExpectErrors -and $errors.Count -eq 0) { return (& $no 'pane-expected-errors-none: the caller knows the build failed, the pane has no error line') }
 
-    $summaryWarnings = Get-TcBuildPaneWarningTotal -Text $last.text
+    $summaryWarnings = Get-TcBuildPaneWarningTotal -Text $paneText
     $notes = [System.Collections.Generic.List[string]]::new()
     if ($droppedSa -gt 0 -or $droppedSaWarn -gt 0) { $notes.Add("$droppedSa error / $droppedSaWarn warning line(s) of an earlier static analysis section of this build were not counted (the Error List keeps the last section only)") }
+    if ($passes.droppedPasses -gt 0) { $notes.Add("$($passes.droppedPasses) earlier compile pass(es) of an application that was compiled again in the same build (Static Analysis) were not counted (the Error List holds the last compile only)") }
     if (-not [bool]$last.delimited) { $notes.Add('the pane has no "========== ... ==========" end line: the whole pane text was taken as one build') }
     $notes.Add('line is the line of the Build pane (4026: the whole object file), not the line inside the POU as the Error List shows it; project and column are null; messages are not in the pane')
     $warnMatch = $null
     if ($null -ne $summaryWarnings) {
         $compWarnings = @($current | Where-Object { -not (& $isErr $_) -and -not (& $isSa $_) }).Count
         $warnMatch = ($compWarnings -eq [int]$summaryWarnings)
-        if (-not $warnMatch) { $notes.Add("the pane has $compWarnings compiler warning line(s), the end summary says $([int]$summaryWarnings) warning(s)") }
+        if (-not $warnMatch) { $notes.Add("the pane has $compWarnings compiler warning line(s), the end summary says $([int]$summaryWarnings): the compiler counts every warning of the build but prints only those of the objects it compiled in this pass (measured 2026-11-29: after a clean build, an incremental build with an error printed none of the 23; the Error List then holds the printed ones). Initial reading, not confirmed against the Error List screen") }
     }
 
+    # counts.warnings: the compiler counts every warning of the build but prints only those of the objects it compiled (measured 2026-11-29: an
+    # incremental build printed 8 of its 23, the Error List had all 23 + 2 non-compiler rows), so the count is the summary number when it is higher
+    # than the printed lines; data.warnings then holds the printed rows only (data.warningsPartial)
+    $saWarn = $warnings.Count - $(if ($null -ne $summaryWarnings) { $compWarnings } else { $warnings.Count })
+    $warnCount = $warnings.Count
+    if ($null -ne $summaryWarnings -and [int]$summaryWarnings -gt $compWarnings) { $warnCount = [int]$summaryWarnings + $saWarn }
     $counts = [PSCustomObject]@{
         errors   = $errors.Count
-        warnings = $(if ($IncludeWarnings -or $null -eq $summaryWarnings) { $warnings.Count } else { [int]$summaryWarnings })
+        warnings = $(if ($IncludeWarnings) { $warnCount } elseif ($null -ne $summaryWarnings) { [int]$summaryWarnings } else { $warnings.Count })
         messages = $null
     }
     $data = [PSCustomObject]@{
@@ -251,6 +295,7 @@ function Get-TcBuildPaneResult {
         source    = 'BuildPane'
     }
     if ($IncludeWarnings) { $data | Add-Member -NotePropertyName 'warnings' -NotePropertyValue $warnings }
+    if ($IncludeWarnings -and $warnCount -gt $warnings.Count) { $data | Add-Member -NotePropertyName 'warningsPartial' -NotePropertyValue $true }
     if ($IncludeMessages) { $data | Add-Member -NotePropertyName 'messages' -NotePropertyValue @() }
     $data | Add-Member -NotePropertyName 'paneRead' -NotePropertyValue ([PSCustomObject]@{
             comReason          = $ComReason
@@ -267,6 +312,8 @@ function Get-TcBuildPaneResult {
             summaryFailed      = $summary.failedProjects
             summaryWarnings    = $summaryWarnings
             warningsMatchSummary = $warnMatch
+            warningsNotInPane    = $(if ($null -ne $summaryWarnings) { [Math]::Max(0, [int]$summaryWarnings - $compWarnings) } else { $null })
+            droppedCompilePasses = [int]$passes.droppedPasses
             staticAnalysisLastSectionOnly = ($droppedSa -gt 0 -or $droppedSaWarn -gt 0 -or (@($current | Where-Object { [string]$_.code -match '^SA\d' }).Count -gt 0))
             droppedStaticAnalysisLines = ($droppedSa + $droppedSaWarn)
             readMs             = [int]$sw.ElapsedMilliseconds

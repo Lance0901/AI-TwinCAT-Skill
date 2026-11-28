@@ -125,7 +125,7 @@ try {
     $r = & $res @{ PaneText = "Generate code...`nsomething else"; State = 3; Failed = 0 }
     Check 'C8 no end summary: not used (pane-no-summary)' (-not $r.used -and $r.reason -match '^pane-no-summary') (J $r)
     $r = & $res @{ PaneText = $cleanBuild; State = 3; Failed = 0 }
-    Check 'C9 clean build: used, 0 errors, 0 warning lines against "2 warnings" in the summary -> counts follow the lines, warningsMatchSummary = false + note' ($r.used -and $r.data.counts.errors -eq 0 -and $r.data.paneRead.warningsMatchSummary -eq $false -and (@($r.data.paneRead.notes) -join ' ') -match 'end summary says 2 warning') (J $r.data.paneRead)
+    Check 'C9 clean build: used, 0 errors, 0 warning lines against "2 warnings" in the summary -> counts follow the lines, warningsMatchSummary = false + note' ($r.used -and $r.data.counts.errors -eq 0 -and $r.data.paneRead.warningsMatchSummary -eq $false -and (@($r.data.paneRead.notes) -join ' ') -match 'end summary says 2') (J $r.data.paneRead)
     $r = & $res @{ PaneText = $cleanBuild; State = 3; Failed = 0; ExpectErrors = $true }
     Check 'C10 -ExpectErrors and a pane without an error line: not used' (-not $r.used -and $r.reason -match '^pane-expected-errors-none') (J $r)
     $r = & $res @{ PaneText = $failPane; State = 3; Failed = 1; IncludeWarnings = $false }
@@ -142,6 +142,20 @@ try {
     $clean = "Clean started`n========== Clean: 2 succeeded, 0 failed, 0 skipped =========="
     $r = & $res @{ PaneText = $clean; State = 3; Failed = 0 }
     Check 'C18 the output of a Clean is not a build with 0 errors' (-not $r.used -and $r.reason -match '^pane-is-clean-output') (J $r)
+    # SA project, broken code (measured 2026-11-29, 4026): the application is compiled twice in one pane, each block with the same errors
+    $compile = { param($w) @('------ Build started: Application: A.B -------', 'Typify code...', 'C:\p\Main.TcPOU(166) : error: C0046: Identifier ''a'' not defined', 'C:\p\Main.TcPOU(167) : error: C0018: ''a'' is no valid assignment target', 'C:\p\Main.TcPOU(168) : error: C0032: Cannot convert type', $w, 'Build complete -- 3 errors, 23 warnings : No download possible') }
+    $saBroken = (@(& $compile 'C:\p\X.TcPOU(1) : warning: C0195: w1') + @(& $compile 'C:\p\Y.TcPOU(2) : warning: C0195: w2') + @(
+        'Static analysis...', 'C:\p\FB_X.TcPOU(10) : error: SA0033: Unused Variable ''x''', 'C:\p\FB_X.TcPOU(11) : error: SA0033: Unused Variable ''y''',
+        'Static analysis could not be completed because of build errors -- 2 errors, 0 warnings',
+        '------ Build started: Project: A, Configuration: Release ------', 'Error: x', '========== Build: 0 succeeded or up-to-date, 2 failed, 0 skipped ==========', '========== Build completed at 6:43 AM and took 14.537 seconds ==========')) -join "`r`n"
+    $r = & $res @{ PaneText = $saBroken; State = 3; Failed = 2 }
+    Check 'C19 compiled twice (Static Analysis, broken code): the last compile only: 3 compile errors + 2 SA = 5 (not 8), summary 3 (not 6), 1 compile warning line' ($r.used -and $r.data.counts.errors -eq 5 -and $r.data.paneRead.summaryErrors -eq 3 -and $r.data.paneRead.droppedCompilePasses -eq 1 -and @($r.data.warnings).Count -eq 1 -and (@($r.data.paneRead.notes) -join ' ') -match 'earlier compile pass') (J $r)
+    Check 'C20 warnings that the summary counts but the pane does not print (23 vs 1 line): counts.warnings = 23 (the summary), warnings rows 1 + warningsPartial, not matching, warningsNotInPane 22, the note says why and that it is an initial reading' ($r.data.counts.warnings -eq 23 -and $r.data.warningsPartial -eq $true -and $r.data.paneRead.warningsMatchSummary -eq $false -and $r.data.paneRead.warningsNotInPane -eq 22 -and $r.data.paneRead.summaryWarnings -eq 23 -and (@($r.data.paneRead.notes) -join ' ') -match 'prints only those of the objects') (J $r.data.paneRead)
+    $twoApps = (@('------ Build started: Application: A.One -------', 'C:\p\A.TcPOU(1) : error: C0046: one', 'Build complete -- 1 errors, 0 warnings', '------ Build started: Application: A.Two -------', 'C:\p\B.TcPOU(1) : error: C0046: two', 'Build complete -- 1 errors, 0 warnings', $sepFail)) -join "`n"
+    $r = & $res @{ PaneText = $twoApps; State = 3; Failed = 1 }
+    Check 'C21 two different applications in one build: both stay (2 errors, summary 2)' ($r.used -and $r.data.counts.errors -eq 2 -and $r.data.paneRead.summaryErrors -eq 2 -and $r.data.paneRead.droppedCompilePasses -eq 0) (J $r.data.paneRead)
+    $r = & $res @{ PaneText = ($saBroken -replace 'could not be completed because of build errors -- 2 errors', 'could not be completed because of build errors -- 9 errors'); State = 3; Failed = 2 }
+    Check 'C22 the failed-build SA end line is read: 9 on it against 2 SA lines -> not used' (-not $r.used -and $r.reason -match '^pane-errors-differ-from-summary: 2 static analysis') (J $r)
     # read from the IDE
     $global:PaneRead = [PSCustomObject]@{ status = 'read'; name = 'Build'; guid = '{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}'; text = $failPane; error = $null }
     $r = & $res @{}
