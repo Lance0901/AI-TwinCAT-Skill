@@ -530,6 +530,13 @@ try {
         errors = @((Row 2 'e1'), (Row 2 'e2')); warnings = @() }
     $r = Get-TcBuildErrors -TimeoutSec 30
     Check 'G14 default: COM timeout -> ERRORLIST_UNAVAILABLE, the 2 rows read are kept (partial / truncated), hint says TimeoutSec, no UIA scan' (-not $r.success -and $r.error.code -eq 'ERRORLIST_UNAVAILABLE' -and $r.data.partial -eq $true -and @($r.data.errors).Count -eq 2 -and $r.error.hint -match 'TimeoutSec' -and $global:UiaCalls -eq 0) (J $r)
+    # #336: a read that stopped early keeps rows WITH their compiler codes (the codes came from the pane after the read, so the partial rows had code = null)
+    $global:PaneRead = [PSCustomObject]@{ status = 'read'; text = "Main.TcPOU(209) : error: C0046: Identifier 'a' not defined`nFB.TcPOU@M(210) : warning: C0371: unused w" }
+    Set-Com @{ ok = $false; reason = 'timeout'; errorsComplete = $false; warningsComplete = $false; messagesComplete = $false; errorCount = -1; warningCount = -1; messageCount = -1
+        errors = @((Row 2 "Identifier 'a' not defined")); warnings = @((Row 2 'unused w' 'C:\p\FB.TcPOU@M (Impl)' 46)) }
+    $r = Get-TcBuildErrors -TimeoutSec 30
+    Check 'G17 #336 timeout: the partial error and warning rows carry the compiler codes of the build pane (C0046 / C0371), not null' (-not $r.success -and $r.data.partial -eq $true -and $r.data.errors[0].code -eq 'C0046' -and $r.data.warnings[0].code -eq 'C0371') (J $r.data)
+    $global:PaneRead = [PSCustomObject]@{ status = 'unreadable'; text = '' }
     Set-Com @{ allCount = 2; errors = @((Row 2 'e')); warnings = @((Row 2 'w')) }
     $r = Get-TcBuildErrors -TimeoutSec 7
     Check 'G15 default: the COM read gets the whole TimeoutSec (7 s -> MaxMs = CapMs = 7000; Source Auto would give 1750 / 4200)' ($r.success -and $global:ReadArgs.MaxMs -le 7000 -and $global:ReadArgs.MaxMs -gt 6000 -and $global:ReadArgs.CapMs -le 7000 -and $global:ReadArgs.CapMs -gt 6000) (J $global:ReadArgs)

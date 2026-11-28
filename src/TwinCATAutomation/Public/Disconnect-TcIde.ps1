@@ -79,8 +79,9 @@ function Disconnect-TcIde {
         data.dialog (when a modal was seen), data.killed / data.alreadyExited (kill path),
         data.reason ('not connected' when there was nothing to quit), data.launchRecordWarning
         (launched-ides.json could not be read / written).
-        Always (#233): data.silentModeRestored (the SilentMode value written back, $null = nothing
-        written: quit / killed / nothing to restore), data.silentModeOriginalUnknown (true = the
+        Always (#233): data.silentModeRestored (the SilentMode value written back - false is the normal original, NOT a failure; $null = nothing
+        written: quit / killed / nothing to restore), data.silentModeReadBack (the value the IDE reported afterwards, #336) and
+        data.silentModeRestoreOk (a value was written and the readback equals it), data.silentModeOriginalUnknown (true = the
         original was unknown and false was restored), data.silentModeRestoreError (restore failed:
         the IDE stays in SilentMode = true, the original stays recorded for a later restore).
         Errors: INVALID_PARAMS, IDE_QUIT_FAILED, IDE_NOT_OWNED, MODAL_SCAN_INCOMPLETE,
@@ -129,11 +130,15 @@ function Disconnect-TcIde {
     $ownedBySession = ($selectedBy -eq 'launched') -or ($null -ne $script:TcIdeProcessId -and (Test-TcLaunchedIde -ProcessId ([int]$script:TcIdeProcessId)))
 
     # #233 / PR #266 review 3: SilentMode restore result, added to every result's data
-    $silentRestored = $null; $silentRestoreError = $null
+    $silentRestored = $null; $silentRestoreError = $null; $silentReadBack = $null
     $silentUnknown = [bool]$script:TcSilentOriginalUnknown
     function Add-SilentRestoreData([object]$D) {
         $D | Add-Member -NotePropertyName 'silentModeRestored' -NotePropertyValue $silentRestored -Force
         $D | Add-Member -NotePropertyName 'silentModeOriginalUnknown' -NotePropertyValue $silentUnknown -Force
+        # #336: silentModeRestored is the VALUE written (false = the original, normally), not a success flag. silentModeReadBack is what the
+        # IDE answered afterwards ($null = not written or not readable), silentModeRestoreOk = a value was written and the readback equals it
+        $D | Add-Member -NotePropertyName 'silentModeReadBack' -NotePropertyValue $silentReadBack -Force
+        $D | Add-Member -NotePropertyName 'silentModeRestoreOk' -NotePropertyValue ($null -ne $silentRestored -and $null -ne $silentReadBack -and [bool]$silentReadBack -eq [bool]$silentRestored) -Force
         if ($null -ne $silentRestoreError) { $D | Add-Member -NotePropertyName 'silentModeRestoreError' -NotePropertyValue $silentRestoreError -Force }
     }
 
@@ -274,6 +279,8 @@ function Disconnect-TcIde {
         try {
             Invoke-TcComRetry -OperationName 'SilentMode restore' -ScriptBlock { $settingsRestore.SilentMode = $silentRestore } | Out-Null
             $silentRestored = $silentRestore
+            try { $silentReadBack = [bool](Invoke-TcComRetry -OperationName 'SilentMode read back' -ScriptBlock { $settingsRestore.SilentMode }) }
+            catch { $silentReadBack = $null; Write-Verbose "Disconnect-TcIde: SilentMode readback failed ($($_.Exception.Message))" }
             # Restored: the next connect reads the (now original) value again.
             if ($null -ne $script:TcIdeProcessId) { $null = Set-TcIdeSilentOriginal -ProcessId ([int]$script:TcIdeProcessId) -Value $null }   # #233: also from silent-originals.json
         }

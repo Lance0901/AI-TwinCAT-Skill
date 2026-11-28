@@ -1136,6 +1136,29 @@ function Get-TcRuntimeLogKind {
     return 'runtime'
 }
 
+# XAE's own build-result row (#336): after a FAILED build the Error List keeps "<timestamp> | 'TwinCAT XAE': Project '<plc>' build for platform
+# '<platform>' failed." as a Warning with no file and no line, and the next successful build does not remove it (實測 2026-11-29, VS2022 4026,
+# AxisInterface copy: broken Main -> fixed Main, the fixed build said "Build complete -- 0 errors, 24 warnings", the Error List had 26). It is
+# a log row of the earlier build, not a compiler warning, so it does not count in data.warnings of a build; it is listed in data.xaeLogItems.
+$script:TcXaeBuildLogPrefixPattern = "^\s*(?:[^'|\d]{0,40}\d[^'|]{0,60}\s\|\s+)?'TwinCAT XAE'\s*:"
+
+function Test-TcXaeBuildLogRow {
+    <#
+    .SYNOPSIS
+        $true for the XAE build-result log row of an Error List item: the description starts with "'TwinCAT XAE':" (after the optional
+        timestamp) and the row has no file, no line and no compiler code. Any of those makes it a build row (kept, fail closed).
+    #>
+    [CmdletBinding()]
+    param([AllowNull()][object]$Item)
+    if ($null -eq $Item) { return $false }
+    if (([string]$Item.description) -notmatch $script:TcXaeBuildLogPrefixPattern) { return $false }
+    $n = 0
+    if ([int]::TryParse(([string]$Item.line).Trim(), [ref]$n) -and $n -gt 0) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Item.file)) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Item.code)) { return $false }
+    return $true
+}
+
 # Abandoned UIA scans (timed out; the STA thread may still be stuck inside UIA).
 # Invoke-TcUiaScan parks them here with BeginStop issued; Clear-TcUiaAbandonedScans
 # disposes the ones that have since stopped. $script:TcErrorListScanBusy stays $true

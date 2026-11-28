@@ -165,6 +165,12 @@
         $warningItems = @(& $splitRuntime $warningItems)
     }
 
+    # XAE build-result rows left from an earlier failed build (#336) are not compiler warnings: they stay in warningItems (the Error List as it
+    # is, #66) but do not count in warningCount, which has to match the "Build complete -- N errors, M warnings" line of the build
+    $xaeLogItems = @()
+    foreach ($w in @($warningItems)) { if (Test-TcXaeBuildLogRow $w) { $xaeLogItems += $w } }
+    if ($xaeLogItems.Count -gt 0 -and $null -ne $warningCount) { $warningCount = [Math]::Max(0, [int]$warningCount - $xaeLogItems.Count) }
+
     # Category per item (#23): "Library Manager" rows are missing / unresolved libraries, not PLC
     # code errors; they stay listed after a successful build and never fail it on their own.
     foreach ($item in $errorItems) {
@@ -222,6 +228,7 @@
         warningsIncomplete = [bool]($rs.incomplete -and $rs.errorsComplete -and $rs.warningsIncomplete)
         errorListNote      = $errorListNote
         runtimeMessages    = @($runtimeMessages)
+        xaeLogItems        = @($xaeLogItems)
         ambiguousRows      = @($ambiguousRows)
         loadErrorItems     = $loadErrorItems
         staticAnalysisItems = $staticAnalysisItems

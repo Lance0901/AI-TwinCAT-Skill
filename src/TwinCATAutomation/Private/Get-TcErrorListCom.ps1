@@ -824,6 +824,20 @@ function Get-TcErrorListViaCom {
         # ErrorLevel only where the host has a level table (it is the cross-check there); one COM call less per row elsewhere
         $readLevel = ($null -ne $dteMajor -and $null -ne $script:TcErrorLevelSeverityByDteMajor[$dteMajor])
 
+        # The build pane is read BEFORE the list (#336): the compiler codes come from it, and a read that stops early (timeout) keeps its rows
+        # with codes too. The pane may be older than the list when the caller gave none: no count cross-check from its lines then.
+        $paneText = $BuildPaneText
+        if ([string]::IsNullOrWhiteSpace($paneText)) {
+            try {
+                $pr = Invoke-TcComRetry -MaxRetries 2 -OperationName 'Read build output' -ScriptBlock { Get-TcBuildOutputPane }
+                if ($null -ne $pr -and [string]$pr.status -eq 'read') { $paneText = [string]$pr.text }
+            }
+            catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw } }
+        }
+        $paneLines = $null
+        if (-not [string]::IsNullOrWhiteSpace($paneText)) { $paneLines = ConvertFrom-TcBuildPaneDiagnostics -Text $paneText }
+        if ($sw.ElapsedMilliseconds -gt $capEff) { return (& $reject "com-budget-exceeded: $([int]$sw.ElapsedMilliseconds) ms used before the read (budget $capEff ms)") }
+
         $com = Read-TcErrorListCom -MaxMs ([Math]::Max(500, $MaxMs - [int]$sw.ElapsedMilliseconds)) -CapMs ([Math]::Max(500, $capEff - [int]$sw.ElapsedMilliseconds)) `
             -FetchWarnings $IncludeWarnings -FetchMessages $IncludeMessages -ReadLevel $readLevel
         if ($null -eq $com) { return (& $reject 'com-read-failed:no result') }
@@ -835,6 +849,14 @@ function Get-TcErrorListViaCom {
         foreach ($r in @($com.errors)) { $items.Error.Add((ConvertTo-TcErrorListComItem -Row $r -Severity 'Error')) }
         foreach ($r in @($com.warnings)) { $items.Warning.Add((ConvertTo-TcErrorListComItem -Row $r -Severity 'Warning')) }
         foreach ($r in @($com.messages)) { $items.Message.Add((ConvertTo-TcErrorListComItem -Row $r -Severity 'Message')) }
+        # Compiler codes from the build pane (Error and Warning rows); no match -> $null. One index for all rows (S6). Done before the partial
+        # result is built: a read that stopped early keeps rows with their codes (#336, the rows had code = null before).
+        if ($null -ne $paneLines -and @($paneLines).Count -gt 0) {
+            $paneIndex = New-TcPaneLineIndex -PaneLines $paneLines
+            foreach ($sev in @('Error', 'Warning')) {
+                foreach ($it in $items[$sev]) { $it.code = Resolve-TcErrorItemCode -Item $it -PaneLines $paneLines -Index $paneIndex }
+            }
+        }
         if (-not $com.ok -and $items.Error.Count + $items.Warning.Count + $items.Message.Count -gt 0) {
             # the read did not finish: what it read is kept, marked partial (never an empty list that hides it)
             $partial = [PSCustomObject]@{
@@ -865,20 +887,10 @@ function Get-TcErrorListViaCom {
             }
         }
 
-        $freshPane = $false
-        $paneLines = $null
-        $paneText = $BuildPaneText
-        if ($com.ok -and $sw.ElapsedMilliseconds -gt $capEff) { return (& $reject "com-budget-exceeded: $([int]$sw.ElapsedMilliseconds) ms used after the read (budget $capEff ms)") }
-        if ($com.ok -and [string]::IsNullOrWhiteSpace($paneText)) {
-            # codes and the standalone check: the pane may be older than the list, so no count cross-check from its lines
-            try {
-                $pr = Invoke-TcComRetry -MaxRetries 2 -OperationName 'Read build output' -ScriptBlock { Get-TcBuildOutputPane }
-                if ($null -ne $pr -and [string]$pr.status -eq 'read') { $paneText = [string]$pr.text }
-            }
-            catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw } }
-        }
-        elseif ($com.ok) { $freshPane = $true }
-        if (-not [string]::IsNullOrWhiteSpace($paneText)) { $paneLines = ConvertFrom-TcBuildPaneDiagnostics -Text $paneText }
+        $freshPane = -not [string]::IsNullOrWhiteSpace($BuildPaneText)
+        # a complete read that ended a hair after the budget (the restore of the buttons runs after the work, #336) is still the whole list: it
+        # is thrown away only when it is clearly late (more than 300 ms or 10 % over)
+        if ($com.ok -and $sw.ElapsedMilliseconds -gt ($capEff + [Math]::Max(300, [int]($capEff / 10)))) { return (& $reject "com-budget-exceeded: $([int]$sw.ElapsedMilliseconds) ms used after the read (budget $capEff ms)") }
         # PR #332 report item 8: a read of GetBuildErrors by itself has no pane of THIS build; the last summary of the pane is
         # the only thing that can show rows hidden by a search text (Get-TcErrorListComVerdict -Standalone)
         $standalone = ($com.ok -and -not $freshPane)
@@ -891,13 +903,6 @@ function Get-TcErrorListViaCom {
             -Standalone:$standalone -StaleSummary $staleSummary -ZeroErrorsKnown:$ZeroErrorsKnown
         if (-not $verdict.accept) { return (& $reject ([string]$verdict.reason)) }
 
-        # Compiler codes from the build pane (Error and Warning rows); no match -> $null. One index for all rows (S6).
-        if ($null -ne $paneLines -and @($paneLines).Count -gt 0) {
-            $paneIndex = New-TcPaneLineIndex -PaneLines $paneLines
-            foreach ($sev in @('Error', 'Warning')) {
-                foreach ($it in $items[$sev]) { $it.code = Resolve-TcErrorItemCode -Item $it -PaneLines $paneLines -Index $paneIndex }
-            }
-        }
         $unresolvedCodes = @($items.Error | Where-Object { [string]::IsNullOrWhiteSpace([string]$_.code) }).Count
 
         $counts = [PSCustomObject]@{ errors = [int]$com.errorCount; warnings = [int]$com.warningCount; messages = [int]$com.messageCount }

@@ -175,6 +175,7 @@ try {
     $global:SilentWrites233.Clear()
     $d = Disconnect-TcIde
     Check 'U1b-restored-false' ($d.success -and ($global:SilentWrites233 -join ',') -eq 'False' -and $d.data.silentModeRestored -eq $false -and $null -ne $d.data.silentModeRestored -and $d.data.silentModeOriginalUnknown -eq $true) "writes=$($global:SilentWrites233 -join ',') restored=$($d.data.silentModeRestored) unknown=$($d.data.silentModeOriginalUnknown)"
+    Check 'U1b2-336-restore-proved' ($d.data.silentModeRestored -eq $false -and $d.data.silentModeReadBack -eq $false -and $d.data.silentModeRestoreOk -eq $true) "restored=$($d.data.silentModeRestored) readBack=$($d.data.silentModeReadBack) ok=$($d.data.silentModeRestoreOk)"
     $after = Get-Rec233 $ide.Id
     Check 'U1c-record-removed' ($null -eq $after) "rec=$after"
 
@@ -233,6 +234,7 @@ try {
     $global:RestoreThrows233 = $false
     $kept = Get-Rec233 $ide.Id
     Check 'F1-restore-fails-record-kept' ($d.success -and $null -eq $d.data.silentModeRestored -and -not [string]::IsNullOrWhiteSpace([string]$d.data.silentModeRestoreError) -and $kept -eq $false -and $null -ne $kept -and $global:Settings233.Store -eq $true) "restored=$($d.data.silentModeRestored) error=$($d.data.silentModeRestoreError) kept=$kept"
+    Check 'F1b-336-restore-fails-not-ok' ($null -eq $d.data.silentModeReadBack -and $d.data.silentModeRestoreOk -eq $false) "readBack=$($d.data.silentModeReadBack) ok=$($d.data.silentModeRestoreOk)"
     if (Test-Path -LiteralPath $stateFile) { Remove-Item -LiteralPath $stateFile -Force }
 
     # --- Q1: -Quit, DTE.Quit fails, no -Kill -> SilentMode restored (the IDE keeps running) ---

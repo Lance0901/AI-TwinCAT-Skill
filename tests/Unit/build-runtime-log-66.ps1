@@ -233,7 +233,7 @@ Set-Scenario (TcUnitRows) @((& $warnPersist), (& $warnXaeFailed)) 2
 $r = Build-TcProject -WarningAction SilentlyContinue
 $d = $r.data
 Check 'O9 real shape: BUILD_FAILED, plcOnlineSuspected, failedProjects 2, PLC_ONLINE hint' ((-not $r.success) -and $r.error.code -eq 'BUILD_FAILED' -and $d.plcOnlineSuspected -eq $true -and $d.failedProjects -eq 2 -and $r.error.message -match '2 project\(s\) failed' -and $r.error.hint -match 'Exit-TcPlcOnline') (J $r)
-Check "O9 real shape: 8 runtimeMessages (7 errors + Port_851), the 'TwinCAT XAE' row stays in warningItems, not in codeWarnings" (@($d.runtimeMessages).Count -eq 8 -and @($d.warningItems).Count -eq 1 -and $d.warningItems[0].description -match "'TwinCAT XAE'" -and @($d.codeWarnings).Count -eq 0) (J $d)
+Check "O9 real shape: 8 runtimeMessages (7 errors + Port_851), the 'TwinCAT XAE' row stays in warningItems, not in codeWarnings, is listed in xaeLogItems (#336)" (@($d.runtimeMessages).Count -eq 8 -and @($d.warningItems).Count -eq 1 -and $d.warningItems[0].description -match "'TwinCAT XAE'" -and @($d.codeWarnings).Count -eq 0 -and @($d.xaeLogItems).Count -eq 1) (J $d)
 
 # --- not O9: a real compiler row listed (after PlcLogout, seq 112) -> the normal BUILD_FAILED message
 Reset-State
@@ -338,6 +338,26 @@ Set-Scenario @() @($logWarn, $realWarn) 0
 $r = Build-TcProject -WarningAction SilentlyContinue
 $d = $r.data
 Check 'warnings: log row in runtimeMessages, real warning kept' ($r.success -and @($d.warningItems).Count -eq 1 -and $d.warningItems[0].code -eq 'C0373' -and @($d.codeWarnings).Count -eq 1 -and @($d.runtimeMessages).Count -eq 1 -and $d.runtimeMessages[0].severity -eq 'Warning') (J $d)
+
+# #336 (實測 2026-11-29, VS2022 4026): a fixed build after a failed one still listed the old "'TwinCAT XAE': Project ... failed." Warning, so
+# data.warnings was 2 more than "Build complete -- 0 errors, 24 warnings". It stays in warningItems, is not counted, and is in xaeLogItems.
+Reset-State
+Set-Scenario @() @((& $warnXaeFailed), $realWarn) 0
+$r = Build-TcProject -WarningAction SilentlyContinue
+$d = $r.data
+Check "#336 build: the 'TwinCAT XAE' build-result row is not counted in data.warnings (1 real warning), still in warningItems, listed in xaeLogItems" ($r.success -and $d.warnings -eq 1 -and @($d.warningItems).Count -eq 2 -and @($d.codeWarnings).Count -eq 1 -and @($d.xaeLogItems).Count -eq 1) (J @{ warnings = $d.warnings; items = @($d.warningItems).Count; xae = @($d.xaeLogItems).Count })
+$xaeCases = @(
+    @{ Name = 'timestamp + XAE source, no file / line / code'; Item = (& $warnXaeFailed); Want = $true }
+    @{ Name = 'without timestamp'; Item = (Row 'Warning' "'TwinCAT XAE': Project 'x' build for platform 'TwinCAT RT (x64)' failed."); Want = $true }
+    @{ Name = 'with a file: a build row'; Item = (Row 'Warning' "11/6/2026 9:12:34 AM 453 ms | 'TwinCAT XAE': x" 'C:\Demo66\plc\POUs\MAIN.TcPOU' 3); Want = $false }
+    @{ Name = 'with a compiler code: a build row'; Item = (Row 'Warning' "11/6/2026 9:12:34 AM 453 ms | 'TwinCAT XAE': x" $null $null 'C0373'); Want = $false }
+    @{ Name = 'other quoted source'; Item = (Row 'Warning' "11/6/2026 9:12:34 AM 453 ms | 'TwinCAT System': x"); Want = $false }
+    @{ Name = 'compiler warning text'; Item = (Row 'Warning' "Unused variable 'nTmp'" 'C:\Demo66\plc\POUs\MAIN.TcPOU' 3 'C0373'); Want = $false }
+)
+foreach ($c in $xaeCases) {
+    $got = & $mod { param($i) Test-TcXaeBuildLogRow -Item $i } $c.Item
+    Check "#336 xae log row: $($c.Name)" ($got -eq $c.Want) "want $($c.Want), got $got"
+}
 
 # --- Get-TcErrorListSummary directly: shape of runtimeMessages / ambiguousRows
 Set-Scenario (@(TcUnitRows) + (& $amb) + (& $c0046)) @() 0
