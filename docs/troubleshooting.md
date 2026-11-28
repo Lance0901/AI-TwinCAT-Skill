@@ -1798,6 +1798,23 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **為什麼**:已連 IDE,但 `ITcSysManager` 拿不到(solution 內沒 TwinCAT 專案,或還沒開 solution)。
 - **下一步**:`Open-TcProject -Path <sln>` 或重跑 `Connect-TcIde -SolutionPath <sln>`。
 
+### PLC_NOT_LOGGED_IN
+
+- **現象(#333)**:`Get-TcOnlineScreenshot`(MCP `CaptureOnlineView`)回 `PLC_NOT_LOGGED_IN`:`data.loggedIn` = false(沒登入)或 null(讀不到,`data.loginStateError`)。
+- **為什麼**:這個工具只讀,不自動 login。讀法同 `Get-TcPlcLoginState`(IsLoggedIn,否則 ProduceXml `OnlineSettings/LoggedIn`)。
+- **下一步**:使用者同意後 `Enter-TcPlcOnline`(MCP `PlcLogin`),再重跑。
+
+### ONLINE_VIEW_FAILED
+
+- **現象(#333)**:Watch / POU online 視窗打不開,`data.error` 是 DTE 的原因。畫面沒拍,沒寫任何值。
+- **下一步**:`GetIdeModalDialog` 確認沒有 dialog;`View=Pou` 的 `PouFile` 要是這個 solution 的 `.TcPOU` 絕對路徑。回報 `data.error`,不要改用 GUI。
+
+### SCREENSHOT_FAILED
+
+- **現象(#333)**:`data.reason`:`no-window`(`DTE.MainWindow.HWnd` = 0 且行程沒有主視窗)、`capture-error`(PrintWindow 失敗)、`blank`(整張圖幾乎同色)。空白圖不算證據,檔案已刪。
+- **為什麼**:截圖用 PrintWindow 畫進 bitmap,不啟動、不顯示、不還原視窗,所以不搶前景;代價是視窗沒畫出來時就拍不到。
+- **下一步**:把 `data.reason` 回報給使用者,不要為了截圖把 IDE 切到前景。
+
 ### LOGIN_FAILED
 
 - **為什麼**:`Enter-TcPlcOnline` 的 `ITcPlcIECProject::Login(PLC_LOGIN_FLAGS)` 失敗。系統在 Config 模式、上次 build 沒過、target 沒有 PLC license、跳出 dialog、或旗標互斥。

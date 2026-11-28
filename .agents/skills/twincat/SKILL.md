@@ -101,6 +101,7 @@ Generated from the module (`scripts/Update-GeneratedDocs.ps1`); the table is the
 | `Get-TcIdeModalDialog` | `GetIdeModalDialog` (composite) | `[-ProcessId <int>] [-TimeoutSec <int>]` |
 | `Get-TcIoTree` | `GetIoTree` | - |
 | `Get-TcLibraries` | `GetLibraries` | `[-Repository] [-Filter <string>] [-PlcProjectPath <string>]` |
+| `Get-TcOnlineScreenshot` | `CaptureOnlineView` | `-Path <string[]> [-View <string>] [-WatchIndex <int>] [-PouFile <string>] [-OutPath <string>] [-PlcProjectPath <string>]` |
 | `Get-TcPackageInfo` | `GetPackageInfo` | `[-PackageId <string[]>] [-NoAvailable] [-TimeoutSec <int>]` |
 | `Get-TcPlcState` | `GetPlcState` | - |
 | `Get-TcPouCode` | `GetPouCode` | `-PouName <string> [-PouPath <string>]` |

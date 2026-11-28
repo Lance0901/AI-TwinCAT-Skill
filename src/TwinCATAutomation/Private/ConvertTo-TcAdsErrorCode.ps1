@@ -553,4 +553,7 @@ function ConvertTo-TcAdsErrorCode {
 }
 # #232: Login / Logoff are checked by reading the login state back (Get-TcPlcLoginState)
 $script:TcErrorHints['LOGIN_FAILED'] = '登入沒有被證實(data.loggedIn = false:讀回沒登入;null:讀不到,data.loginStateError 說明原因)或 Login() 失敗。先 Get-TcSystemState 確認系統在 Run、Build-TcProject 完整成功;用了 -SilentFlag(Login 257)就拿掉它再 Enter-TcPlcOnline(SILENT 會跳過要問的步驟、不登入);IDE 有對話框先在 XAE 處理。見 docs/troubleshooting.md LOGIN_FAILED'
+$script:TcErrorHints['PLC_NOT_LOGGED_IN'] = 'Get-TcOnlineScreenshot(MCP CaptureOnlineView)只讀,不會自己登入:這個 PLC 沒登入(data.loggedIn = false)或讀不到登入狀態(null,data.loginStateError)。要拍 online 畫面就先請使用者確認可以登入,再 Enter-TcPlcOnline(MCP PlcLogin);沒有 Activate / Run 的 target 要先走 RunLifecycle。登入後重跑同一個 tool。見 docs/troubleshooting.md「PLC_NOT_LOGGED_IN」'
+$script:TcErrorHints['ONLINE_VIEW_FAILED'] = 'Watch / POU online 視窗打不開(data.error 是 DTE 的原因:指令名稱不存在、目前狀態不能執行、檔案不能開)。畫面沒拍、沒寫任何值。先 GetIdeModalDialog 確認 IDE 沒卡 dialog;View=Pou 檢查 PouFile 是這個 solution 的 .TcPOU。不要改用 GUI 手動點;把 data.error 回報。見 docs/troubleshooting.md「ONLINE_VIEW_FAILED」'
+$script:TcErrorHints['SCREENSHOT_FAILED'] = '沒有留下圖:IDE 主視窗沒有 handle、PrintWindow 失敗,或整張圖是空白(data.reason = no-window | capture-error | blank)。空白圖不算證據,檔案已刪。hidden IDE 或最小化的 IDE 可能畫不出內容:data.reason 回報給使用者,不要為了截圖把 IDE 切到前景。見 docs/troubleshooting.md「SCREENSHOT_FAILED」'
 $script:TcErrorHints['LOGOUT_FAILED'] = '登出沒有被證實(data.loggedIn = true:讀回仍在登入;null:讀不到,data.loginStateError 說明原因)或 Logoff() 丟例外。IDE 有對話框先在 XAE 處理,再重跑 Exit-TcPlcOnline;已登出時它會直接回 success(data.alreadyLoggedOut)。見 docs/troubleshooting.md LOGOUT_FAILED'
