@@ -359,6 +359,28 @@ foreach ($c in $xaeCases) {
     Check "#336 xae log row: $($c.Name)" ($got -eq $c.Want) "want $($c.Want), got $got"
 }
 
+# #336: project-setting warning on a .plcproj file (every clean build of the AxisInterface copy lists one; the compiler summary does not count it)
+$plcprojWarn = { Row 'Warning' 'The option "Minimize Id changes in TwinCAT files" is incompatible with visualization files.' 'AxisInterface.plcproj' 1 $null 'AxisInterface' }
+Reset-State
+Set-Scenario @() @((& $plcprojWarn), $realWarn) 0
+$r = Build-TcProject -WarningAction SilentlyContinue
+$d = $r.data
+Check "#336 build: the .plcproj project-setting warning is not counted (data.warnings 1 = the code warning), stays in warningItems, listed in projectSettingItems, not in codeWarnings" ($r.success -and $d.warnings -eq 1 -and @($d.warningItems).Count -eq 2 -and @($d.projectSettingItems).Count -eq 1 -and @($d.codeWarnings).Count -eq 1 -and $d.codeWarnings[0].code -eq 'C0373') (J @{ warnings = $d.warnings; items = @($d.warningItems).Count; ps = @($d.projectSettingItems).Count; code = @($d.codeWarnings).Count })
+$psCases = @(
+    @{ Name = '.plcproj file, no code: project setting'; Item = (& $plcprojWarn); Want = $true }
+    @{ Name = 'full path to a .plcproj, no code: project setting'; Item = (Row 'Warning' 'x' 'C:\p\AxisInterface.plcproj' 1); Want = $true }
+    @{ Name = '.plcproj with a compiler code: a code warning, counted'; Item = (Row 'Warning' 'x' 'AxisInterface.plcproj' 1 'C0373'); Want = $false }
+    @{ Name = '.TcPOU without code: a code warning, counted'; Item = (Row 'Warning' 'x' 'Main.TcPOU (Impl)' 4); Want = $false }
+    @{ Name = '.TcPOU with a code: counted'; Item = (Row 'Warning' 'x' 'Main.TcPOU (Impl)' 4 'C0371'); Want = $false }
+    @{ Name = '.tsproj file: not a PLC project setting, counted'; Item = (Row 'Warning' 'x' 'Demo.tsproj' 1); Want = $false }
+    @{ Name = 'no file (XAE log row): not a project setting'; Item = (& $warnXaeFailed); Want = $false }
+    @{ Name = 'file name only contains plcproj: counted'; Item = (Row 'Warning' 'x' 'plcproj.TcPOU' 3); Want = $false }
+)
+foreach ($c in $psCases) {
+    $got = & $mod { param($i) Test-TcProjectSettingWarningRow -Item $i } $c.Item
+    Check "#336 project-setting row: $($c.Name)" ($got -eq $c.Want) "want $($c.Want), got $got"
+}
+
 # --- Get-TcErrorListSummary directly: shape of runtimeMessages / ambiguousRows
 Set-Scenario (@(TcUnitRows) + (& $amb) + (& $c0046)) @() 0
 $els = & $mod { Get-TcErrorListSummary -SplitRuntimeLog -TimeoutSec 5 }

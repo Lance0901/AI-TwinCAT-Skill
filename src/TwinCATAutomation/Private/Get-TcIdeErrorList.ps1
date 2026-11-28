@@ -1159,6 +1159,24 @@ function Test-TcXaeBuildLogRow {
     return $true
 }
 
+# Project-setting warnings (#336): XAE lists settings problems of a PLC project as a Warning on the project file itself, e.g.
+# "AxisInterface.plcproj:1 The option "Minimize Id changes in TwinCAT files" is incompatible with visualization files." (實測 2026-11-29,
+# VS2022 4026, AxisInterface copy: every clean build lists it, the compiler's "Build complete -- 0 errors, 24 warnings" does not count it, the Error
+# List has 25). Condition: the row's file is a .plcproj file AND it has no compiler code. A warning with a compiler code (Cxxxx / SAxxxx) or on
+# any other file (.TcPOU, .TcDUT, .TcGVL, ...) is a code warning and is never taken for one.
+function Test-TcProjectSettingWarningRow {
+    <#
+    .SYNOPSIS
+        $true for a project-setting warning of the Error List: file name ends with .plcproj (a path or a "(Impl)" style suffix is fine) and
+        the row has no compiler code.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()][object]$Item)
+    if ($null -eq $Item) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Item.code)) { return $false }
+    return ([string]$Item.file).Trim() -match '\.plcproj$'
+}
+
 # Abandoned UIA scans (timed out; the STA thread may still be stuck inside UIA).
 # Invoke-TcUiaScan parks them here with BeginStop issued; Clear-TcUiaAbandonedScans
 # disposes the ones that have since stopped. $script:TcErrorListScanBusy stays $true
