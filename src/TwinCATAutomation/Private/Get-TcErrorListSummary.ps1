@@ -107,7 +107,11 @@
     if (-not [string]::IsNullOrWhiteSpace($BuildPaneText)) { $elArgs['BuildPaneText'] = $BuildPaneText }
     if ($RequireBuildSummary) { $elArgs['RequireBuildSummary'] = $true }
     if ($Source -ne 'COM') { $elArgs['Source'] = $Source }
-    $el = Get-TcBuildErrors @elArgs
+    # re #335: the Build pane stands in for an unreadable Error List only for a standalone GetBuildErrors (Get-TcBuildErrors reads this flag):
+    # the callers that decide success or compare rows keep their own fallbacks. A script flag, not a parameter: it is no part of the tool contract.
+    $script:TcBuildErrorsNoPaneFallback = $true
+    try { $el = Get-TcBuildErrors @elArgs }
+    finally { $script:TcBuildErrorsNoPaneFallback = $false }
     $rs = Get-TcErrorListReadState -Result $el
     $errorListNote = $null
     if ($rs.usable) {
