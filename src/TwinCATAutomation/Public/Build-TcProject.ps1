@@ -164,6 +164,13 @@
                              cannot be told apart, so it stays in errorItems / warningItems (fail closed) with a
                              'note' on the row
         data.warningItems    same shape as errorItems, the warnings of the Error List (@() when it could not be read)
+        data.xaeLogItems     the XAE build-result rows of earlier failed builds ("<time> | 'TwinCAT XAE': Project 'x' build for platform ... failed.", a Warning
+                             without file / line / code that the next good build does not remove, #336): still in warningItems, but not counted in
+                             data.warnings, so data.warnings matches the compiler's "Build complete -- N errors, M warnings" line
+        data.projectSettingItems  project-setting warnings: Warning rows on a .plcproj file without a compiler code (e.g. "The option 'Minimize Id changes
+                             in TwinCAT files' is incompatible with visualization files.", listed on every clean build of such a project, #336). Still in
+                             warningItems, not in codeWarnings and not counted in data.warnings. A warning with a compiler code, or on any other file, is
+                             a code warning and is counted
         data.codeWarnings    warningItems without the "Library Manager" items and without the
                              rows that have no file (XAE build-summary rows such as "Project
                              'plc' build ... failed" stay in the Error List as Warning)
@@ -786,6 +793,8 @@
             warningItems   = $warningItems
             codeWarnings   = $codeWarnings
             runtimeMessages = @($els.runtimeMessages)
+            xaeLogItems    = @($els.xaeLogItems)
+            projectSettingItems = @($els.projectSettingItems)
             # #275: always present (empty when none)
             loadErrorItems  = $loadErrorItems
             disabledLoadErrorItems = $disabledLoadErrorItems

@@ -25,6 +25,15 @@
 // before any flag is changed, and the restore puts the flags back anyway).
 // Rows read before a timeout stay in the result (Partial = true): never an empty list that hides what was read.
 //
+// #336 (measured 2026-11-29, VS2022 17 + XAE 4026, hidden IDE, 25 / 102 rows): 7 refilters (2.9-3.5 s) of 3.9-4.9 s per read. Every
+// isolated read first went to "all off" and waited for Count = 0, then to its own flags: two refilters per severity. The all-off step is
+// gone: a severity is reached from the previous isolated state directly (three refilters, the all-on count of the user's view is read
+// first). The lag proof moved from the all-off Count to the rows themselves: a read whose Count AND rows equal the previous isolated
+// list (a row has one severity, two non-empty severities never share a row) is a Count that has not followed the flags yet and is
+// polled again; a lag that stays hidden (empty lists) is caught by the sum check against the all-on count, which now retries the three
+// reads once before the caller sees severity-isolation-mismatch. 實測 the lag exists: one read in 21 returned Errors = 0 while 7 error
+// rows existed (the all-off Count = 0 itself was the stale value).
+//
 // Deadline (CODING_STANDARDS 1): maxMs is checked BETWEEN source calls (before every row, every poll). One call that
 // blocks inside the IDE (modal dialog) cannot be interrupted from here, the same limit as Invoke-TcComRetry; the
 // PowerShell caller (Read-TcErrorListCom) runs it inside Invoke-TcComRetry (modal-dialog watchdog, IDE_* classification)
@@ -52,6 +61,7 @@ namespace TcAutomation
         public int MaxMs = 7500;          // budget of the fixed work (flags, polls)
         public int CapMs = 0;             // hard cap incl. the per-row extension; 0 = MaxMs (no extension)
         public int PerRowMs = 15;         // budget added per row that is fetched (measured about 12 ms per row, 2026-11-23)
+        public int ReserveMs = 700;       // kept free at the end for the flag restore + its readback (#336: the restore ran after the deadline)
         public bool FetchWarnings = true; // false: warnings are only counted (the count still enters the isolation sum)
         public bool FetchMessages = true; // false: messages are only counted
         public bool ReadLevel = true;     // false: ErrorItem.ErrorLevel is not read (Level = 0); true for hosts with a level table
@@ -161,8 +171,15 @@ namespace TcAutomation
             readonly Stopwatch sw = Stopwatch.StartNew();
             long limit;
             readonly long cap;
-            public Budget(int maxMs, int capMs) { limit = maxMs; cap = Math.Max(maxMs, capMs); }
-            public bool Over { get { return sw.ElapsedMilliseconds > limit; } }
+            readonly long reserve;
+            // reserve: the restore of the flags (SetFlags + two readbacks + one settle) runs AFTER the work is over: the work stops
+            // that much before the limit, so the whole call ends on the limit and not up to a second after it (#336)
+            public Budget(int maxMs, int capMs, int reserveMs)
+            {
+                limit = maxMs; cap = Math.Max(maxMs, capMs);
+                reserve = Math.Max(0, Math.Min((long)reserveMs, (long)maxMs / 2));
+            }
+            public bool Over { get { return sw.ElapsedMilliseconds > limit - reserve; } }
             // rows that are fetched get time of their own, up to the hard cap (the fixed work stays on MaxMs)
             public void Extend(long ms) { limit = Math.Min(cap, limit + Math.Max(0L, ms)); }
             public int Limit { get { return (int)Math.Min((long)int.MaxValue, limit); } }
@@ -187,17 +204,6 @@ namespace TcAutomation
         static bool Same(bool[] a, bool[] b)
         {
             return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
-        }
-
-        // All three flags off, then wait until the list shows Count = 0: proof that the flag change reached the list.
-        static void ZeroBaseline(TimedSource s, int settleMs, Budget b)
-        {
-            SetFlags(s, false, false, false);
-            while (s.Count() != 0)
-            {
-                if (b.Over) throw new ReasonException("flags-not-effective");
-                s.Sleep(settleMs);
-            }
         }
 
         // Count settles a moment after the flags changed: poll until two reads, settleMs apart, agree.
@@ -228,19 +234,42 @@ namespace TcAutomation
             if (s.Count() != count) throw new ReasonException("count-changed");
         }
 
-        // Returns the stable count under the given flags; fetches the rows only when 'fetch' (otherwise they are only counted:
-        // the count still enters the isolation sum check).
-        static int ReadWithFlags(TimedSource s, bool e, bool w, bool m, bool fetch, List<ErrorListComRow> into, ErrorListComOptions o, Budget b)
+        static bool SameRows(List<ErrorListComRow> a, List<ErrorListComRow> b)
         {
-            ZeroBaseline(s, o.SettleMs, b);
+            if (a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+                if (a[i].Description != b[i].Description || a[i].FileName != b[i].FileName || a[i].Line != b[i].Line || a[i].Project != b[i].Project) return false;
+            return true;
+        }
+
+        // Returns the stable count under the given flags; fetches the rows only when 'fetch' (otherwise they are only counted:
+        // the count still enters the isolation sum check). 'previous' = the rows of the isolated read before this one (null for
+        // the first): a non-empty list equal to it is the previous severity's Count that has not followed the flags yet.
+        // A count that is not fetched gets no row proof (the sum check is its proof).
+        static int ReadWithFlags(TimedSource s, bool e, bool w, bool m, bool fetch, List<ErrorListComRow> into, List<ErrorListComRow> previous, int previousCount, ErrorListComOptions o, Budget b)
+        {
             SetFlags(s, e, w, m);
+            int laggedPolls = 0;
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 int c = StableCount(s, o.SettleMs, b);
-                if (!fetch) return c;
+                if (!fetch)
+                {
+                    // not fetched: a Count equal to the previous non-empty one is polled again, a few times
+                    if (previous != null && c > 0 && c == previousCount && laggedPolls < 3) { laggedPolls++; s.Sleep(o.SettleMs); attempt--; continue; }
+                    return c;
+                }
                 into.Clear();
-                try { ReadRows(s, c, into, o, b); return c; }
-                catch (ReasonException ex) { if (ex.Reason != "count-changed") throw; }
+                try { ReadRows(s, c, into, o, b); }
+                catch (ReasonException ex) { if (ex.Reason != "count-changed") throw; continue; }
+                if (previous != null && c > 0 && c == previous.Count && SameRows(into, previous))
+                {
+                    if (laggedPolls++ >= 3) throw new ReasonException("flags-not-effective");
+                    s.Sleep(o.SettleMs);
+                    attempt--;
+                    continue;
+                }
+                return c;
             }
             throw new ReasonException("count-unstable");
         }
@@ -265,7 +294,7 @@ namespace TcAutomation
             bool createAttempted = false;
             var s = new TimedSource(source);
             var sw = Stopwatch.StartNew();
-            var budget = new Budget(o.MaxMs, o.CapMs);
+            var budget = new Budget(o.MaxMs, o.CapMs, o.ReserveMs);
             try
             {
                 string caption;
@@ -293,21 +322,27 @@ namespace TcAutomation
                 res.FlagsRead = true;
                 res.FlagsRestored = true;   // until the first change
 
-                // all three on already (the default view): the all-on count is read now, before any change, and the final all-on
-                // step is left out (the restore sets the same flags). Otherwise it is read at the end as before.
+                // The all-on count of the user's view is the reference of the sum check. Already all on (the default view): read
+                // now, before any change; otherwise the flags are set all on first.
                 bool allOnBefore = res.FlagsBefore[0] && res.FlagsBefore[1] && res.FlagsBefore[2];
-                if (allOnBefore) res.AllCount = StableCount(s, o.SettleMs, budget);
+                if (!allOnBefore) { res.FlagsChanged = true; SetFlags(s, true, true, true); }
+                res.AllCount = StableCount(s, o.SettleMs, budget);
 
                 res.FlagsChanged = true;
-                res.ErrorCount = ReadWithFlags(s, true, false, false, true, res.Errors, o, budget);
-                res.ErrorsComplete = true;
-                res.WarningCount = ReadWithFlags(s, false, true, false, o.FetchWarnings, res.Warnings, o, budget);
-                res.WarningsComplete = true;
-                res.MessageCount = ReadWithFlags(s, false, false, true, o.FetchMessages, res.Messages, o, budget);
-                res.MessagesComplete = true;
-                // no all-off step here: the sum of the three isolated counts must equal this count (checked by the caller)
-                if (!allOnBefore)
+                // three isolated reads, one severity each, no all-off step between them (#336). When the three counts do not add up
+                // to the all-on count (a Count that lagged, or a row that arrived during the read) the reads are repeated once
+                // from a fresh all-on count; a second mismatch is left to the caller (severity-isolation-mismatch).
+                for (int pass = 0; pass < 2; pass++)
                 {
+                    res.Errors.Clear(); res.Warnings.Clear(); res.Messages.Clear();
+                    res.ErrorsComplete = false; res.WarningsComplete = false; res.MessagesComplete = false;
+                    res.ErrorCount = ReadWithFlags(s, true, false, false, true, res.Errors, null, -1, o, budget);
+                    res.ErrorsComplete = true;
+                    res.WarningCount = ReadWithFlags(s, false, true, false, o.FetchWarnings, res.Warnings, res.Errors, res.ErrorCount, o, budget);
+                    res.WarningsComplete = true;
+                    res.MessageCount = ReadWithFlags(s, false, false, true, o.FetchMessages, res.Messages, o.FetchWarnings ? res.Warnings : null, res.WarningCount, o, budget);
+                    res.MessagesComplete = true;
+                    if (res.ErrorCount + res.WarningCount + res.MessageCount == res.AllCount || pass == 1) break;
                     SetFlags(s, true, true, true);
                     res.AllCount = StableCount(s, o.SettleMs, budget);
                 }

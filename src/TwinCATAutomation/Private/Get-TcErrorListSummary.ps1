@@ -165,6 +165,21 @@
         $warningItems = @(& $splitRuntime $warningItems)
     }
 
+    # Rows that are not compiler warnings (#336) stay in warningItems (the Error List as it is, #66) but do not count in warningCount, which has
+    # to match the "Build complete -- N errors, M warnings" line of the build: the XAE build-result rows of earlier failed builds
+    # (xaeLogItems) and the project-setting warnings on a .plcproj file (projectSettingItems, Test-TcProjectSettingWarningRow)
+    $xaeLogItems = @()
+    $projectSettingItems = @()
+    foreach ($w in @($warningItems)) {
+        if (Test-TcXaeBuildLogRow $w) { $xaeLogItems += $w }
+        elseif (Test-TcProjectSettingWarningRow $w) { $projectSettingItems += $w }
+    }
+    # Get-TcBuildErrors (COM) already leaves them out of counts.warnings (#336); only a count taken from the rows (no counts.warnings: UIA
+    # without a button total, or the fallback) still has them in
+    $countsHadThem = ($rs.usable -and $null -ne $el.data.counts.warnings -and $null -ne $el.data.PSObject.Properties['projectSettingItems'])
+    $notCounted = $xaeLogItems.Count + $projectSettingItems.Count
+    if ($notCounted -gt 0 -and $null -ne $warningCount -and -not $countsHadThem) { $warningCount = [Math]::Max(0, [int]$warningCount - $notCounted) }
+
     # Category per item (#23): "Library Manager" rows are missing / unresolved libraries, not PLC
     # code errors; they stay listed after a successful build and never fail it on their own.
     foreach ($item in $errorItems) {
@@ -186,7 +201,7 @@
     }
     # Warnings: also drop rows without a file (the XAE build-summary row "... build for platform ...
     # failed" is listed as a Warning without project/file/line and survives the next successful build).
-    $codeWarnings = @($warningItems | Where-Object { -not (Test-TcLibraryManagerItem $_) -and -not [string]::IsNullOrWhiteSpace([string]$_.file) })
+    $codeWarnings = @($warningItems | Where-Object { -not (Test-TcLibraryManagerItem $_) -and -not [string]::IsNullOrWhiteSpace([string]$_.file) -and -not (Test-TcProjectSettingWarningRow $_) })
 
     $scanWarning = $null
     if ($null -ne $el.data -and $null -ne $el.data.PSObject.Properties['scanCleanupWarning']) { $scanWarning = [string]$el.data.scanCleanupWarning }
@@ -222,6 +237,8 @@
         warningsIncomplete = [bool]($rs.incomplete -and $rs.errorsComplete -and $rs.warningsIncomplete)
         errorListNote      = $errorListNote
         runtimeMessages    = @($runtimeMessages)
+        xaeLogItems        = @($xaeLogItems)
+        projectSettingItems = @($projectSettingItems)
         ambiguousRows      = @($ambiguousRows)
         loadErrorItems     = $loadErrorItems
         staticAnalysisItems = $staticAnalysisItems

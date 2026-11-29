@@ -1136,6 +1136,47 @@ function Get-TcRuntimeLogKind {
     return 'runtime'
 }
 
+# XAE's own build-result row (#336): after a FAILED build the Error List keeps "<timestamp> | 'TwinCAT XAE': Project '<plc>' build for platform
+# '<platform>' failed." as a Warning with no file and no line, and the next successful build does not remove it (實測 2026-11-29, VS2022 4026,
+# AxisInterface copy: broken Main -> fixed Main, the fixed build said "Build complete -- 0 errors, 24 warnings", the Error List had 26). It is
+# a log row of the earlier build, not a compiler warning, so it does not count in data.warnings of a build; it is listed in data.xaeLogItems.
+$script:TcXaeBuildLogPrefixPattern = "^\s*(?:[^'|\d]{0,40}\d[^'|]{0,60}\s\|\s+)?'TwinCAT XAE'\s*:"
+
+function Test-TcXaeBuildLogRow {
+    <#
+    .SYNOPSIS
+        $true for the XAE build-result log row of an Error List item: the description starts with "'TwinCAT XAE':" (after the optional
+        timestamp) and the row has no file, no line and no compiler code. Any of those makes it a build row (kept, fail closed).
+    #>
+    [CmdletBinding()]
+    param([AllowNull()][object]$Item)
+    if ($null -eq $Item) { return $false }
+    if (([string]$Item.description) -notmatch $script:TcXaeBuildLogPrefixPattern) { return $false }
+    $n = 0
+    if ([int]::TryParse(([string]$Item.line).Trim(), [ref]$n) -and $n -gt 0) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Item.file)) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Item.code)) { return $false }
+    return $true
+}
+
+# Project-setting warnings (#336): XAE lists settings problems of a PLC project as a Warning on the project file itself, e.g.
+# "AxisInterface.plcproj:1 The option "Minimize Id changes in TwinCAT files" is incompatible with visualization files." (實測 2026-11-29,
+# VS2022 4026, AxisInterface copy: every clean build lists it, the compiler's "Build complete -- 0 errors, 24 warnings" does not count it, the Error
+# List has 25). Condition: the row's file is a .plcproj file AND it has no compiler code. A warning with a compiler code (Cxxxx / SAxxxx) or on
+# any other file (.TcPOU, .TcDUT, .TcGVL, ...) is a code warning and is never taken for one.
+function Test-TcProjectSettingWarningRow {
+    <#
+    .SYNOPSIS
+        $true for a project-setting warning of the Error List: file name ends with .plcproj (a path or a "(Impl)" style suffix is fine) and
+        the row has no compiler code.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()][object]$Item)
+    if ($null -eq $Item) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Item.code)) { return $false }
+    return ([string]$Item.file).Trim() -match '\.plcproj$'
+}
+
 # Abandoned UIA scans (timed out; the STA thread may still be stuck inside UIA).
 # Invoke-TcUiaScan parks them here with BeginStop issued; Clear-TcUiaAbandonedScans
 # disposes the ones that have since stopped. $script:TcErrorListScanBusy stays $true

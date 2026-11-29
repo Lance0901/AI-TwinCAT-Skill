@@ -183,14 +183,14 @@ try {
 
     Reset-Fake
     $st.Exists = $false
-    $st.NeverZero = $true
+    $st.Lag = 100000
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 300, $null)
     Check 'K3d created window gets the same defences: flags never reach the list -> flags-not-effective, flags back, hidden again' (-not $r.Ok -and $r.Reason -eq 'flags-not-effective' -and $r.Created -and $r.HiddenRestored -and $r.FlagsRestored -and $st.HideCalls -eq 1) (J @{ reason = $r.Reason; created = $r.Created; hidden = $r.HiddenRestored })
 
     Reset-Fake
-    $st.NeverZero = $true
+    $st.Lag = 100000
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 300, $null)
-    Check 'K4 all-off never shows Count 0 (the flags do not reach the list): flags-not-effective, buttons back' (-not $r.Ok -and $r.Reason -eq 'flags-not-effective' -and $r.FlagsRestored -and $st.Flags[0] -and $st.Flags[2]) (J @{ reason = $r.Reason; flags = $st.Flags })
+    Check 'K4 the list never follows the flags (#336: no all-off step any more, the second severity shows the first one rows again): flags-not-effective, buttons back' (-not $r.Ok -and $r.Reason -eq 'flags-not-effective' -and $r.FlagsRestored -and $st.Flags[0] -and $st.Flags[2]) (J @{ reason = $r.Reason; flags = $st.Flags })
 
     Reset-Fake
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, [bool[]]@($false, $true, $false))
@@ -199,25 +199,34 @@ try {
     # --- N: speed, partial, restore proof (PR #332 real-machine report items 2 / 5) ---
     Reset-Fake
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
-    Check 'N1 flags are written only when they differ: a normal read of (T,F,T) needs 10 writes (the first version wrote about 27)' ($r.Ok -and $st.SetCalls -eq 10) "sets=$($st.SetCalls)"
+    Check 'N1 flags are written only when they differ: a normal read of (T,F,T) needs 8 writes (the first version wrote about 27, the all-off steps 10)' ($r.Ok -and $st.SetCalls -eq 8) "sets=$($st.SetCalls)"
     Check 'N1 the restore is read back: FlagsAfter equals FlagsBefore, FlagsMatchBefore, no note' ($r.FlagsRestored -and $r.FlagsMatchBefore -and $r.FlagsAfter[0] -and -not $r.FlagsAfter[1] -and $r.FlagsAfter[2] -and [string]::IsNullOrEmpty($r.RestoreNote)) (J @{ after = $r.FlagsAfter; note = $r.RestoreNote })
     Check 'N1 counts: errors 2 / warnings 1 / messages 1, all complete, not partial' ($r.ErrorCount -eq 2 -and $r.WarningCount -eq 1 -and $r.MessageCount -eq 1 -and $r.ErrorsComplete -and $r.WarningsComplete -and $r.MessagesComplete -and -not $r.Partial) (J @{ e = $r.ErrorCount; w = $r.WarningCount; m = $r.MessageCount })
-    Check 'N2 the timing text names every kind of call (flagSets / counts / rows / sleeps)' ($r.Timing -match 'flagSets=10 ' -and $r.Timing -match 'counts=\d+' -and $r.Timing -match 'rows=4 ' -and $r.Timing -match 'sleeps=\d+') $r.Timing
+    Check 'N2 the timing text names every kind of call (flagSets / counts / rows / sleeps)' ($r.Timing -match 'flagSets=8 ' -and $r.Timing -match 'counts=\d+' -and $r.Timing -match 'rows=4 ' -and $r.Timing -match 'sleeps=\d+') $r.Timing
     # PR #332 round 3 item 4 (measured 2026-11-28: the time is the refilter after each flag write, paid by the first Count): no Count
     # before the rows, and with all three buttons on the all-on count is read first and the final all-on step is left out
-    Check 'N7 (T,F,T): 14 Count calls (was 17: 3 per fetched severity less one, the final all-on step stays), refilters counted' ($r.Timing -match 'counts=14 ' -and $r.Timing -match 'refilters=\d+ refilterMs=\d+') $r.Timing
+    Check 'N7 (T,F,T): 11 Count calls and 4 refilters (all-on + 3 isolated reads, #336: no all-off baseline, was 14 / 7)' ($r.Timing -match 'counts=11 ' -and $r.Timing -match 'refilters=4 ') $r.Timing
     Reset-Fake -Flags @($true, $true, $true)
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
     Check 'N7 user has all three on: same rows and all-on count 4 (read before any flag change), buttons back to T,T,T' ($r.Ok -and (Descs $r.Errors) -eq 'e1,e2' -and (Descs $r.Warnings) -eq 'w1' -and (Descs $r.Messages) -eq 'm1' -and $r.AllCount -eq 4 -and $st.Flags[0] -and $st.Flags[1] -and $st.Flags[2] -and $r.FlagsRestored) (J @{ all = $r.AllCount; flags = $st.Flags; t = $r.Timing })
-    Check 'N7 all on: 6 refilters (3 all-off baselines + 3 isolated reads, no final all-on refilter), first Count is not a refilter' ($r.Timing -match 'refilters=6 ' -and $r.Timing -match 'counts=14 ') $r.Timing
+    Check 'N7 all on: 3 refilters (the 3 isolated reads only, #336), the first Count is not a refilter' ($r.Timing -match 'refilters=3 ' -and $r.Timing -match 'counts=11 ') $r.Timing
     Reset-Fake -Flags @($true, $true, $true) -Lag 1
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
     Check 'N7 all on with a Count that lags one read behind each flag change: still no swapped rows, all-on count 4' ($r.Ok -and (Descs $r.Errors) -eq 'e1,e2' -and (Descs $r.Warnings) -eq 'w1' -and (Descs $r.Messages) -eq 'm1' -and $r.AllCount -eq 4) ("e=$(Descs $r.Errors) w=$(Descs $r.Warnings) m=$(Descs $r.Messages) all=$($r.AllCount) $($r.Reason)")
 
     Reset-Fake
-    $st.IgnoreWritesAfter = 9
+    $st.IgnoreWritesAfter = 7
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
-    Check 'N3 the IDE ignores the restore writes (no error thrown): FlagsRestored = $false from the readback, FlagsAfter shows what the buttons say, a note names before / after' ($r.Ok -and -not $r.FlagsRestored -and -not $r.FlagsMatchBefore -and $r.FlagsAfter[1] -and $r.RestoreNote -match 'before the read = True/False/True' -and $r.RestoreNote -match 'after the restore = True/True/True') (J @{ restored = $r.FlagsRestored; after = $r.FlagsAfter; note = $r.RestoreNote })
+    Check 'N3 the IDE ignores the restore writes (no error thrown): FlagsRestored = $false from the readback, FlagsAfter shows what the buttons say, a note names before / after' ($r.Ok -and -not $r.FlagsRestored -and -not $r.FlagsMatchBefore -and -not $r.FlagsAfter[0] -and $r.FlagsAfter[2] -and $r.RestoreNote -match 'before the read = True/False/True' -and $r.RestoreNote -match 'after the restore = False/False/True') (J @{ restored = $r.FlagsRestored; after = $r.FlagsAfter; note = $r.RestoreNote })
+
+    # --- #336: three refilters, a lag that stays hidden, the deadline ---
+    Reset-Fake -Flags @($true, $true, $true) -Lag 2
+    $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
+    $sum = $r.ErrorCount + $r.WarningCount + $r.MessageCount
+    Check 'T1 a Count that stays one poll behind (Lag 2: two equal stale reads pass the stable check): never rows of the wrong severity reported as consistent' ((-not $r.Ok) -or $sum -ne $r.AllCount -or ((Descs $r.Errors) -eq 'e1,e2' -and (Descs $r.Warnings) -eq 'w1' -and (Descs $r.Messages) -eq 'm1')) ("ok=$($r.Ok) reason=$($r.Reason) sum=$sum all=$($r.AllCount) e=$(Descs $r.Errors) w=$(Descs $r.Warnings) m=$(Descs $r.Messages)")
+    Reset-Fake -Flags @($true, $true, $true) -Lag 1
+    $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
+    Check 'T2 Lag 1 on the (T,T,T) view: sum equals the all-on count, no second pass needed (3 refilters)' ($r.Ok -and ($r.ErrorCount + $r.WarningCount + $r.MessageCount) -eq $r.AllCount -and $r.Timing -match 'refilters=3 ') $r.Timing
 
     Reset-Fake
     $o = New-Object TcAutomation.ErrorListComOptions
@@ -252,6 +261,16 @@ try {
     $o.SettleMs = 1; $o.MaxMs = 80; $o.CapMs = 120; $o.PerRowMs = 15
     $r = [TcAutomation.ErrorListComReader]::Read($null, $o, $null)
     Check 'N6 the cap is hard: 120 ms is not enough for 240 ms of rows -> timeout, partial, budget never above the cap' (-not $r.Ok -and $r.Reason -eq 'timeout' -and $r.Partial -and $r.BudgetMs -le 120) (J @{ reason = $r.Reason; budget = $r.BudgetMs; rows = $r.Errors.Count })
+    Reset-Slow
+    $o = New-Object TcAutomation.ErrorListComOptions
+    $o.SettleMs = 1; $o.MaxMs = 100
+    $r = [TcAutomation.ErrorListComReader]::Read($null, $o, $null)
+    Check 'T3 the deadline: a read that runs out of time stops at MaxMs, the restore included (reserve), not MaxMs + restore' (-not $r.Ok -and $r.Reason -eq 'timeout' -and $r.FlagsRestored -and $r.Ms -le 160) "ms=$($r.Ms) reason=$($r.Reason)"
+    Reset-Slow
+    $o = New-Object TcAutomation.ErrorListComOptions
+    $o.SettleMs = 1; $o.MaxMs = 100; $o.ReserveMs = 0
+    $r = [TcAutomation.ErrorListComReader]::Read($null, $o, $null)
+    Check 'T3 ReserveMs = 0 keeps the old limit (the work may use all of MaxMs)' (-not $r.Ok -and $r.Reason -eq 'timeout' -and $r.Ms -ge 95) "ms=$($r.Ms)"
 
     # --- L: Read-TcErrorListCom with the real Invoke-TcComRetry ---
     & $mod { $script:TcDte = [PSCustomObject]@{ Version = '17.0' }; $script:TcIdeProcessId = $null; $script:TcComRetryDelayMs = 0; $script:TcErrorListComSettleMs = 1; $script:TcComCallDeadline = $null }

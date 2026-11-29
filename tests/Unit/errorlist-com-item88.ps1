@@ -290,6 +290,18 @@ try {
     }
     function ViaCom([hashtable]$p = @{}) { & $mod { param($h) Get-TcErrorListViaCom @h } $p }
 
+    # #336: counts.warnings of a COM read leaves out the .plcproj project-setting warning and the XAE build-result row (same as Build-TcProject data.warnings)
+    Set-Com @{ allCount = 5
+        errors = @(); warnings = @((Row 2 'unused w' 'C:\p\FB.TcPOU@M (Impl)' 46), (Row 2 'The option "Minimize Id changes in TwinCAT files" is incompatible with visualization files.' 'AxisInterface.plcproj' 1),
+            (Row 2 "11/6/2026 9:12:34 AM 453 ms | 'TwinCAT XAE': Project 'x' build for platform 'TwinCAT OS (x64)' failed." '' 0), (Row 2 'warn in plcproj cl' 'AxisInterface.plcproj' 1)); messages = @((Row 2 'm' '' 0)) }
+    $global:PaneRead = [PSCustomObject]@{ status = 'read'; text = "Build complete -- 0 errors, 1 warnings`n========== Build: 1 succeeded, 0 failed, 0 up-to-date, 0 skipped ==========" }
+    $r = ViaCom @{ IncludeMessages = $true; BuildPaneText = $global:PaneRead.text }
+    Check 'F336 counts.warnings 4 rows - 2 plcproj rows - 1 XAE row = 1 (the compiler warning); data.warnings keeps all 4; projectSettingItems 2, xaeLogItems 1' ($r.accepted -and $r.data.counts.warnings -eq 1 -and @($r.data.warnings).Count -eq 4 -and @($r.data.projectSettingItems).Count -eq 2 -and @($r.data.xaeLogItems).Count -eq 1) (J @{ acc = $r.accepted; reason = $r.reason; counts = $r.data.counts; w = @($r.data.warnings).Count; ps = @($r.data.projectSettingItems).Count; xae = @($r.data.xaeLogItems).Count })
+    Set-Com @{ allCount = 5; errors = @(); warnings = @(); warningCount = 4; messages = @((Row 2 'm' '' 0)) }   # the real reader fetches no warning rows when they are not asked for
+    $r = ViaCom @{ IncludeWarnings = $false; BuildPaneText = $global:PaneRead.text }
+    Check 'F336 warnings not fetched (IncludeWarnings false): the rows cannot be told, counts.warnings stays the Error List count, the two fields are empty' ($r.accepted -and $r.data.counts.warnings -eq 4 -and @($r.data.projectSettingItems).Count -eq 0 -and @($r.data.xaeLogItems).Count -eq 0) (J $r.data.counts)
+    $global:PaneRead = [PSCustomObject]@{ status = 'unreadable'; text = '' }
+
     # F1 4026: ErrorLevel is 2 everywhere -> flags decide, no level table
     Set-Com @{ allCount = 4
         errors = @((Row 2 "Identifier 'a' not defined"), (Row 2 "Identifier 'b' not defined" 'C:\p\FB.TcPOU@M (Impl)' 46))
@@ -530,6 +542,13 @@ try {
         errors = @((Row 2 'e1'), (Row 2 'e2')); warnings = @() }
     $r = Get-TcBuildErrors -TimeoutSec 30
     Check 'G14 default: COM timeout -> ERRORLIST_UNAVAILABLE, the 2 rows read are kept (partial / truncated), hint says TimeoutSec, no UIA scan' (-not $r.success -and $r.error.code -eq 'ERRORLIST_UNAVAILABLE' -and $r.data.partial -eq $true -and @($r.data.errors).Count -eq 2 -and $r.error.hint -match 'TimeoutSec' -and $global:UiaCalls -eq 0) (J $r)
+    # #336: a read that stopped early keeps rows WITH their compiler codes (the codes came from the pane after the read, so the partial rows had code = null)
+    $global:PaneRead = [PSCustomObject]@{ status = 'read'; text = "Main.TcPOU(209) : error: C0046: Identifier 'a' not defined`nFB.TcPOU@M(210) : warning: C0371: unused w" }
+    Set-Com @{ ok = $false; reason = 'timeout'; errorsComplete = $false; warningsComplete = $false; messagesComplete = $false; errorCount = -1; warningCount = -1; messageCount = -1
+        errors = @((Row 2 "Identifier 'a' not defined")); warnings = @((Row 2 'unused w' 'C:\p\FB.TcPOU@M (Impl)' 46)) }
+    $r = Get-TcBuildErrors -TimeoutSec 30
+    Check 'G17 #336 timeout: the partial error and warning rows carry the compiler codes of the build pane (C0046 / C0371), not null' (-not $r.success -and $r.data.partial -eq $true -and $r.data.errors[0].code -eq 'C0046' -and $r.data.warnings[0].code -eq 'C0371') (J $r.data)
+    $global:PaneRead = [PSCustomObject]@{ status = 'unreadable'; text = '' }
     Set-Com @{ allCount = 2; errors = @((Row 2 'e')); warnings = @((Row 2 'w')) }
     $r = Get-TcBuildErrors -TimeoutSec 7
     Check 'G15 default: the COM read gets the whole TimeoutSec (7 s -> MaxMs = CapMs = 7000; Source Auto would give 1750 / 4200)' ($r.success -and $global:ReadArgs.MaxMs -le 7000 -and $global:ReadArgs.MaxMs -gt 6000 -and $global:ReadArgs.CapMs -le 7000 -and $global:ReadArgs.CapMs -gt 6000) (J $global:ReadArgs)
