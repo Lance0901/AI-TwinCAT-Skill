@@ -124,6 +124,41 @@ actions:
         description: "The TwinCAT .sln (relative paths are resolved from the current directory)."
         required: true
 
+  - name: CaptureOnlineView
+    description: "Read-only evidence tool (#333): with the PLC logged in, opens Watch 1..4 (View=Watch, WatchIndex) or the online view of a POU (View=Pou, PouFile) and saves a PNG of the IDE window to OutPath, with the value of every Path variable as text read right after the shot. View=Watch only photographs a Watch window (PLC.PLCWatch<n>) that already has its content: DTE cannot add a variable to it and TcAuto never types into it (SendKeys / UIA would take the foreground), so data.variablesInView=false and the variables are only in data.values; to see variables in the picture use View=Pou or the text values. Never writes a value, forces, changes the PLC state or logs in; the IDE is not brought to the foreground (PrintWindow into a bitmap), a hidden IDE works. Refusals, each before the view is touched: NOT_CONNECTED, IDE_MODAL_DIALOG / MODAL_SCAN_INCOMPLETE (GetIdeModalDialog), PLC_NOT_LOGGED_IN (data.loggedIn false | null; do PlcLogin yourself, only if the user wants it), SYMBOL_NOT_FOUND (data.failed[]), PLC_PROJECT_NOT_FOUND / PLC_PROJECT_AMBIGUOUS. Then ONLINE_VIEW_FAILED (the view could not be opened) or SCREENSHOT_FAILED (no window, capture error, blank image: nothing is left on disk). Success: data.imagePath, width, height, command, values[] {path, value, type, readAt}, valuesReadAfterShot=true (a fast-changing variable can differ from the picture), foregroundTouched=false."
+    parameters:
+      Path:
+        type: array
+        items:
+          type: string
+        description: "Array of PLC symbol paths to show and read, e.g. [\"MAIN.fbCylinder.eState\"]. Always an array. Every path must be readable (ADS) before anything is opened."
+        required: true
+      View:
+        type: string
+        enum: ["Watch", "Pou"]
+        description: "Watch (default) or Pou. Watch opens Watch 1..4 (-WatchIndex), Pou opens the file -PouFile (its online values show when logged in)."
+        required: false
+        default: "Watch"
+      WatchIndex:
+        type: integer
+        minimum: 1
+        maximum: 4
+        description: "Which Watch window, 1..4. Default 1."
+        required: false
+        default: 1
+      PouFile:
+        type: string
+        description: "View=Pou only: absolute path of the .TcPOU file to open (its online values show when logged in)."
+        required: false
+      OutPath:
+        type: string
+        description: "PNG file to write: absolute, ends in .png, folder exists, file must not exist. Default %TEMP%\\TcAuto\\screenshots\\online-<yyyyMMdd-HHmmss>.png."
+        required: false
+      PlcProjectPath:
+        type: string
+        description: "PLC name, node path or project path; optional with one PLC project (several: PLC_PROJECT_AMBIGUOUS)."
+        required: false
+
   - name: LintProject
     description: "Read-only and offline semantic lint of a TwinCAT PLC project ON DISK: reads the .plcproj, every file its <Compile> items list, the .tsproj and the .sln; needs no IDE, no ADS, writes nothing. Checks project integrity broken by editing files outside XAE (PROJECT-*), ST parsing (LINT-PARSE-*) and machine behaviour Build does not catch (SCAN-TEMPFB-001, PROJECT-TASK-001 / 002, SCAN-LOOP-001, SCAN-FOR-001, SCAN-ARR-001, SAFETY-ARR-001, SAFETY-DIV-001). Use it after changing .TcPOU / .plcproj / .tsproj files directly: LintProject -> only when it passes ResetSolution -> BuildProject; and after WritePouCode + BuildProject. PlcProjectPath = path of the .plcproj file; or SolutionPath with PlcProjectPath = the PLC name (several PLCs without a name: PLC_PROJECT_AMBIGUOUS, data.plcProjects). Scope=Object checks only ObjectPaths: run Scope=All before ResetSolution / BuildProject. passed=true does NOT mean the program is correct: read data.coverage and data.unresolved with it. requiresDisposition=true -> fix each data.unresolved[] or suppress it with a reason; list every data.newSuppressions[] and data.newOverrides[] to the user, no EnableConfig before that. Never delete Compile items, reuse GUIDs or weaken the lint profile to get a pass. data: verdict (pass / fail / incomplete), passed, diagnostics[], unresolved[], requiresDisposition, summary, coverage, profile, baseline, source, engine. Errors, each with error.hint: LINT_FAILED, LINT_PARSE_FAILED (BuildProject decides), LINT_INCOMPLETE, LINT_INPUT_INVALID, PLC_PROJECT_AMBIGUOUS, PLC_PROJECT_NOT_FOUND, LINT_PROFILE_INVALID, LINT_BASELINE_INVALID, LINT_ENGINE_ERROR, LINT_ENGINE_UNAVAILABLE. Details mcp-server/guide/change-code.md."
     parameters:

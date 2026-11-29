@@ -38,6 +38,7 @@ $operationMap = @{
     'GetIdeModalDialog' = 'Get-TcIdeModalDialog'
     'GetAutomationVersion' = 'Get-TcAutomationVersion'
     'GetProjectVersion' = 'Get-TcProjectVersion'
+    'CaptureOnlineView' = 'Get-TcOnlineScreenshot'
     'LintProject'     = 'Invoke-TcLintProject'
     'LintCandidate'   = 'Invoke-TcLintCandidate'
     'GetPackageInfo'  = 'Get-TcPackageInfo'

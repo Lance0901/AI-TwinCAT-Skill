@@ -1,0 +1,162 @@
+﻿# Unit: Get-TcOnlineScreenshot (#333, MCP CaptureOnlineView), no IDE / runtime needed: every seam
+# (connection, modal scan, PLC list, login state, ADS read, DTE view, window capture) is replaced inside the module scope.
+#   A  parameter checks (INVALID_PARAMS) before anything else
+#   B  refusals in order: NOT_CONNECTED, IDE_MODAL_DIALOG, MODAL_SCAN_INCOMPLETE, PLC_NOT_LOGGED_IN (false / unknown),
+#      SYMBOL_NOT_FOUND (single / several) - none of them opens a view or writes a file
+#   C  ONLINE_VIEW_FAILED, SCREENSHOT_FAILED (no window / capture error / blank: no file left)
+#   D  success shape, read-only: no write / login / state call is ever made
+#   powershell.exe -NoProfile -File tests/Unit/online-screenshot-333.ps1
+# Exit code = number of failed checks.
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'lib\UnitIsolation.ps1') -Caller $PSCommandPath -CallerArgs $PSBoundParameters; if ($null -ne $TcUnitChildExit) { exit $TcUnitChildExit }   # #118
+Import-Module (Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\TwinCATAutomation.psm1') -Force -WarningAction SilentlyContinue
+$mod = Get-Module TwinCATAutomation
+$fail = 0
+function Check([string]$Name, [bool]$Ok, [string]$Detail) {
+    if ($Detail.Length -gt 400) { $Detail = $Detail.Substring(0, 400) }
+    "{0} {1} {2}" -f $(if ($Ok) { 'PASS' } else { 'FAIL' }), $Name, $Detail
+    if (-not $Ok) { $script:fail++ }
+}
+$tmp = Join-Path $env:TEMP ("tcauto-unit-333-{0}" -f [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+$global:Calls = New-Object System.Collections.ArrayList
+$global:Cfg = @{}
+
+# --- seams -------------------------------------------------------------------------------------
+& $mod {
+    $script:TcIdeConnected = $true
+    $script:TcIdeProcessId = 4242
+    $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 12345 } }
+    function script:Assert-TcConnection { if (-not $global:Cfg.connected) { throw 'Not connected to TwinCAT IDE. Call Connect-TcIde first.' } }
+    function script:Get-TcSysManager { [PSCustomObject]@{ } }
+    function script:Find-TcIdeModalDialog { [CmdletBinding()] param() $null = $global:Calls.Add('scan'); $global:Cfg.dialog }
+    function script:Get-TcPlcProjectList { param($SysManager) , @([PSCustomObject]@{ name = 'Plc1'; nodePath = 'TIPC^Plc1'; projectPath = 'TIPC^Plc1^Plc1 Project'; adsPort = 851 }) }
+    function script:Resolve-TcPlcProjectPath { param($SysManager, [switch]$RequireSingle) 'TIPC^Plc1^Plc1 Project' }
+    function script:Get-TcPlcLoginState { param($SysManager, $Plc) $null = $global:Calls.Add('loginstate'); [PSCustomObject]@{ plc = 'Plc1'; loggedIn = $global:Cfg.loggedIn; source = 'IsLoggedIn'; error = $global:Cfg.loginErr } }
+    function script:Read-TcVariable { param([string[]]$Path) $null = $global:Calls.Add('read'); & $global:Cfg.read $Path }
+    function script:Open-TcOnlineView { param($Dte, $View, $WatchIndex, $PouFile) $null = $global:Calls.Add("open:$View"); & $global:Cfg.open }
+    function script:Save-TcWindowImage { param([long]$Hwnd, [string]$Path) $null = $global:Calls.Add("capture:$Hwnd"); & $global:Cfg.capture $Path }
+    # read-only guard: none of these may ever be called
+    foreach ($n in 'Write-TcVariable', 'Enter-TcPlcOnline', 'Exit-TcPlcOnline', 'Set-TcPlcState', 'Set-TcSystemState', 'Enable-TcConfig') {
+        Set-Item -Path "function:script:$n" -Value ([scriptblock]::Create("`$null = `$global:Calls.Add('FORBIDDEN:$n'); throw 'forbidden call $n'"))
+    }
+}
+function Reset-Cfg {
+    $global:Calls.Clear()
+    $global:Cfg = @{
+        connected = $true; dialog = $null; loggedIn = $true; loginErr = $null
+        read = { param($p)
+            $d = @($p | ForEach-Object { [PSCustomObject]@{ path = $_; value = 7; type = 'INT'; reconnected = $false } })
+            if (@($p).Count -eq 1) { [PSCustomObject]@{ success = $true; data = $d[0] } } else { [PSCustomObject]@{ success = $true; data = $d } } }
+        open = { [PSCustomObject]@{ opened = $true; command = 'Debug.Watch.Watch1'; error = $null } }
+        capture = { param($path) [System.IO.File]::WriteAllBytes($path, [byte[]](1, 2, 3)); [PSCustomObject]@{ width = 800; height = 600; sampledColors = 6; blank = $false } }
+    }
+}
+function Out([string]$n) { Join-Path $tmp $n }
+
+# --- A parameter checks ------------------------------------------------------------------------
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path @(' ')
+Check 'A1 empty path -> INVALID_PARAMS' ($r.success -eq $false -and $r.error.code -eq 'INVALID_PARAMS') "$($r.error.code)"
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou
+Check 'A2 Pou without PouFile -> INVALID_PARAMS' ($r.error.code -eq 'INVALID_PARAMS' -and $r.error.message -match 'PouFile') "$($r.error.message)"
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile (Out 'nofile.TcPOU')
+Check 'A3 Pou file missing -> INVALID_PARAMS' ($r.error.code -eq 'INVALID_PARAMS') "$($r.error.code)"
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'x.jpg')
+Check 'A4 OutPath not .png -> INVALID_PARAMS' ($r.error.code -eq 'INVALID_PARAMS') "$($r.error.code)"
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath 'rel.png'
+Check 'A5 OutPath relative -> INVALID_PARAMS' ($r.error.code -eq 'INVALID_PARAMS') "$($r.error.code)"
+Set-Content -LiteralPath (Out 'exists.png') -Value 'x'
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'exists.png')
+Check 'A6 OutPath exists -> INVALID_PARAMS, file untouched' ($r.error.code -eq 'INVALID_PARAMS' -and (Get-Content -LiteralPath (Out 'exists.png')) -eq 'x') "$($r.error.code)"
+$threw = $false
+try { $null = Get-TcOnlineScreenshot -Path 'MAIN.a' -WatchIndex 5 } catch { $threw = $true }
+Check 'A7 WatchIndex 5 rejected by ValidateRange' $threw ''
+
+# --- B refusals --------------------------------------------------------------------------------
+Reset-Cfg; $global:Cfg.connected = $false
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'b1.png')
+Check 'B1 not connected -> NOT_CONNECTED + hint' ($r.error.code -eq 'NOT_CONNECTED' -and $r.error.hint -match 'Connect-TcIde') "$($r.error.code) $($r.error.hint)"
+
+Reset-Cfg; $global:Cfg.dialog = @{ Title = 'Microsoft Visual Studio'; Text = 'Something happened'; Kind = 'unknown'; Buttons = @() }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'b2.png')
+Check 'B2 modal dialog -> IDE_MODAL_DIALOG' ($r.error.code -eq 'IDE_MODAL_DIALOG') "$($r.error.code)"
+Check 'B2 nothing read / opened / captured' (-not ($global:Calls -match '^(read|open|capture)') -and -not (Test-Path (Out 'b2.png'))) ($global:Calls -join ',')
+
+Reset-Cfg; $global:Cfg.dialog = @{ ScanIncomplete = $true; Reason = 'timeout'; ProcessId = 4242; TimeoutSec = 5; ElapsedMs = 5000; PrepareMs = 0; Message = 'scan timed out' }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'b3.png')
+Check 'B3 scan unfinished -> MODAL_SCAN_INCOMPLETE (unknown is not "no dialog")' ($r.error.code -eq 'MODAL_SCAN_INCOMPLETE') "$($r.error.code)"
+Check 'B3 nothing opened' (-not ($global:Calls -match '^(read|open|capture)')) ($global:Calls -join ',')
+
+Reset-Cfg; $global:Cfg.loggedIn = $false
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'b4.png')
+Check 'B4 not logged in -> PLC_NOT_LOGGED_IN, loggedIn false' ($r.error.code -eq 'PLC_NOT_LOGGED_IN' -and $r.data.loggedIn -eq $false) "$($r.error.code)"
+Check 'B4 hint names PlcLogin and says it never logs in' ($r.error.hint -match 'PlcLogin' -and $r.error.hint -match '不會自己登入') "$($r.error.hint)"
+Check 'B4 no read, no open, no capture, no file, no forbidden call' (-not ($global:Calls -match '^(read|open|capture|FORBIDDEN)') -and -not (Test-Path (Out 'b4.png'))) ($global:Calls -join ',')
+
+Reset-Cfg; $global:Cfg.loggedIn = $null; $global:Cfg.loginErr = 'IsLoggedIn: not readable'
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'b5.png')
+Check 'B5 login state unknown -> PLC_NOT_LOGGED_IN (fail closed), loggedIn null' ($r.error.code -eq 'PLC_NOT_LOGGED_IN' -and $null -eq $r.data.loggedIn -and $r.data.loginStateError -match 'not readable') "$($r.error.code)"
+
+Reset-Cfg
+$global:Cfg.read = { param($p) [PSCustomObject]@{ success = $false; error = [PSCustomObject]@{ code = 'SYMBOL_NOT_FOUND'; message = 'no such symbol'; hint = 'h' } } }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.nope' -OutPath (Out 'b6.png')
+Check 'B6 single missing variable -> SYMBOL_NOT_FOUND + data.failed' ($r.error.code -eq 'SYMBOL_NOT_FOUND' -and @($r.data.failed).Count -eq 1 -and $r.data.failed[0].path -eq 'MAIN.nope') "$($r.error.code) $($r.data | ConvertTo-Json -Compress -Depth 4)"
+Check 'B6 nothing opened / captured' (-not ($global:Calls -match '^(open|capture)') -and -not (Test-Path (Out 'b6.png'))) ($global:Calls -join ',')
+
+Reset-Cfg
+$global:Cfg.read = { param($p) [PSCustomObject]@{ success = $false; error = [PSCustomObject]@{ code = 'PARTIAL_READ_FAILED'; message = 'm' }; data = @(
+    [PSCustomObject]@{ path = 'MAIN.a'; value = 1; type = 'INT' }, [PSCustomObject]@{ path = 'MAIN.nope'; error = 'no'; code = 'SYMBOL_NOT_FOUND'; hint = 'h' }) } }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a', 'MAIN.nope' -OutPath (Out 'b7.png')
+Check 'B7 one of two missing -> SYMBOL_NOT_FOUND, only the missing one in data.failed' ($r.error.code -eq 'SYMBOL_NOT_FOUND' -and @($r.data.failed).Count -eq 1 -and $r.data.failed[0].path -eq 'MAIN.nope' -and $r.error.message -match '1 of 2') "$($r.error.message)"
+Check 'B7 nothing opened' (-not ($global:Calls -match '^(open|capture)')) ($global:Calls -join ',')
+
+# --- C view / capture failures -----------------------------------------------------------------
+Reset-Cfg; $global:Cfg.open = { [PSCustomObject]@{ opened = $false; command = $null; error = 'Debug.Watch.Watch1 : command not available' } }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'c1.png')
+Check 'C1 view not opened -> ONLINE_VIEW_FAILED + reason' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and $r.data.error -match 'not available') "$($r.error.code)"
+Check 'C1 no capture, no file' (-not ($global:Calls -match '^capture') -and -not (Test-Path (Out 'c1.png'))) ($global:Calls -join ',')
+
+Reset-Cfg; & $mod { $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 0 } }; $script:TcIdeProcessId = 99999999 }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'c2.png')
+Check 'C2 no window handle -> SCREENSHOT_FAILED reason no-window' ($r.error.code -eq 'SCREENSHOT_FAILED' -and $r.data.reason -eq 'no-window') "$($r.error.code) $($r.data.reason)"
+& $mod { $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 12345 } }; $script:TcIdeProcessId = 4242 }
+
+Reset-Cfg; $global:Cfg.capture = { param($path) Set-Content -LiteralPath $path -Value 'partial'; throw 'PrintWindow returned false' }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'c3.png')
+Check 'C3 capture throws -> SCREENSHOT_FAILED capture-error, partial file removed' ($r.error.code -eq 'SCREENSHOT_FAILED' -and $r.data.reason -eq 'capture-error' -and -not (Test-Path (Out 'c3.png'))) "$($r.data.reason)"
+
+Reset-Cfg; $global:Cfg.capture = { param($path) [System.IO.File]::WriteAllBytes($path, [byte[]](0)); [PSCustomObject]@{ width = 800; height = 600; sampledColors = 1; blank = $true } }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'c4.png')
+Check 'C4 blank image -> SCREENSHOT_FAILED blank, file removed' ($r.error.code -eq 'SCREENSHOT_FAILED' -and $r.data.reason -eq 'blank' -and -not (Test-Path (Out 'c4.png'))) "$($r.data.reason)"
+
+# --- D success ---------------------------------------------------------------------------------
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a', 'MAIN.b' -WatchIndex 2 -OutPath (Out 'd1.png')
+Check 'D1 success' ($r.success -eq $true) ($r | ConvertTo-Json -Compress -Depth 5)
+Check 'D1 image on disk, path returned' ((Test-Path (Out 'd1.png')) -and $r.data.imagePath -eq (Out 'd1.png') -and $r.data.width -eq 800) ''
+Check 'D1 values as text for every variable, read after the shot' (@($r.data.values).Count -eq 2 -and $r.data.values[0].path -eq 'MAIN.a' -and $r.data.values[1].value -eq 7 -and $r.data.valuesReadAfterShot -eq $true -and $r.data.values[0].readAt) ''
+Check 'D1 order: scan, loginstate, read, open, capture, read' (($global:Calls -join ',') -eq 'scan,loginstate,read,open:Watch,capture:12345,read') ($global:Calls -join ',')
+Check 'D1 foregroundTouched false, loggedIn true, watchIndex 2' ($r.data.foregroundTouched -eq $false -and $r.data.loggedIn -eq $true -and $r.data.watchIndex -eq 2 -and $r.data.view -eq 'Watch') ''
+Check 'D1 read-only: no forbidden call' (-not ($global:Calls -match 'FORBIDDEN')) ($global:Calls -join ',')
+
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a'
+Check 'D2 default OutPath under %TEMP%\TcAuto\screenshots, .png' ($r.success -eq $true -and $r.data.imagePath -like "$([System.IO.Path]::GetTempPath())TcAuto\screenshots\online-*.png") "$($r.data.imagePath)"
+if ($r.success) { Remove-Item -LiteralPath $r.data.imagePath -Force -ErrorAction SilentlyContinue }
+
+Reset-Cfg
+$pou = Out 'MAIN.TcPOU'; Set-Content -LiteralPath $pou -Value '<x/>'
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $pou -OutPath (Out 'd3.png')
+Check 'D3 Pou view: opened as Pou, watchIndex null' ($r.success -eq $true -and ($global:Calls -contains 'open:Pou') -and $null -eq $r.data.watchIndex) ($global:Calls -join ',')
+
+# --- E exports and source guard ----------------------------------------------------------------
+Check 'E1 cmdlet exported' ($null -ne (Get-Command -Module TwinCATAutomation -Name Get-TcOnlineScreenshot -ErrorAction SilentlyContinue)) ''
+Check 'E2 private helpers not exported' ($null -eq (Get-Command -Module TwinCATAutomation -Name Open-TcOnlineView -ErrorAction SilentlyContinue)) ''
+$cmdText = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\Public\Get-TcOnlineScreenshot.ps1')) + (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\Private\OnlineScreenshot.ps1'))
+$cmdText = [regex]::Replace($cmdText, '(?s)<#.*?#>', ''); $cmdText = [regex]::Replace($cmdText, '(?m)^\s*#.*$', '')
+Check 'E3 source has no write / login / force / foreground API' ($cmdText -notmatch '(?i)Write-TcVariable|WriteSymbol|Enter-TcPlcOnline|\.Login\(|SetForegroundWindow|ShowWindow|BringWindowToTop|Activate\(\)|SendKeys') ''
+
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+"failed: $fail"
+exit $fail

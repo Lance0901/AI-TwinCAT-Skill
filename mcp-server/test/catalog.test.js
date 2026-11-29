@@ -119,6 +119,24 @@ describe('tools.json (generated catalog)', () => {
     assert.equal(validateParams(t, {}).ok, false, 'SolutionPath is required');
   });
 
+  // #333: CaptureOnlineView is a read-only evidence tool: Path is the only required parameter, View / WatchIndex are closed sets,
+  // and the description names every refusal code.
+  test('CaptureOnlineView is read-only and lists its refusal codes', () => {
+    const t = catalog.get('CaptureOnlineView');
+    assert.ok(t, 'CaptureOnlineView is in the catalog');
+    assert.equal(t.cmdlet, 'Get-TcOnlineScreenshot');
+    assert.deepEqual(t.annotations, { readOnlyHint: true });
+    assert.deepEqual(t.inputSchema.required, ['Path']);
+    for (const w of ['PLC_NOT_LOGGED_IN', 'SYMBOL_NOT_FOUND', 'IDE_MODAL_DIALOG', 'SCREENSHOT_FAILED', 'ONLINE_VIEW_FAILED', 'never writes']) {
+      assert.ok(t.description.toLowerCase().includes(w.toLowerCase()), `CaptureOnlineView description lacks ${w}`);
+    }
+    assert.equal(validateParams(t, { Path: ['MAIN.nCounter'] }).ok, true);
+    assert.equal(validateParams(t, { Path: ['MAIN.nCounter'], View: 'Pou', PouFile: 'C:/x/MAIN.TcPOU' }).ok, true);
+    assert.equal(validateParams(t, { Path: ['MAIN.nCounter'], WatchIndex: 5 }).ok, false, 'WatchIndex 1..4');
+    assert.equal(validateParams(t, { Path: ['MAIN.nCounter'], View: 'Other' }).ok, false, 'View is Watch | Pou');
+    assert.equal(validateParams(t, {}).ok, false, 'Path is required');
+  });
+
   // #252: LintProject only reads project files on disk (no IDE / ADS): read-only, nothing required
   // (PlcProjectPath or SolutionPath, checked by the cmdlet), Scope / FailOn are closed sets, and the
   // description states what passed=true covers.

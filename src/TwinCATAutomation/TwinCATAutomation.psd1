@@ -14,6 +14,7 @@
         'Get-TcIdeModalDialog',
         'Get-TcAutomationVersion',
         'Get-TcProjectVersion',
+        'Get-TcOnlineScreenshot',
         'Get-TcPackageInfo',
         'Install-TcPackage',
         # Project Management
