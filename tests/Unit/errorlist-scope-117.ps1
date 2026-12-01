@@ -390,12 +390,12 @@ try {
     Check 'F4 errors unstable, last read matches the total -> ERRORLIST_INCOMPLETE, summary blocks (codeVerified null)' (-not $r.success -and $mr.Count -eq 1 -and $mr[0].unstable -and $s.errorListError -eq 'ERRORLIST_INCOMPLETE') (J $r.data.missingRows)
 
     # --- D: #107 Error List budget ---
-    $budget = & $mod { $script:TcBuildErrorListTimeoutSec }
+    $budget = & $mod { [Math]::Min($script:TcBuildErrorListTimeoutSec, $script:TcBuildErrorListReadTimeoutSec) }   # re #345: Build reads with 60 s once the list stands still
     $root = Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\Public'
     $bad = @()
     foreach ($f in @('Build-TcProject.ps1', 'Test-TcPlcProject.ps1')) {
         $txt = [IO.File]::ReadAllText((Join-Path $root $f))
-        if ($txt -match '\{\s*8\s*\}' -or $txt -notmatch 'Get-TcErrorListSummary\s+-TimeoutSec\s+\$script:TcBuildErrorListTimeoutSec') { $bad += $f }
+        if ($txt -match '\{\s*8\s*\}' -or $txt -notmatch 'Get-TcErrorListSummary\s+-TimeoutSec\s+\$script:TcBuildError(ListTimeoutSec|ListReadTimeoutSec)') { $bad += $f }
     }
     # #194: the Enable-TcConfig diagnostics live in the shared Private/Get-TcRuntimeFailureDiagnostics.ps1
     $ecTxt = [IO.File]::ReadAllText((Join-Path $root 'Enable-TcConfig.ps1')) + [IO.File]::ReadAllText((Join-Path $root '..\Private\Get-TcRuntimeFailureDiagnostics.ps1'))
