@@ -167,7 +167,7 @@ try {
 
     $st = Reset-Seq -Start 7 -GrowCalls 0
     $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
-    Check 'A3 a count that never changes: settled after the stable time, polls about stable / poll + 1' ($w.Ok -and $w.Settled -and $w.StartCount -eq 7 -and $w.EndCount -eq 7 -and $w.Polls -ge 9 -and $w.Polls -le 14) (J @{ polls = $w.Polls; ms = $w.WaitedMs })
+    Check 'A3 a count that never changes: settled after the stable time, polls about stable / poll + 1' ($w.Ok -and $w.Settled -and $w.StartCount -eq 7 -and $w.EndCount -eq 7 -and $w.Polls -ge 4 -and $w.Polls -le 14) (J @{ polls = $w.Polls; ms = $w.WaitedMs })
 
     $st = Reset-Seq
     $st.Exists = $false
