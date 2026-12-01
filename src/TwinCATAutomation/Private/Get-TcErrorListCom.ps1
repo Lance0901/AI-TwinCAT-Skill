@@ -1008,7 +1008,7 @@ function Wait-TcErrorListSettled {
     .SYNOPSIS
         Waits until the row count of the Error List of the connected IDE has not changed for StableMs (a Count read every PollMs, no
         flag is written, no window is touched). Returns { ok; skipped; settled; reason; error; startCount; endCount; polls; waitedMs;
-        counts; newRows }. newRows (only when it never settled): the first rows after the first Count as { category; description; file; line },
+        counts; flagsBefore { errors; warnings; messages } (the buttons of the counted view: a severity that is switched off is not seen by the wait); newRows }. newRows (only when it never settled): the first rows after the first Count as { category; description; file; line },
         category 'runtime' (log row "'<source>' (<n>): ...") / 'ambiguous' / 'build'.
         Never throws: ok = $false (COM error, helper not compiled) is not a reason to stop, the read after it reports its own failure.
         Mocked in unit tests.
@@ -1024,8 +1024,8 @@ function Wait-TcErrorListSettled {
     if ($StableMs -le 0) { $StableMs = [int]$script:TcErrorListSettleStableMs }
     if ($MaxWaitMs -le 0) { $MaxWaitMs = [int]$script:TcErrorListSettleMaxMs }
     if ($SampleRows -lt 0) { $SampleRows = [int]$script:TcErrorListSettleSampleRows }
-    $fail = { param([string]$Why, [string]$Err) [PSCustomObject]@{ ok = $false; skipped = $false; settled = $true; reason = $Why; error = $Err; startCount = $null; endCount = $null; polls = 0; waitedMs = 0; counts = ''; newRows = @() } }
-    if ($null -eq $script:TcDte) { return [PSCustomObject]@{ ok = $true; skipped = $true; settled = $true; reason = 'no-dte'; error = ''; startCount = $null; endCount = $null; polls = 0; waitedMs = 0; counts = ''; newRows = @() } }
+    $fail = { param([string]$Why, [string]$Err) [PSCustomObject]@{ ok = $false; skipped = $false; settled = $true; reason = $Why; error = $Err; startCount = $null; endCount = $null; polls = 0; waitedMs = 0; counts = ''; flagsBefore = $null; newRows = @() } }
+    if ($null -eq $script:TcDte) { return [PSCustomObject]@{ ok = $true; skipped = $true; settled = $true; reason = 'no-dte'; error = ''; startCount = $null; endCount = $null; polls = 0; waitedMs = 0; counts = ''; flagsBefore = $null; newRows = @() } }
     $idePid = 0
     if ($null -ne $script:TcIdeProcessId) { try { $idePid = [int]$script:TcIdeProcessId } catch { $idePid = 0 } }
     $ts = Initialize-TcErrorListComTypes -IdeProcessId $idePid
@@ -1053,5 +1053,7 @@ function Wait-TcErrorListSettled {
         ok = [bool]$r.Ok; skipped = [bool]$r.Skipped; settled = [bool]$r.Settled; reason = [string]$r.Reason; error = [string]$r.Error
         startCount = [int]$r.StartCount; endCount = [int]$r.EndCount; polls = [int]$r.Polls
         waitedMs = [Math]::Round([double]$r.WaitedMs, 0); counts = [string]$r.Counts; newRows = $rows.ToArray()
+        # Errors / Warnings / Messages buttons of the view that was counted ($null when they could not be read)
+        flagsBefore = $(if ($r.FlagsRead) { [PSCustomObject]@{ errors = [bool]$r.FlagsBefore[0]; warnings = [bool]$r.FlagsBefore[1]; messages = [bool]$r.FlagsBefore[2] } } else { $null })
     }
 }

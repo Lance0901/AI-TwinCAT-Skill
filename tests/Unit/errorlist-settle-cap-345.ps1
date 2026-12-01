@@ -168,6 +168,9 @@ try {
     $st = Reset-Seq -Start 7 -GrowCalls 0
     $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
     Check 'A3 a count that never changes: settled after the stable time, polls about stable / poll + 1' ($w.Ok -and $w.Settled -and $w.StartCount -eq 7 -and $w.EndCount -eq 7 -and $w.Polls -ge 4 -and $w.Polls -le 14) (J @{ polls = $w.Polls; ms = $w.WaitedMs })
+    $st = Reset-Seq -Start 7 -GrowCalls 0
+    $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
+    Check 'A3b the buttons of the counted view are reported (read only): Errors / Warnings / Messages all on in the fake' ($w.FlagsRead -and $w.FlagsBefore[0] -and $w.FlagsBefore[1] -and $w.FlagsBefore[2]) (J $w.FlagsBefore)
 
     $st = Reset-Seq
     $st.Exists = $false
@@ -314,7 +317,7 @@ try {
         $script:TcSolutionPath = $s
         $script:TcIdeConnected = $true
         $script:UtErrors = @(); $script:UtWarnings = @(); $script:UtLastBuildInfo = 0; $script:UtRowCap = $null
-        $script:UtSettle = $null; $script:UtSeen = $null; $script:UtBuildErrorsCalls = 0
+        $script:UtSettle = $null; $script:UtSeen = $null; $script:UtBuildErrorsCalls = 0; $script:UtFail = $null
         function script:Assert-TcConnection { }
         function script:Get-TcSysManager { [PSCustomObject]@{ Mock = $true } }
         function script:Find-TcIdeModalDialog { $null }
@@ -333,6 +336,10 @@ try {
             param([switch]$IncludeWarnings, [int]$TimeoutSec = 30, [switch]$ExpectErrors, [switch]$ZeroErrorsKnown, [string]$BuildPaneText, [switch]$RequireBuildSummary, [ValidateSet("Auto", "UIA")][string]$Source)
             $script:UtBuildErrorsCalls++
             $script:UtSeen = @{ TimeoutSec = $TimeoutSec; Cap = $script:TcBuildErrorsRowCap }
+            if ($null -ne $script:UtFail) {
+                return New-TcResult -Success $false -ErrorMessage "ERRORLIST_UNAVAILABLE: unit ($($script:UtFail.reason))" -ErrorCode 'ERRORLIST_UNAVAILABLE' `
+                    -Data ([PSCustomObject]@{ source = 'ErrorList(COM)'; comReason = $script:UtFail.reason; uiaFallback = 'off'; comRead = $script:UtFail.comRead })
+            }
             $e = @($script:UtErrors | ForEach-Object { $_.PSObject.Copy() })
             $w = @($script:UtWarnings | ForEach-Object { $_.PSObject.Copy() })
             $cap = $script:UtRowCap
@@ -355,7 +362,7 @@ try {
         $script:TcDte = [PSCustomObject]@{ Solution = [PSCustomObject]@{ SolutionBuild = $sb }; ToolWindows = $null }
     } $sln
     function Set-Scenario($Errors, $Warnings, $LastBuildInfo, $RowCap = $null, $Settle = $null) {
-        & $mod { param($e, $w, $l, $c, $s) $script:UtErrors = @($e); $script:UtWarnings = @($w); $script:UtLastBuildInfo = $l; $script:UtRowCap = $c; $script:UtSettle = $s; $script:UtSeen = $null; $script:UtBuildErrorsCalls = 0; $script:UtWaitCalls = 0
+        & $mod { param($e, $w, $l, $c, $s) $script:UtErrors = @($e); $script:UtWarnings = @($w); $script:UtLastBuildInfo = $l; $script:UtRowCap = $c; $script:UtSettle = $s; $script:UtSeen = $null; $script:UtBuildErrorsCalls = 0; $script:UtWaitCalls = 0; $script:UtFail = $null
             $script:TcBuildRequiredLocal = @{}
             Remove-Item -Path (Join-Path $env:TCAUTO_STATE_DIR 'build-required.json*') -Force -ErrorAction SilentlyContinue } $Errors $Warnings $LastBuildInfo $RowCap $Settle
     }
@@ -376,6 +383,29 @@ try {
     Check 'E1 data: startCount 40, endCount 213, newRows with category and text, waitedSec 30' ($d.startCount -eq 40 -and $d.endCount -eq 213 -and @($d.newRows).Count -eq 2 -and $d.newRows[0].category -eq 'runtime' -and $d.newRows[0].text -match 'cycle 41' -and $d.newRows[1].category -eq 'build' -and $d.waitedSec -eq 30) (J $d)
     Check 'E1 the Error List was not read (Get-TcBuildErrors not called), BUILD_REQUIRED recorded' ((Get-Calls) -eq 0 -and $null -ne $d.buildRequired) "calls=$(Get-Calls) $($d.buildRequired)"
     Check 'E1 the hint: PLC / target keeps writing log, stop it (PlcLogout or Config), run BuildProject again' ($r.error.hint -match 'log' -and $r.error.hint -match 'Exit-TcPlcOnline|PlcLogout' -and $r.error.hint -match 'Build-TcProject|BuildProject') $r.error.hint
+
+    # E1b (real machine 2b, 3 Hz log): the list stood still (settled), then grew while it was read: the row read gave up with count-unstable.
+    # That is the same cause as a list that never settles: ERRORLIST_NOT_SETTLED, not "Error List unreadable" with a CODE_NOT_VERIFIED success.
+    $unstableRead = [PSCustomObject]@{ reason = 'count-unstable'; stage = 'warnings'; readMs = 17941.7; budgetMs = 59447; timing = 'flagSets=6 counts=15 countMs=6445 refilters=3 refilterMs=1816 rows=725 rowMs=7808 sleeps=7 sleepMs=700'
+        expected = [PSCustomObject]@{ all = 221; errors = 7; warnings = $null; messages = $null }; rowsRead = 257 }
+    $settledAt202 = [PSCustomObject]@{ ok = $true; skipped = $false; settled = $true; reason = ''; error = ''; startCount = 189; endCount = 202; polls = 8; waitedMs = 12275; counts = '189,191,193,196,198,200,202'
+        flagsBefore = [PSCustomObject]@{ errors = $true; warnings = $true; messages = $false }; newRows = @() }
+    Set-Scenario @() @() 0 $null $settledAt202
+    & $mod { param($f) $script:UtFail = $f } ([PSCustomObject]@{ reason = 'com-read-failed:count-unstable'; comRead = $unstableRead })
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    $d = $r.data
+    Check 'E1b settled, then count-unstable while reading: ERRORLIST_NOT_SETTLED, success false (not a success with CODE_NOT_VERIFIED)' (-not $r.success -and $r.error.code -eq 'ERRORLIST_NOT_SETTLED') (J @{ ok = $r.success; code = $r.error.code })
+    Check 'E1b completeBuild false, codeVerified null (present), startCount 189 (the wait), endCount 221 (all rows at the read)' ($d.completeBuild -eq $false -and $null -ne $d.PSObject.Properties['codeVerified'] -and $null -eq $d.codeVerified -and $d.startCount -eq 189 -and $d.endCount -eq 221) (J @{ cb = $d.completeBuild; s = $d.startCount; e = $d.endCount })
+    Check 'E1b data.errorListComRead has stage and timing, the fallback reason is named, the wait carries flagsBefore, BUILD_REQUIRED recorded' ($d.errorListComRead.stage -eq 'warnings' -and $d.errorListComRead.timing -match 'rowMs=7808' -and $d.errorListFallbackReason -eq 'com-read-failed:count-unstable' -and $d.errorListSettle.flagsBefore.messages -eq $false -and $null -ne $d.buildRequired) (J $d.errorListSettle)
+    Set-Scenario @() @() 0 $null $settledAt202
+    & $mod { param($f) $script:UtFail = $f } ([PSCustomObject]@{ reason = 'com-read-failed:count-changed'; comRead = $unstableRead })
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E1b count-changed gives the same answer' (-not $r.success -and $r.error.code -eq 'ERRORLIST_NOT_SETTLED') (J @{ code = $r.error.code })
+    # other read failures keep master's behaviour: the build is decided by LastBuildInfo, CODE_NOT_VERIFIED, completeBuild false
+    Set-Scenario @() @() 0 $null $settledAt202
+    & $mod { param($f) $script:UtFail = $f } ([PSCustomObject]@{ reason = 'com-read-failed:timeout'; comRead = $unstableRead })
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E1c a timeout (not count-*) stays as before: success, errorListError ERRORLIST_UNAVAILABLE, CODE_NOT_VERIFIED, completeBuild false' ($r.success -and $r.data.completeBuild -eq $false -and $r.data.errorListError -eq 'ERRORLIST_UNAVAILABLE' -and @($r.data.warningCodes) -contains 'CODE_NOT_VERIFIED' -and $r.data.errorListComRead.stage -eq 'warnings') (J @{ ok = $r.success; code = $r.error.code; cb = $r.data.completeBuild })
 
     # E2: settled -> the read gets the 60 s limit and the 500 row cap; clean list -> success as before
     Set-Scenario @() @() 0

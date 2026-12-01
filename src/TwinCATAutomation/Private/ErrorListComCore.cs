@@ -125,6 +125,8 @@ namespace TcAutomation
         public int Polls;
         public double WaitedMs;
         public string Caption;
+        public bool[] FlagsBefore = new bool[3];   // ShowErrors / ShowWarnings / ShowMessages of the user's view while it was counted (read only, never written)
+        public bool FlagsRead;
         public string Counts;        // the distinct counts seen, in order (at most 40)
         public List<ErrorListComRow> NewRows = new List<ErrorListComRow>();   // not settled: the first rows after StartCount (at most SampleRows)
     }
@@ -324,6 +326,13 @@ namespace TcAutomation
                 string caption;
                 if (!source.Open(out caption)) { r.Ok = true; r.Skipped = true; r.Settled = true; r.Reason = "no-window"; return r; }
                 r.Caption = caption;
+                // the Count below is the count of the user's view: which severities that view shows decides what the wait can see
+                try
+                {
+                    r.FlagsBefore[0] = source.GetFlag(0); r.FlagsBefore[1] = source.GetFlag(1); r.FlagsBefore[2] = source.GetFlag(2);
+                    r.FlagsRead = true;
+                }
+                catch (COMException) { }
                 int last = source.Count();
                 r.StartCount = last; r.EndCount = last; r.Polls = 1;
                 hist.Add(last);

@@ -642,7 +642,7 @@
                 endCount       = [int]$settle.endCount
                 newRows        = @($settle.newRows | ForEach-Object { [PSCustomObject]@{ category = $_.category; text = $_.description } })
                 waitedSec      = $waitedSec
-                errorListSettle = [PSCustomObject]@{ settled = $false; polls = $settle.polls; counts = $settle.counts; stableMs = [int]$script:TcErrorListSettleStableMs; maxWaitMs = [int]$script:TcErrorListSettleMaxMs }
+                errorListSettle = [PSCustomObject]@{ settled = $false; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore; stableMs = [int]$script:TcErrorListSettleStableMs; maxWaitMs = [int]$script:TcErrorListSettleMaxMs }
             }
             & $recordUnverified 'ERRORLIST_NOT_SETTLED' $nsData
             $newText = @($nsData.newRows | Select-Object -First 3 | ForEach-Object { "[$($_.category)] $($_.text)" }) -join ' | '
@@ -655,6 +655,30 @@
         $autoShowRestore = Restore-TcBuildAutoShow -Dte $script:TcDte -State $autoShow
         $autoShowChanged = @(if ($null -ne $autoShow) { @($autoShow.changed) })
         $autoShow = $null
+        # re #345 (real machine 2b, 3 Hz log): the list stood still for 5 s, then grew again while it was read -> the row read gave up with
+        # count-unstable / count-changed. Same cause as a list that never settles, so the same answer (not "Error List unreadable").
+        if ($null -ne $els.errorListError -and [string]$els.errorListFallbackReason -match '^com-read-failed:count-(unstable|changed)') {
+            $nsAll = $null
+            if ($null -ne $els.comRead -and $null -ne $els.comRead.PSObject.Properties['expected'] -and $null -ne $els.comRead.expected) { $nsAll = $els.comRead.expected.all }
+            $nsStart = if ($settle.ok -and -not $settle.skipped) { $settle.startCount } else { $null }
+            $nsEnd = if ($null -ne $nsAll) { [int]$nsAll } elseif ($settle.ok -and -not $settle.skipped) { $settle.endCount } else { $null }
+            $nsData = [PSCustomObject]@{
+                buildSucceeded = $null
+                completeBuild  = $false
+                codeVerified   = $null
+                failedProjects = $failedProjects
+                buildSec       = $buildSec
+                startCount     = $nsStart
+                endCount       = $nsEnd
+                newRows        = @()
+                errorListFallbackReason = [string]$els.errorListFallbackReason
+                errorListSettle = [PSCustomObject]@{ settled = [bool]$settle.settled; skipped = [bool]$settle.skipped; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore }
+            }
+            if ($null -ne $els.comRead) { $nsData | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
+            & $recordUnverified 'ERRORLIST_NOT_SETTLED' $nsData
+            return New-TcResult -Success $false -ErrorCode 'ERRORLIST_NOT_SETTLED' -Hint (Get-TcErrorHint -Code 'ERRORLIST_NOT_SETTLED') -Data $nsData `
+                -ErrorMessage "ERRORLIST_NOT_SETTLED: the build is over, the Error List stood still for a while but kept getting rows while it was read ($([string]$els.errorListFallbackReason); $nsStart -> $nsEnd rows), so it was not read and the PLC code is not verified (codeVerified = null, completeBuild = false)."
+        }
         $errorItems = $els.errorItems
         $warningItems = $els.warningItems
         $errorCount = $els.errorCount
@@ -869,7 +893,7 @@
             if ($els.warningsTruncated) { $data | Add-Member -NotePropertyName 'warningItemsTruncated' -NotePropertyValue $true }
             if ($els.errorsTruncated) { $data | Add-Member -NotePropertyName 'errorItemsTruncated' -NotePropertyValue $true }
         }
-        if (-not $settle.skipped) { $data | Add-Member -NotePropertyName 'errorListSettle' -NotePropertyValue ([PSCustomObject]@{ settled = [bool]$settle.settled; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; error = $(if ($settle.ok) { $null } else { "$($settle.reason): $($settle.error)" }) }) }
+        if (-not $settle.skipped) { $data | Add-Member -NotePropertyName 'errorListSettle' -NotePropertyValue ([PSCustomObject]@{ settled = [bool]$settle.settled; flagsBefore = $settle.flagsBefore; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; error = $(if ($settle.ok) { $null } else { "$($settle.reason): $($settle.error)" }) }) }
         if ($null -ne $els.comRead -and $null -ne $errorListError) { $data | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
         # Leftover timed-out Error List scans that were dropped (#75); on a failed read it also
         # explains ERRORLIST_UNAVAILABLE (codeVerified stays $null then).
