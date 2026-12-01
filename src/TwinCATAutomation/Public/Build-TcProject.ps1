@@ -627,12 +627,58 @@
         # (button totals vs rows), and when that fails too buildSucceeded stays $null -> BUILD_STATUS_UNKNOWN.
         $elExpectErrors = ($null -ne $failedProjects -and [int]$failedProjects -gt 0)
         $elPaneText = if ([string]$buildPaneRead.status -eq 'read') { [string]$buildPaneRead.text } else { $null }
-        $els = Get-TcErrorListSummary -TimeoutSec $script:TcBuildErrorListTimeoutSec -SplitRuntimeLog -FallbackErrorCount $fallbackErrors -FallbackWarningCount $fallbackWarnings `
-            -ExpectErrors:$elExpectErrors -BuildPaneText $elPaneText -RequireBuildSummary
+        # re #345: wait until the row count of the Error List stands still (5 s without a change, 30 s at most), then read. A PLC / target that
+        # keeps writing log rows after the build keeps the list growing, and the row-by-row read of such a list took 36 s for 86 rows.
+        $settle = Wait-TcErrorListSettled
+        if ($settle.ok -and -not $settle.skipped -and -not $settle.settled) {
+            $waitedSec = [math]::Round([double]$settle.waitedMs / 1000, 1)
+            $nsData = [PSCustomObject]@{
+                buildSucceeded = $null
+                completeBuild  = $false
+                codeVerified   = $null
+                failedProjects = $failedProjects
+                buildSec       = $buildSec
+                startCount     = [int]$settle.startCount
+                endCount       = [int]$settle.endCount
+                newRows        = @($settle.newRows | ForEach-Object { [PSCustomObject]@{ category = $_.category; text = $_.description } })
+                waitedSec      = $waitedSec
+                errorListSettle = [PSCustomObject]@{ settled = $false; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore; stableMs = [int]$script:TcErrorListSettleStableMs; maxWaitMs = [int]$script:TcErrorListSettleMaxMs }
+            }
+            & $recordUnverified 'ERRORLIST_NOT_SETTLED' $nsData
+            $newText = @($nsData.newRows | Select-Object -First 3 | ForEach-Object { "[$($_.category)] $($_.text)" }) -join ' | '
+            return New-TcResult -Success $false -ErrorCode 'ERRORLIST_NOT_SETTLED' -Hint (Get-TcErrorHint -Code 'ERRORLIST_NOT_SETTLED') -Data $nsData `
+                -ErrorMessage "ERRORLIST_NOT_SETTLED: the build is over, but the Error List kept getting rows for $waitedSec s ($($nsData.startCount) -> $($nsData.endCount) rows), so it was not read and the PLC code is not verified (codeVerified = null, completeBuild = false). First new rows: $newText"
+        }
+        $els = Get-TcErrorListSummary -TimeoutSec $script:TcBuildErrorListReadTimeoutSec -SplitRuntimeLog -FallbackErrorCount $fallbackErrors -FallbackWarningCount $fallbackWarnings `
+            -ExpectErrors:$elExpectErrors -BuildPaneText $elPaneText -RequireBuildSummary -MaxRowsPerSeverity $script:TcErrorListRowCap
         # the build is over and its windows decision is made: the user's options back now (read back, data.buildAutoShow)
         $autoShowRestore = Restore-TcBuildAutoShow -Dte $script:TcDte -State $autoShow
         $autoShowChanged = @(if ($null -ne $autoShow) { @($autoShow.changed) })
         $autoShow = $null
+        # re #345 (real machine 2b, 3 Hz log): the list stood still for 5 s, then grew again while it was read -> the row read gave up with
+        # count-unstable / count-changed. Same cause as a list that never settles, so the same answer (not "Error List unreadable").
+        if ($null -ne $els.errorListError -and [string]$els.errorListFallbackReason -match '^com-read-failed:count-(unstable|changed)') {
+            $nsAll = $null
+            if ($null -ne $els.comRead -and $null -ne $els.comRead.PSObject.Properties['expected'] -and $null -ne $els.comRead.expected) { $nsAll = $els.comRead.expected.all }
+            $nsStart = if ($settle.ok -and -not $settle.skipped) { $settle.startCount } else { $null }
+            $nsEnd = if ($null -ne $nsAll) { [int]$nsAll } elseif ($settle.ok -and -not $settle.skipped) { $settle.endCount } else { $null }
+            $nsData = [PSCustomObject]@{
+                buildSucceeded = $null
+                completeBuild  = $false
+                codeVerified   = $null
+                failedProjects = $failedProjects
+                buildSec       = $buildSec
+                startCount     = $nsStart
+                endCount       = $nsEnd
+                newRows        = @()
+                errorListFallbackReason = [string]$els.errorListFallbackReason
+                errorListSettle = [PSCustomObject]@{ settled = [bool]$settle.settled; skipped = [bool]$settle.skipped; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore }
+            }
+            if ($null -ne $els.comRead) { $nsData | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
+            & $recordUnverified 'ERRORLIST_NOT_SETTLED' $nsData
+            return New-TcResult -Success $false -ErrorCode 'ERRORLIST_NOT_SETTLED' -Hint (Get-TcErrorHint -Code 'ERRORLIST_NOT_SETTLED') -Data $nsData `
+                -ErrorMessage "ERRORLIST_NOT_SETTLED: the build is over, the Error List stood still for a while but kept getting rows while it was read ($([string]$els.errorListFallbackReason); $nsStart -> $nsEnd rows), so it was not read and the PLC code is not verified (codeVerified = null, completeBuild = false)."
+        }
         $errorItems = $els.errorItems
         $warningItems = $els.warningItems
         $errorCount = $els.errorCount
@@ -841,6 +887,14 @@
         if ($null -ne $els.errorListFallbackReason) { $data | Add-Member -NotePropertyName 'errorListFallbackReason' -NotePropertyValue $els.errorListFallbackReason }
         if ($els.incomplete) { $data | Add-Member -NotePropertyName 'missingRows' -NotePropertyValue @($els.missingRows) }
         if ($null -ne $els.errorListNote) { $data | Add-Member -NotePropertyName 'errorListNote' -NotePropertyValue $els.errorListNote }
+        # re #345: rows that were read are capped per severity; counts / errorsTotal / warningsTotal are the full numbers
+        if ($null -ne $els.rowCap) {
+            $data | Add-Member -NotePropertyName 'rowCap' -NotePropertyValue $els.rowCap
+            if ($els.warningsTruncated) { $data | Add-Member -NotePropertyName 'warningItemsTruncated' -NotePropertyValue $true }
+            if ($els.errorsTruncated) { $data | Add-Member -NotePropertyName 'errorItemsTruncated' -NotePropertyValue $true }
+        }
+        if (-not $settle.skipped) { $data | Add-Member -NotePropertyName 'errorListSettle' -NotePropertyValue ([PSCustomObject]@{ settled = [bool]$settle.settled; flagsBefore = $settle.flagsBefore; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; error = $(if ($settle.ok) { $null } else { "$($settle.reason): $($settle.error)" }) }) }
+        if ($null -ne $els.comRead -and $null -ne $errorListError) { $data | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
         # Leftover timed-out Error List scans that were dropped (#75); on a failed read it also
         # explains ERRORLIST_UNAVAILABLE (codeVerified stays $null then).
         $elScanWarning = $els.scanCleanupWarning
@@ -904,7 +958,17 @@
             $data | Add-Member -NotePropertyName 'loadErrorFiles' -NotePropertyValue @($loadErrorItems | ForEach-Object { ([string]$_.file).Trim() } | Select-Object -Unique)
         }
 
-        if ($null -eq $buildSucceeded) {
+        # re #345: the first 500 Error rows are all runtime / system log rows and more were left unread: a compile error can be among them, so
+        # a build that looks successful is not proven (a build that already failed stays BUILD_FAILED below)
+        $truncatedRuntimeOnly = ($els.errorsTruncated -and @($errorItems).Count -eq 0 -and $buildSucceeded -ne $false)
+        if ($truncatedRuntimeOnly) {
+            $data.codeVerified = $null
+            $data | Add-Member -NotePropertyName 'completeBuild' -NotePropertyValue $false
+            & $recordUnverified 'ERRORLIST_TRUNCATED' $data
+            New-TcResult -Success $false -ErrorCode 'ERRORLIST_TRUNCATED' -Hint (Get-TcErrorHint -Code 'ERRORLIST_TRUNCATED') -Data $data `
+                -ErrorMessage "ERRORLIST_TRUNCATED: the Error List has $($els.errorsTotal) Error rows; the first $($els.rowCap.errorsRead) read are all runtime / system log rows (data.runtimeMessages), the rest were not read and may hold a compile error. The PLC code is not verified (codeVerified = null, completeBuild = false)."
+        }
+        elseif ($null -eq $buildSucceeded) {
             $why = if ($null -ne $errorListError) { "LastBuildInfo not readable and Error List not readable ($errorListError)" }
                    else { "LastBuildInfo not readable and the Error List rows ($unclassifiedCount) have no usable severity" }
             & $recordUnverified 'BUILD_STATUS_UNKNOWN' $data

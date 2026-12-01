@@ -106,6 +106,8 @@
         data.warnings    same shape, present unless -IncludeWarnings:$false (may be empty)
         data.messages    same shape, only with -IncludeMessages
         data.truncated   $true when not every row could be read (no ScrollPattern / cap)
+        data.rowCap      only when the COM read capped the rows ($script:TcBuildErrorsRowCap, set by Get-TcErrorListSummary -MaxRowsPerSeverity, re #345): { maxRowsPerSeverity; errorsTruncated;
+                         warningsTruncated; errorsTotal; warningsTotal; errorsRead; warningsRead }; counts.* stay the full counts
         data.source      'ErrorList(COM)', 'ErrorList(UIA)' or 'BuildPane' (re #335: the COM read was ERRORLIST_UNAVAILABLE - error, timeout,
                          partial, no Error List window - and the Build pane of the Output window stands in: success only when the pane is provably
                          the last build, no window touched, also in a hidden IDE. Then data.fallbackReason = why COM was not used, data.paneRead =
@@ -131,6 +133,11 @@
                          window list), verifiedBy ('build-summary' | 'last-build-summary' | 'caller-expects-errors' |
                          'caller-confirmed-no-errors' | 'none' = error rows read but nothing to compare with, see notes),
                          errorsWithoutCode (error rows whose code the build pane could not give), paneCrossCheck, buildSummary, notes
+        data.comRead (failed COM read, re #345)  also on ERRORLIST_UNAVAILABLE / ERRORLIST_UNVERIFIED, with or without rows read: { reason; stage
+                         (the step the read was in: 'all-count' / 'errors' / 'warnings' / 'messages' / 'recount'); readMs; budgetMs; timing (the text of
+                         the success comRead.timing: refilters / refilterMs = the refilter after a button write, already counted inside counts / countMs;
+                         rows / rowMs = the per-row reads; sleeps / sleepMs = the waits between polls); expected { all; errors; warnings; messages }
+                         (the counts it had reached); rowsRead }. Absent when the read did not start (helper missing, no DTE)
         data.partial     $true on a FAILED result (never on success) when the COM read stopped before the end and its rows are
                          shown here: data.errors / warnings / messages hold the rows read so far, data.truncated = $true,
                          data.source = 'ErrorList(COM)', data.partialRead = @{ reason; errorsComplete; warningsComplete;
@@ -284,10 +291,15 @@
             $comMaxMs = [int][Math]::Min(8000, [Math]::Max(1000, $TimeoutSec * 250))
             $comCapMs = [int][Math]::Max($comMaxMs, $TimeoutSec * 600)
         }
+        # re #345: a script flag like TcBuildErrorsNoPaneFallback, not a parameter (no part of the tool contract): fetch at most this many rows per severity
+        $viaArgs = @{}
+        if ([int]$script:TcBuildErrorsRowCap -gt 0) { $viaArgs['MaxRowsPerSeverity'] = [int]$script:TcBuildErrorsRowCap }
         $com = Get-TcErrorListViaCom -IncludeWarnings ([bool]$IncludeWarnings) -IncludeMessages ([bool]$IncludeMessages) -MaxMs $comMaxMs -CapMs $comCapMs `
-            -ExpectErrors:$ExpectErrors -ZeroErrorsKnown:$ZeroErrorsKnown -BuildPaneText $BuildPaneText -RequireBuildSummary:$RequireBuildSummary
+            -ExpectErrors:$ExpectErrors -ZeroErrorsKnown:$ZeroErrorsKnown -BuildPaneText $BuildPaneText -RequireBuildSummary:$RequireBuildSummary @viaArgs
         if ($com.accepted) { return (New-TcResult -Success $true -Data $com.data) }
         $comFallbackReason = [string]$com.reason
+        $comReadTiming = $null
+        if ($null -ne $com.PSObject.Properties['comRead'] -and $null -ne $com.comRead) { $comReadTiming = $com.comRead }
         if ($null -ne $com.PSObject.Properties['partial'] -and $null -ne $com.partial) { $comPartial = $com.partial }
         if ($null -ne $com.PSObject.Properties['flagsRestored'] -and -not [bool]$com.flagsRestored) { $comFlagsNotRestored = $true }
         if ($null -ne $com.PSObject.Properties['errorListCreated'] -and [bool]$com.errorListCreated) { $comCreated = $true }
@@ -318,6 +330,7 @@
                 $paneNote = [string]$pf.reason
             }
             $data = [PSCustomObject]@{ ideProcessId = $idePid; source = 'ErrorList(COM)'; comReason = $comFallbackReason; uiaFallback = 'off' }
+            if ($null -ne $comReadTiming) { $data | Add-Member -NotePropertyName 'comRead' -NotePropertyValue $comReadTiming }
             if ($null -ne $paneNote) { $data | Add-Member -NotePropertyName 'paneFallback' -NotePropertyValue ([PSCustomObject]@{ used = $false; reason = $paneNote }) }
             if ($comFlagsNotRestored) { $data | Add-Member -NotePropertyName 'comFlagsRestored' -NotePropertyValue $false }
             if ($comCreated) { $data | Add-Member -NotePropertyName 'comErrorListCreated' -NotePropertyValue $true }
