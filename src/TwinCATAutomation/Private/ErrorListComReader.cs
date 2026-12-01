@@ -163,6 +163,12 @@ namespace TcAutomation
             using (var s = new DteSource(dte)) return ErrorListComCore.Run(s, settleMs, maxMs, originalFlags);
         }
 
+        // Count-only wait (no flag is written): see ErrorListComCore.WaitSettled
+        public static ErrorListSettleResult WaitSettled(object dte, ErrorListSettleOptions options)
+        {
+            using (var s = new DteSource(dte)) return ErrorListComCore.WaitSettled(s, options);
+        }
+
         public static ErrorListComResult Read(object dte, ErrorListComOptions options, bool[] originalFlags)
         {
             using (var s = new DteSource(dte)) return ErrorListComCore.Run(s, options, originalFlags);

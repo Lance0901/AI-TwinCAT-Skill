@@ -172,7 +172,7 @@ try {
         $script:TcIdeConnected = $true
         $script:TcIdeProcessId = $PID
         function script:Get-TcErrorListViaCom {
-            [CmdletBinding()] param([bool]$IncludeWarnings, [bool]$IncludeMessages, [int]$MaxMs, [int]$CapMs, [switch]$ExpectErrors, [switch]$ZeroErrorsKnown, [AllowNull()][string]$BuildPaneText, [switch]$RequireBuildSummary)
+            [CmdletBinding()] param([bool]$IncludeWarnings, [bool]$IncludeMessages, [int]$MaxMs, [int]$CapMs, [switch]$ExpectErrors, [switch]$ZeroErrorsKnown, [AllowNull()][string]$BuildPaneText, [switch]$RequireBuildSummary, [int]$MaxRowsPerSeverity = 0)
             $global:ViaComCalls++
             $global:ViaComResult
         }

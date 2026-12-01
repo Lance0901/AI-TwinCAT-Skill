@@ -65,6 +65,7 @@ namespace TcAutomation
         public bool FetchWarnings = true; // false: warnings are only counted (the count still enters the isolation sum)
         public bool FetchMessages = true; // false: messages are only counted
         public bool ReadLevel = true;     // false: ErrorItem.ErrorLevel is not read (Level = 0); true for hosts with a level table
+        public int MaxRowsPerSeverity = 0; // > 0: at most this many rows are fetched per severity (the first ones); the COUNT stays the full one, *Truncated says rows were left (re #345: 500)
     }
 
     public sealed class ErrorListComResult
@@ -91,12 +92,41 @@ namespace TcAutomation
         public bool ErrorsComplete;  // every error row was fetched
         public bool WarningsComplete;// every warning row was fetched, or warnings were not asked for (counted only)
         public bool MessagesComplete;// same for messages
+        public bool ErrorsTruncated;   // the error rows were capped (MaxRowsPerSeverity): ErrorCount is the full count, Errors holds the first rows
+        public bool WarningsTruncated; // same for warnings
+        public bool MessagesTruncated; // same for messages
+        public string Stage;         // where the read was when it ended: 'open' / 'all-count' / 'errors' / 'warnings' / 'messages' / 'recount' / 'done' (a failure shows where the time went)
         public int BudgetMs;         // budget at the end (MaxMs plus the per-row extension)
         public string Timing;        // 'flagSets=12 flagSetMs=... counts=.. countMs=.. rows=.. rowMs=.. sleepMs=.. (ms)'
         public List<ErrorListComRow> Errors = new List<ErrorListComRow>();     // ShowErrors only
         public List<ErrorListComRow> Warnings = new List<ErrorListComRow>();   // ShowWarnings only
         public List<ErrorListComRow> Messages = new List<ErrorListComRow>();   // ShowMessages only
         public double Ms;
+    }
+
+    public sealed class ErrorListSettleOptions
+    {
+        public int PollMs = 1000;       // one Count read per poll
+        public int StableMs = 5000;     // the count must not change for this long
+        public int MaxWaitMs = 30000;   // give up after this long
+        public int SampleRows = 5;      // when it never settles: how many of the rows that came in after the first Count are fetched
+    }
+
+    public sealed class ErrorListSettleResult
+    {
+        public bool Ok;              // false: the wait itself failed (Reason 'com-error'); the caller reads anyway
+        public string Reason;        // 'no-window' (nothing to watch, Skipped) / 'com-error'
+        public string Error;
+        public int HResult;
+        public bool Skipped;
+        public bool Settled;         // the count stood still for StableMs
+        public int StartCount;       // first Count
+        public int EndCount;         // last Count
+        public int Polls;
+        public double WaitedMs;
+        public string Caption;
+        public string Counts;        // the distinct counts seen, in order (at most 40)
+        public List<ErrorListComRow> NewRows = new List<ErrorListComRow>();   // not settled: the first rows after StartCount (at most SampleRows)
     }
 
     // Index 0 = Errors, 1 = Warnings, 2 = Messages. Every method may throw COMException.
@@ -222,16 +252,21 @@ namespace TcAutomation
 
         // Rows go into 'into' as they are read: a timeout leaves what was read in the list (Partial), it is not thrown away.
         // The rows belong to the ErrorItems of the last Count (StableCount just read it twice equal): no Count before the rows.
-        static void ReadRows(TimedSource s, int count, List<ErrorListComRow> into, ErrorListComOptions o, Budget b)
+        // Returns true when the rows were capped (count > MaxRowsPerSeverity): only the first MaxRowsPerSeverity rows are fetched.
+        static bool ReadRows(TimedSource s, int count, List<ErrorListComRow> into, ErrorListComOptions o, Budget b)
         {
-            b.Extend((long)count * o.PerRowMs);
-            for (int i = 1; i <= count; i++)   // 1-based, inclusive
+            int fetch = count;
+            bool capped = o.MaxRowsPerSeverity > 0 && count > o.MaxRowsPerSeverity;
+            if (capped) fetch = o.MaxRowsPerSeverity;
+            b.Extend((long)fetch * o.PerRowMs);
+            for (int i = 1; i <= fetch; i++)   // 1-based, inclusive
             {
                 if (b.Over) throw new ReasonException("timeout");
                 into.Add(s.RowAt(i, o.ReadLevel));
             }
             // the list must not have changed while it was being read
             if (s.Count() != count) throw new ReasonException("count-changed");
+            return capped;
         }
 
         static bool SameRows(List<ErrorListComRow> a, List<ErrorListComRow> b)
@@ -246,8 +281,9 @@ namespace TcAutomation
         // the count still enters the isolation sum check). 'previous' = the rows of the isolated read before this one (null for
         // the first): a non-empty list equal to it is the previous severity's Count that has not followed the flags yet.
         // A count that is not fetched gets no row proof (the sum check is its proof).
-        static int ReadWithFlags(TimedSource s, bool e, bool w, bool m, bool fetch, List<ErrorListComRow> into, List<ErrorListComRow> previous, int previousCount, ErrorListComOptions o, Budget b)
+        static int ReadWithFlags(TimedSource s, bool e, bool w, bool m, bool fetch, List<ErrorListComRow> into, List<ErrorListComRow> previous, int previousCount, ErrorListComOptions o, Budget b, out bool truncated)
         {
+            truncated = false;
             SetFlags(s, e, w, m);
             int laggedPolls = 0;
             for (int attempt = 0; attempt < 3; attempt++)
@@ -260,9 +296,9 @@ namespace TcAutomation
                     return c;
                 }
                 into.Clear();
-                try { ReadRows(s, c, into, o, b); }
+                try { truncated = ReadRows(s, c, into, o, b); }
                 catch (ReasonException ex) { if (ex.Reason != "count-changed") throw; continue; }
-                if (previous != null && c > 0 && c == previous.Count && SameRows(into, previous))
+                if (previous != null && c > 0 && into.Count == previous.Count && SameRows(into, previous))
                 {
                     if (laggedPolls++ >= 3) throw new ReasonException("flags-not-effective");
                     s.Sleep(o.SettleMs);
@@ -272,6 +308,61 @@ namespace TcAutomation
                 return c;
             }
             throw new ReasonException("count-unstable");
+        }
+
+        // Waits until the row count of the Error List (as the user's view shows it: no flag is touched, so no refilter) has not changed
+        // for StableMs, polling every PollMs; gives up after MaxWaitMs (re #345: a PLC / target that keeps writing log rows after the build
+        // keeps the list growing, and a row-by-row read of a list that grows never ends). Never throws: a COM failure is Ok = false
+        // with the reason, the caller goes on to the read, which reports its own failure.
+        public static ErrorListSettleResult WaitSettled(IErrorListSource source, ErrorListSettleOptions o)
+        {
+            var r = new ErrorListSettleResult();
+            var sw = Stopwatch.StartNew();
+            var hist = new List<int>();
+            try
+            {
+                string caption;
+                if (!source.Open(out caption)) { r.Ok = true; r.Skipped = true; r.Settled = true; r.Reason = "no-window"; return r; }
+                r.Caption = caption;
+                int last = source.Count();
+                r.StartCount = last; r.EndCount = last; r.Polls = 1;
+                hist.Add(last);
+                long lastChange = 0;
+                while (true)
+                {
+                    long now = sw.ElapsedMilliseconds;
+                    if (now - lastChange >= o.StableMs) { r.Settled = true; break; }
+                    if (now >= o.MaxWaitMs) break;
+                    long sleep = Math.Min((long)o.PollMs, (long)o.MaxWaitMs - now);
+                    if (sleep > 0) System.Threading.Thread.Sleep((int)sleep);
+                    int c = source.Count();
+                    r.Polls++;
+                    if (c != last) { last = c; lastChange = sw.ElapsedMilliseconds; if (hist.Count < 40) hist.Add(c); }
+                }
+                r.EndCount = last;
+                r.Ok = true;
+                if (!r.Settled && r.EndCount > r.StartCount && o.SampleRows > 0)
+                {
+                    // the first rows that came in after the build: what is writing (a re-fetched Count first: RowAt belongs to the last Count)
+                    try
+                    {
+                        int c = source.Count();
+                        r.EndCount = c;
+                        int from = r.StartCount + 1;
+                        int to = Math.Min(c, r.StartCount + o.SampleRows);
+                        for (int i = from; i <= to; i++) r.NewRows.Add(source.RowAt(i, true));
+                    }
+                    catch (Exception) { }
+                }
+            }
+            catch (COMException ex) { r.Ok = false; r.Reason = "com-error"; r.Error = ex.Message; r.HResult = ex.ErrorCode; }
+            catch (Exception ex) { r.Ok = false; r.Reason = "com-error"; r.Error = ex.GetType().Name + ": " + ex.Message; r.HResult = ex.HResult; }
+            finally
+            {
+                r.WaitedMs = sw.Elapsed.TotalMilliseconds;
+                r.Counts = string.Join(",", hist.ConvertAll(x => x.ToString()).ToArray());
+            }
+            return r;
         }
 
         public static ErrorListComResult Run(IErrorListSource source, int settleMs, int maxMs, bool[] originalFlags)
@@ -287,6 +378,7 @@ namespace TcAutomation
         public static ErrorListComResult Run(IErrorListSource source, ErrorListComOptions o, bool[] originalFlags)
         {
             var res = new ErrorListComResult();
+            res.Stage = "open";
             res.FlagsRestored = true;   // nothing is changed until the first flag change
             res.FlagsMatchBefore = true;
             res.HiddenRestored = true;  // nothing is created until Create
@@ -321,6 +413,7 @@ namespace TcAutomation
                 }
                 res.FlagsRead = true;
                 res.FlagsRestored = true;   // until the first change
+                res.Stage = "all-count";
 
                 // The all-on count of the user's view is the reference of the sum check. Already all on (the default view): read
                 // now, before any change; otherwise the flags are set all on first.
@@ -336,17 +429,22 @@ namespace TcAutomation
                 {
                     res.Errors.Clear(); res.Warnings.Clear(); res.Messages.Clear();
                     res.ErrorsComplete = false; res.WarningsComplete = false; res.MessagesComplete = false;
-                    res.ErrorCount = ReadWithFlags(s, true, false, false, true, res.Errors, null, -1, o, budget);
-                    res.ErrorsComplete = true;
-                    res.WarningCount = ReadWithFlags(s, false, true, false, o.FetchWarnings, res.Warnings, res.Errors, res.ErrorCount, o, budget);
-                    res.WarningsComplete = true;
-                    res.MessageCount = ReadWithFlags(s, false, false, true, o.FetchMessages, res.Messages, o.FetchWarnings ? res.Warnings : null, res.WarningCount, o, budget);
-                    res.MessagesComplete = true;
+                    res.Stage = "errors";
+                    res.ErrorCount = ReadWithFlags(s, true, false, false, true, res.Errors, null, -1, o, budget, out res.ErrorsTruncated);
+                    res.ErrorsComplete = !res.ErrorsTruncated;
+                    res.Stage = "warnings";
+                    res.WarningCount = ReadWithFlags(s, false, true, false, o.FetchWarnings, res.Warnings, res.Errors, res.ErrorCount, o, budget, out res.WarningsTruncated);
+                    res.WarningsComplete = !res.WarningsTruncated;
+                    res.Stage = "messages";
+                    res.MessageCount = ReadWithFlags(s, false, false, true, o.FetchMessages, res.Messages, o.FetchWarnings ? res.Warnings : null, res.WarningCount, o, budget, out res.MessagesTruncated);
+                    res.MessagesComplete = !res.MessagesTruncated;
                     if (res.ErrorCount + res.WarningCount + res.MessageCount == res.AllCount || pass == 1) break;
+                    res.Stage = "recount";
                     SetFlags(s, true, true, true);
                     res.AllCount = StableCount(s, o.SettleMs, budget);
                 }
                 res.Ok = true;
+                res.Stage = "done";
             }
             catch (ReasonException ex) { res.Ok = false; res.Reason = ex.Reason; }
             catch (COMException ex) { res.Ok = false; res.Reason = "com-error"; res.Error = ex.Message; res.HResult = ex.ErrorCode; }

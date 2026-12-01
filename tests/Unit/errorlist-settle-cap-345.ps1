@@ -1,0 +1,438 @@
+# Unit: after a build the Error List is read only when its row count stands still, and at most 500 rows per severity (re #345, re #340).
+# No IDE / runtime: ErrorListComCore.cs is compiled alone and driven with a FAKE source; the PowerShell side (Get-TcErrorListViaCom,
+# Get-TcBuildErrors, Build-TcProject) runs with the DTE / reader mocked in the module scope.
+#   A  WaitSettled (C#): the count grows to the limit -> not settled, with the first new rows; the count stops growing from the k-th read
+#      on -> settled after the stable time, no row read; no window -> skipped; a COM error -> Ok = false
+#   B  row cap (C#): 3 cases of the cap (both capped / only warnings capped / nothing capped), the full counts stay, the sum check holds;
+#      a row that arrives during the row read (without the #343 handling): retried once, or count-unstable
+#   C  Get-TcErrorListViaCom: a failed read returns its timing (comRead) with and without rows; the cap reaches the reader and is reported
+#   D  Get-TcBuildErrors: the failed COM read carries data.comRead
+#   E  Build-TcProject: ERRORLIST_NOT_SETTLED; the read gets the 60 s limit and the 500 row cap; the three cap verdicts
+#      (compile error read -> BUILD_FAILED, 500 runtime log Error rows -> ERRORLIST_TRUNCATED, only warnings capped -> codeVerified as before)
+#   powershell.exe -NoProfile -File tests/Unit/errorlist-settle-cap-345.ps1
+# Exit code = number of failed checks.
+$ErrorActionPreference = 'Stop'
+$stateRoot = Join-Path $env:TEMP ("tcauto-unit-345-{0}" -f [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $stateRoot -Force
+$env:TCAUTO_STATE_DIR = Join-Path $stateRoot 'state'
+. (Join-Path $PSScriptRoot 'lib\UnitIsolation.ps1') -Caller $PSCommandPath -CallerArgs $PSBoundParameters; if ($null -ne $TcUnitChildExit) { exit $TcUnitChildExit }   # #118: own TCAUTO_STATE_DIR, never the real state
+Import-Module (Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\TwinCATAutomation.psm1') -Force -WarningAction SilentlyContinue
+$mod = Get-Module TwinCATAutomation
+$stateRoot = & $mod { param($p) Get-TcLongPath $p } $stateRoot
+$env:TCAUTO_STATE_DIR = Join-Path $stateRoot 'state'
+$fail = 0
+function Check([string]$Name, [bool]$Ok, [string]$Detail) {
+    if ($Detail.Length -gt 600) { $Detail = $Detail.Substring(0, 600) }
+    "{0} {1} {2}" -f $(if ($Ok) { 'PASS' } else { 'FAIL' }), $Name, $Detail
+    if (-not $Ok) { $script:fail++ }
+}
+function J($o) { $o | ConvertTo-Json -Compress -Depth 6 }
+
+# ---------------------------------------------------------------- the C# core with a fake source
+$fake = @'
+
+namespace TcAutomation
+{
+    // Scripted Error List. Count grows by Step per Count() call for GrowCalls calls (a PLC that keeps writing log rows), then stands still.
+    public sealed class SeqState
+    {
+        public int Start = 10;
+        public int Step = 1;
+        public int GrowCalls = int.MaxValue;
+        public bool Exists = true;
+        public int CountCalls;
+        public int RowCalls;
+        public bool ThrowOnCount;
+    }
+
+    sealed class SeqSource : IErrorListSource
+    {
+        readonly SeqState st;
+        public SeqSource(SeqState s) { st = s; }
+        public bool Open(out string caption) { caption = "Error List"; return st.Exists; }
+        public bool Create(out string caption) { caption = "Error List"; return false; }
+        public bool RestoreHidden() { return true; }
+        public bool GetFlag(int i) { return true; }
+        public void SetFlag(int i, bool v) { }
+        public int Count()
+        {
+            st.CountCalls++;
+            if (st.ThrowOnCount) throw new System.Runtime.InteropServices.COMException("busy", unchecked((int)0x80010001));
+            return st.Start + st.Step * System.Math.Min(st.CountCalls - 1, st.GrowCalls);
+        }
+        public ErrorListComRow RowAt(int i, bool withLevel)
+        {
+            st.RowCalls++;
+            var r = new ErrorListComRow(); r.Description = "'PlcTask' (350): | log row " + i; r.Level = 2; r.Line = 0; return r;
+        }
+        public void Dispose() { }
+    }
+
+    // Error / warning / message rows per flag, like the real list; Insert*: a new error row arrives while the rows are read.
+    public sealed class RowsState
+    {
+        public bool[] Flags = new bool[] { true, true, true };
+        public System.Collections.Generic.List<string> Errs = new System.Collections.Generic.List<string>();
+        public System.Collections.Generic.List<string> Warns = new System.Collections.Generic.List<string>();
+        public int InsertAtRowCall;       // > 0: a new error row is added at this RowAt call (and every InsertEvery calls after it)
+        public int InsertEvery;           // 0 = once
+        public int InsertedRows;
+        public int RowCalls;
+    }
+
+    sealed class RowsSource : IErrorListSource
+    {
+        readonly RowsState st;
+        System.Collections.Generic.List<string> shown = new System.Collections.Generic.List<string>();
+        public RowsSource(RowsState s) { st = s; }
+        public bool Open(out string caption) { caption = "Error List"; return true; }
+        public bool Create(out string caption) { caption = "Error List"; return true; }
+        public bool RestoreHidden() { return true; }
+        public bool GetFlag(int i) { return st.Flags[i]; }
+        public void SetFlag(int i, bool v) { st.Flags[i] = v; }
+        System.Collections.Generic.List<string> Current()
+        {
+            var l = new System.Collections.Generic.List<string>();
+            if (st.Flags[0]) foreach (var e in st.Errs) l.Add("E:" + e);
+            if (st.Flags[1]) foreach (var w in st.Warns) l.Add("W:" + w);
+            return l;
+        }
+        public int Count() { shown = Current(); return shown.Count; }
+        public ErrorListComRow RowAt(int i, bool withLevel)
+        {
+            st.RowCalls++;
+            if (st.InsertAtRowCall > 0 && st.RowCalls >= st.InsertAtRowCall && (st.InsertEvery > 0 ? (st.RowCalls - st.InsertAtRowCall) % st.InsertEvery == 0 : st.RowCalls == st.InsertAtRowCall))
+            {
+                st.InsertedRows++;
+                st.Errs.Add("inserted " + st.InsertedRows);
+            }
+            var r = new ErrorListComRow(); r.Description = shown[i - 1]; r.Level = 2; r.Line = 1; return r;
+        }
+        public void Dispose() { }
+    }
+
+    public static class Fakes
+    {
+        public static SeqState Seq = new SeqState();
+        public static RowsState Rows = new RowsState();
+        public static ErrorListSettleResult Wait(ErrorListSettleOptions o)
+        {
+            using (var s = new SeqSource(Seq)) return ErrorListComCore.WaitSettled(s, o);
+        }
+        public static ErrorListComResult Read(ErrorListComOptions o)
+        {
+            using (var s = new RowsSource(Rows)) return ErrorListComCore.Run(s, o, null);
+        }
+    }
+}
+'@
+$core = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\Private\ErrorListComCore.cs'))
+Add-Type -TypeDefinition ($core + $fake) -ErrorAction Stop
+
+function New-WaitOptions([int]$Poll = 20, [int]$Stable = 200, [int]$Max = 800, [int]$Sample = 5) {
+    $o = New-Object TcAutomation.ErrorListSettleOptions
+    $o.PollMs = $Poll; $o.StableMs = $Stable; $o.MaxWaitMs = $Max; $o.SampleRows = $Sample
+    $o
+}
+function New-ReadOptions([int]$Cap = 0) {
+    $o = New-Object TcAutomation.ErrorListComOptions
+    $o.SettleMs = 1; $o.MaxMs = 5000; $o.CapMs = 5000; $o.PerRowMs = 15; $o.ReserveMs = 0; $o.MaxRowsPerSeverity = $Cap
+    $o
+}
+function Reset-Seq([int]$Start = 10, [int]$GrowCalls = 2147483647) {
+    $s = New-Object TcAutomation.SeqState
+    $s.Start = $Start; $s.GrowCalls = $GrowCalls
+    [TcAutomation.Fakes]::Seq = $s
+    $s
+}
+function Reset-Rows([int]$Errors, [int]$Warnings) {
+    $s = New-Object TcAutomation.RowsState
+    for ($i = 1; $i -le $Errors; $i++) { $s.Errs.Add("e$i") }
+    for ($i = 1; $i -le $Warnings; $i++) { $s.Warns.Add("w$i") }
+    [TcAutomation.Fakes]::Rows = $s
+    $s
+}
+
+try {
+    # --- A: WaitSettled ---
+    $st = Reset-Seq -Start 10
+    $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
+    Check 'A1 the count grows on every read (up to the wait limit): not settled, ok, start 10 -> end > 10' ($w.Ok -and -not $w.Settled -and $w.StartCount -eq 10 -and $w.EndCount -gt 10 -and $w.Polls -gt 5) (J @{ ok = $w.Ok; settled = $w.Settled; s = $w.StartCount; e = $w.EndCount; polls = $w.Polls; ms = $w.WaitedMs })
+    Check 'A1 it gave up at the limit (not after the stable time), the first 5 rows after the start count are sampled' ($w.WaitedMs -ge 700 -and $w.WaitedMs -lt 3000 -and $w.NewRows.Count -eq 5 -and $w.NewRows[0].Description -eq "'PlcTask' (350): | log row 11" -and $w.NewRows[4].Description -eq "'PlcTask' (350): | log row 15") (J @{ ms = $w.WaitedMs; rows = @($w.NewRows | ForEach-Object { $_.Description }) })
+
+    $st = Reset-Seq -Start 10 -GrowCalls 4
+    $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
+    Check 'A2 the count grows for 4 reads, then stands still: settled after the stable time (>= 200 ms), end = start + 4, no row read' ($w.Ok -and $w.Settled -and $w.StartCount -eq 10 -and $w.EndCount -eq 14 -and $w.WaitedMs -ge 200 -and $w.WaitedMs -lt 800 -and $st.RowCalls -eq 0 -and $w.NewRows.Count -eq 0) (J @{ settled = $w.Settled; e = $w.EndCount; ms = $w.WaitedMs; rowCalls = $st.RowCalls })
+    Check 'A2 the reads were counted (polls >= 4 + stable / poll) and the distinct counts are listed' ($w.Polls -ge 10 -and $w.Counts -eq '10,11,12,13,14') (J @{ polls = $w.Polls; counts = $w.Counts })
+
+    $st = Reset-Seq -Start 7 -GrowCalls 0
+    $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
+    Check 'A3 a count that never changes: settled after the stable time, polls about stable / poll + 1' ($w.Ok -and $w.Settled -and $w.StartCount -eq 7 -and $w.EndCount -eq 7 -and $w.Polls -ge 9 -and $w.Polls -le 14) (J @{ polls = $w.Polls; ms = $w.WaitedMs })
+
+    $st = Reset-Seq
+    $st.Exists = $false
+    $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
+    Check 'A4 no Error List window: skipped (nothing to watch), not settled-false, no Count read' ($w.Ok -and $w.Skipped -and $w.Settled -and $w.Reason -eq 'no-window' -and $st.CountCalls -eq 0) (J @{ reason = $w.Reason; counts = $st.CountCalls })
+
+    $st = Reset-Seq
+    $st.ThrowOnCount = $true
+    $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
+    Check 'A5 a COM error in Count: ok = false, reason com-error (the caller reads anyway), never thrown' (-not $w.Ok -and $w.Reason -eq 'com-error' -and $w.HResult -ne 0) (J @{ ok = $w.Ok; reason = $w.Reason; hr = $w.HResult })
+
+    # the real defaults of the task: 1 s poll, 5 s stable, 30 s at most
+    $d = New-Object TcAutomation.ErrorListSettleOptions
+    Check 'A6 defaults: poll 1000 ms, stable 5000 ms, wait limit 30000 ms, 5 sample rows' ($d.PollMs -eq 1000 -and $d.StableMs -eq 5000 -and $d.MaxWaitMs -eq 30000 -and $d.SampleRows -eq 5) (J $d)
+    $v = & $mod { @($script:TcErrorListSettlePollMs, $script:TcErrorListSettleStableMs, $script:TcErrorListSettleMaxMs, $script:TcErrorListRowCap, $script:TcBuildErrorListReadTimeoutSec) }
+    Check 'A6 module settings: 1000 / 5000 / 30000 ms, row cap 500, read limit 60 s' ((J $v) -eq '[1000,5000,30000,500,60]') (J $v)
+
+    # --- B: the row cap ---
+    # 3 verdict shapes of the cap, in the reader: errors and warnings capped / only warnings capped / nothing capped
+    $s = Reset-Rows -Errors 5 -Warnings 4
+    $r = [TcAutomation.Fakes]::Read((New-ReadOptions -Cap 3))
+    Check 'B1 cap 3, 5 errors + 4 warnings: ok, the first 3 rows of each, both flagged, the counts are the full ones, the sum check holds' ($r.Ok -and $r.Errors.Count -eq 3 -and $r.Warnings.Count -eq 3 -and $r.ErrorsTruncated -and $r.WarningsTruncated -and -not $r.MessagesTruncated -and $r.ErrorCount -eq 5 -and $r.WarningCount -eq 4 -and $r.AllCount -eq 9 -and $r.Errors[0].Description -eq 'E:e1' -and $r.Errors[2].Description -eq 'E:e3') (J @{ ok = $r.Ok; reason = $r.Reason; e = $r.Errors.Count; w = $r.Warnings.Count; ec = $r.ErrorCount; wc = $r.WarningCount; all = $r.AllCount })
+    Check 'B1 the budget grew with the 6 rows that were fetched, not with the 9 that exist (rows fetched = 6 + flag proofs), stage done' ($r.Stage -eq 'done' -and $s.RowCalls -le 8) (J @{ rowCalls = $s.RowCalls; stage = $r.Stage })
+
+    $s = Reset-Rows -Errors 2 -Warnings 4
+    $r = [TcAutomation.Fakes]::Read((New-ReadOptions -Cap 3))
+    Check 'B2 cap 3, 2 errors + 4 warnings: errors complete and NOT flagged, only the warnings are flagged and capped (total 4)' ($r.Ok -and -not $r.ErrorsTruncated -and $r.ErrorsComplete -and $r.Errors.Count -eq 2 -and $r.WarningsTruncated -and -not $r.WarningsComplete -and $r.Warnings.Count -eq 3 -and $r.WarningCount -eq 4) (J @{ et = $r.ErrorsTruncated; wt = $r.WarningsTruncated; e = $r.Errors.Count; w = $r.Warnings.Count })
+
+    $s = Reset-Rows -Errors 5 -Warnings 4
+    $r = [TcAutomation.Fakes]::Read((New-ReadOptions -Cap 0))
+    Check 'B3 no cap (0, every other caller): every row, nothing flagged' ($r.Ok -and $r.Errors.Count -eq 5 -and $r.Warnings.Count -eq 4 -and -not $r.ErrorsTruncated -and -not $r.WarningsTruncated -and $r.ErrorsComplete -and $r.WarningsComplete) (J @{ e = $r.Errors.Count; w = $r.Warnings.Count })
+    $s = Reset-Rows -Errors 3 -Warnings 3
+    $r = [TcAutomation.Fakes]::Read((New-ReadOptions -Cap 3))
+    Check 'B3b exactly cap rows is not truncated (3 of 3)' ($r.Ok -and -not $r.ErrorsTruncated -and -not $r.WarningsTruncated -and $r.Errors.Count -eq 3) (J @{ et = $r.ErrorsTruncated })
+
+    # a row arrives while the rows are read. #343 (note for a list that changed during the read) is NOT part of this branch: here the
+    # read is repeated (count-changed) and the result is the list as it is after the last repeat, or count-unstable.
+    $s = Reset-Rows -Errors 4 -Warnings 1
+    $s.InsertAtRowCall = 3
+    $r = [TcAutomation.Fakes]::Read((New-ReadOptions -Cap 0))
+    Check 'B4 one row arrives during the error rows (without #343): the error read is repeated, ends ok with 5 error rows, no note field exists yet' ($r.Ok -and $r.Errors.Count -eq 5 -and $r.ErrorCount -eq 5 -and $s.InsertedRows -eq 1 -and ($r.GetType().GetField('Note') -eq $null)) (J @{ ok = $r.Ok; reason = $r.Reason; e = $r.Errors.Count; ins = $s.InsertedRows })
+    $s = Reset-Rows -Errors 4 -Warnings 1
+    $s.InsertAtRowCall = 2; $s.InsertEvery = 1
+    $r = [TcAutomation.Fakes]::Read((New-ReadOptions -Cap 0))
+    Check 'B5 a row arrives on every read of a row (the list never stands still): count-unstable, not ok, the rows read so far are kept (partial)' (-not $r.Ok -and $r.Reason -eq 'count-unstable' -and $r.Partial -and $r.Stage -eq 'errors') (J @{ ok = $r.Ok; reason = $r.Reason; partial = $r.Partial; stage = $r.Stage })
+    Check 'B5 the timing of every kind of call is reported also on that failure (refilters / counts / rows / sleeps)' ($r.Timing -match 'refilters=\d+ refilterMs=\d+ rows=\d+ rowMs=\d+ sleeps=\d+ sleepMs=\d+') $r.Timing
+
+    # ---------------------------------------------------------------- PowerShell side
+    # --- C: Get-TcErrorListViaCom with a mocked reader ---
+    & $mod {
+        $script:TcDte = [PSCustomObject]@{ Version = '17.0' }
+        $script:TcIdeConnected = $true
+        $script:TcIdeProcessId = $PID
+        function script:Initialize-TcErrorListComTypes { [CmdletBinding()] param([int]$IdeProcessId) [PSCustomObject]@{ ok = $true; reason = $null } }
+        function script:Invoke-TcComRetry {
+            [CmdletBinding()] param([scriptblock]$ScriptBlock, [int]$MaxRetries, [string]$OperationName, [int]$TimeoutSec)
+            if ($OperationName -eq 'DTE.Version') { return '17.0' }
+            if ($OperationName -eq 'Read build output') { return $global:PaneRead }
+            & $ScriptBlock
+        }
+        function script:Read-TcErrorListCom {
+            [CmdletBinding()] param([int]$MaxMs, [int]$CapMs, [bool]$FetchWarnings = $true, [bool]$FetchMessages = $true, [bool]$ReadLevel = $true, [int]$MaxRowsPerSeverity = 0)
+            $global:ReadCap = $MaxRowsPerSeverity
+            $global:ComRead
+        }
+        function script:Get-TcBuildOutputPane { [CmdletBinding()] param($Dte) $global:PaneRead }
+    }
+    $global:PaneRead = [PSCustomObject]@{ status = 'unreadable'; text = '' }
+    function Row([string]$Desc, [string]$File = 'C:\p\Main.TcPOU (Impl)', [int]$Line = 45) {
+        [PSCustomObject]@{ Level = 2; Description = $Desc; FileName = $File; Line = $Line; Column = 1; Project = 'A\B\Plc.plcproj' }
+    }
+    function Set-Com([hashtable]$o) {
+        $d = @{ ok = $true; reason = ''; error = ''; caption = 'Error List'; allCount = 0; flagsRestored = $true; flagsChanged = $true; flagsBefore = @($true, $true, $true); ms = 12.5
+            timing = 'flagSets=3 flagSetMs=20 counts=9 countMs=1500 refilters=3 refilterMs=1450 rows=86 rowMs=1100 sleeps=4 sleepMs=400'; stage = 'done'
+            errorsTruncated = $false; warningsTruncated = $false; messagesTruncated = $false
+            errors = @(); warnings = @(); messages = @() }
+        foreach ($k in $o.Keys) { $d[$k] = $o[$k] }
+        if (-not $d.ContainsKey('errorCount')) { $d['errorCount'] = @($d.errors).Count }
+        if (-not $d.ContainsKey('warningCount')) { $d['warningCount'] = @($d.warnings).Count }
+        if (-not $d.ContainsKey('messageCount')) { $d['messageCount'] = @($d.messages).Count }
+        $global:ComRead = [PSCustomObject]$d
+    }
+    function ViaCom([hashtable]$p = @{}) { & $mod { param($h) Get-TcErrorListViaCom @h } $p }
+
+    # C1: the read fails before one row was read (the #345 case: time spent, nothing to show): the timing comes back anyway
+    Set-Com @{ ok = $false; reason = 'timeout'; allCount = 86; errorCount = -1; warningCount = -1; messageCount = -1; stage = 'errors'; ms = 36000
+        timing = 'flagSets=2 flagSetMs=30 counts=5 countMs=31000 refilters=2 refilterMs=900 rows=0 rowMs=0 sleeps=300 sleepMs=30000' }
+    $r = ViaCom @{ IncludeMessages = $false }
+    Check 'C1 failed read without any row: rejected, and comRead carries reason / stage / readMs / the timing text / the counts reached / rowsRead 0' (-not $r.accepted -and $null -ne $r.comRead -and $r.comRead.reason -eq 'timeout' -and $r.comRead.stage -eq 'errors' -and $r.comRead.readMs -eq 36000 -and $r.comRead.timing -match 'sleepMs=30000' -and $r.comRead.expected.all -eq 86 -and $null -eq $r.comRead.expected.errors -and $r.comRead.rowsRead -eq 0) (J $r.comRead)
+    Set-Com @{ ok = $false; reason = 'timeout'; allCount = 86; errorCount = 60; warningCount = -1; messageCount = -1; stage = 'warnings'; errors = @((Row 'e1'), (Row 'e2')); ms = 30000 }
+    $r = ViaCom @{}
+    Check 'C2 failed read with rows: the partial result keeps its timing, and comRead is there too (rowsRead 2, expected.errors 60)' (-not $r.accepted -and $r.partial.timing -match 'refilterMs=1450' -and $r.comRead.rowsRead -eq 2 -and $r.comRead.expected.errors -eq 60 -and $r.comRead.stage -eq 'warnings') (J @{ p = $r.partial.timing; c = $r.comRead })
+    $r = ViaCom @{ MaxRowsPerSeverity = 500 }
+    Check 'C3 the row cap is handed to the reader only when asked for (500 here, 0 below)' ($global:ReadCap -eq 500) "$($global:ReadCap)"
+    Set-Com @{ allCount = 3 }
+    $null = ViaCom @{}
+    Check 'C3 no cap asked for -> the reader is called as before (cap 0)' ($global:ReadCap -eq 0) "$($global:ReadCap)"
+
+    # C4: a capped read: counts are the full ones, data.truncated, data.rowCap; the pane lines are not matched row by row
+    $capErrs = @(1..5 | ForEach-Object { Row "'PlcTask' (350): | log $_" '' 0 })
+    $capWarns = @(1..3 | ForEach-Object { Row "warn $_" })
+    Set-Com @{ allCount = 12; errors = $capErrs; errorCount = 8; warnings = $capWarns; warningCount = 4; errorsTruncated = $true; warningsTruncated = $true }
+    $paneText = "Main.TcPOU(209) : error: C0046: Identifier 'zz' not defined`nBuild complete -- 8 errors, 4 warnings`n========== Build: 0 succeeded, 1 failed, 0 up-to-date, 0 skipped =========="
+    $r = ViaCom @{ MaxRowsPerSeverity = 500; BuildPaneText = $paneText; RequireBuildSummary = $true; ExpectErrors = $true }
+    Check 'C4 capped read accepted: truncated = true, counts.errors 8 / warnings 4 (the full counts), 5 + 3 rows, rowCap { errorsTotal 8, errorsRead 5, warningsTotal 4, warningsRead 3 }' ($r.accepted -and $r.data.truncated -eq $true -and $r.data.counts.errors -eq 8 -and $r.data.counts.warnings -eq 4 -and @($r.data.errors).Count -eq 5 -and @($r.data.warnings).Count -eq 3 -and $r.data.rowCap.errorsTotal -eq 8 -and $r.data.rowCap.errorsRead -eq 5 -and $r.data.rowCap.warningsTotal -eq 4 -and $r.data.rowCap.warningsRead -eq 3 -and $r.data.rowCap.errorsTruncated -and $r.data.rowCap.warningsTruncated) (J @{ acc = $r.accepted; reason = $r.reason; rowCap = $r.data.rowCap })
+    Check 'C4 the pane error line (C0046, in the rows that were NOT read) does not reject the capped read: noted instead' (@($r.data.comRead.notes | Where-Object { $_ -match 'capped' }).Count -eq 1) (J $r.data.comRead.notes)
+    Set-Com @{ allCount = 4; errors = @((Row 'a'), (Row 'b')); warnings = @((Row 'w1'), (Row 'w2')) }
+    $r = ViaCom @{ MaxRowsPerSeverity = 500 }
+    Check 'C5 nothing capped: no rowCap, truncated false' ($r.accepted -and $r.data.truncated -eq $false -and $null -eq $r.data.PSObject.Properties['rowCap']) (J $r.data.truncated)
+
+    # --- D: Get-TcBuildErrors hands the timing of a failed COM read on ---
+    & $mod {
+        function script:Assert-TcConnection { }
+        function script:Get-TcErrorListViaCom {
+            [CmdletBinding()] param([bool]$IncludeWarnings, [bool]$IncludeMessages, [int]$MaxMs, [int]$CapMs, [switch]$ExpectErrors, [switch]$ZeroErrorsKnown, [AllowNull()][string]$BuildPaneText, [switch]$RequireBuildSummary, [int]$MaxRowsPerSeverity = 0)
+            $global:ViaCapSeen = $MaxRowsPerSeverity
+            $global:ViaComResult
+        }
+    }
+    $comRead = [PSCustomObject]@{ reason = 'timeout'; stage = 'errors'; readMs = 36000; budgetMs = 30000; timing = 'refilters=2 refilterMs=900 rows=0 rowMs=0 sleeps=300 sleepMs=30000'; expected = [PSCustomObject]@{ all = 86; errors = $null; warnings = $null; messages = $null }; rowsRead = 0 }
+    $global:ViaComResult = [PSCustomObject]@{ accepted = $false; reason = 'com-read-failed:timeout'; data = $null; partial = $null; comRead = $comRead; elapsedMs = 36000; flagsRestored = $true; errorListCreated = $false; errorListHidden = $true }
+    & $mod { $script:TcBuildErrorsNoPaneFallback = $true }
+    $r = Get-TcBuildErrors -TimeoutSec 30
+    & $mod { $script:TcBuildErrorsNoPaneFallback = $false }
+    Check 'D1 ERRORLIST_UNAVAILABLE after a timeout with no rows: data.comRead has the timing and the stage' (-not $r.success -and $r.error.code -eq 'ERRORLIST_UNAVAILABLE' -and $r.data.comRead.timing -match 'sleepMs=30000' -and $r.data.comRead.stage -eq 'errors' -and $r.data.comRead.expected.all -eq 86) (J $r.data)
+    Check 'D1 a plain GetBuildErrors reads every row (no cap)' ($global:ViaCapSeen -eq 0) "$($global:ViaCapSeen)"
+    & $mod { $script:TcBuildErrorsRowCap = 500; $script:TcBuildErrorsNoPaneFallback = $true }
+    $null = Get-TcBuildErrors -TimeoutSec 30
+    & $mod { $script:TcBuildErrorsRowCap = 0; $script:TcBuildErrorsNoPaneFallback = $false }
+    Check 'D2 with the row cap flag (what Get-TcErrorListSummary sets for Build) the cap reaches Get-TcErrorListViaCom' ($global:ViaCapSeen -eq 500) "$($global:ViaCapSeen)"
+
+    # --- E: Build-TcProject ---
+    $sln = Join-Path $stateRoot 'Demo345\Demo345.sln'
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $sln) -Force
+    Set-Content -LiteralPath $sln -Value '' -Encoding ASCII
+    function BRow([string]$Sev, [string]$Desc, [string]$File = $null, $Line = $null, [string]$Code = $null, [string]$Project = $null) {
+        [PSCustomObject]@{ severity = $Sev; code = $Code; description = $Desc; project = $Project; file = $File; line = $Line; column = $null }
+    }
+    function LogRows([int]$N) { @(1..$N | ForEach-Object { BRow 'Error' "11/6/2026 9:11:28 AM $_ ms | 'PlcTask' (350): | log line $_" }) }
+    $c0046 = BRow 'Error' "Identifier 'x' not defined" 'C:\Demo345\plc\POUs\MAIN.TcPOU' 12 'C0046' 'plc'
+
+    & $mod {
+        param($s)
+        $script:TcSolutionPath = $s
+        $script:TcIdeConnected = $true
+        $script:UtErrors = @(); $script:UtWarnings = @(); $script:UtLastBuildInfo = 0; $script:UtRowCap = $null
+        $script:UtSettle = $null; $script:UtSeen = $null; $script:UtBuildErrorsCalls = 0
+        function script:Assert-TcConnection { }
+        function script:Get-TcSysManager { [PSCustomObject]@{ Mock = $true } }
+        function script:Find-TcIdeModalDialog { $null }
+        function script:Get-TcSolutionPlatform { [PSCustomObject]@{ platform = 'TwinCAT OS (x64)'; configuration = 'Release'; projectPlatform = 'TwinCAT OS (x64)'; platformSource = 'ActiveConfig' } }
+        function script:Get-TcBuildCoverage { @{ configuration = 'Release|TwinCAT OS (x64)'; error = $null; projects = @([PSCustomObject]@{ name = 'plc'; uniqueName = 'Demo345\plc\plc.plcproj'; configuration = 'Release'; platform = 'TwinCAT OS (x64)'; shouldBuild = $true; status = 'pending' }) } }
+        function script:Get-TcPlcProjectList { param($SysManager) @([PSCustomObject]@{ name = 'plc'; nodePath = 'TIPC^plc'; projectPath = 'TIPC^plc^plc Project'; adsPort = 851; disabled = $false; projectFile = $null }) }
+        function script:Get-TcPlcLoginState { param($SysManager, $Plc) [PSCustomObject]@{ plc = [string]$Plc.name; loggedIn = $null; source = $null; error = 'unit' } }
+        function script:Wait-TcErrorListSettled {
+            [CmdletBinding()] param([int]$PollMs = 0, [int]$StableMs = 0, [int]$MaxWaitMs = 0, [int]$SampleRows = -1)
+            $script:UtWaitCalls++
+            if ($null -ne $script:UtSettle) { return $script:UtSettle }
+            [PSCustomObject]@{ ok = $true; skipped = $false; settled = $true; reason = ''; error = ''; startCount = 5; endCount = 5; polls = 6; waitedMs = 5000; counts = '5'; newRows = @() }
+        }
+        function script:Get-TcBuildErrors {
+            [CmdletBinding()]
+            param([switch]$IncludeWarnings, [int]$TimeoutSec = 30, [switch]$ExpectErrors, [switch]$ZeroErrorsKnown, [string]$BuildPaneText, [switch]$RequireBuildSummary, [ValidateSet("Auto", "UIA")][string]$Source)
+            $script:UtBuildErrorsCalls++
+            $script:UtSeen = @{ TimeoutSec = $TimeoutSec; Cap = $script:TcBuildErrorsRowCap }
+            $e = @($script:UtErrors | ForEach-Object { $_.PSObject.Copy() })
+            $w = @($script:UtWarnings | ForEach-Object { $_.PSObject.Copy() })
+            $cap = $script:UtRowCap
+            $data = [PSCustomObject]@{
+                counts = [PSCustomObject]@{ errors = $(if ($null -ne $cap) { $cap.errorsTotal } else { $e.Count }); warnings = $(if ($null -ne $cap) { $cap.warningsTotal } else { $w.Count }); messages = 0 }
+                errors = $e; warnings = $w; truncated = ($null -ne $cap); source = 'ErrorList(COM)'
+            }
+            if ($null -ne $cap) { $data | Add-Member -NotePropertyName 'rowCap' -NotePropertyValue $cap }
+            New-TcResult -Success $true -Data $data
+        }
+        $sb = [PSCustomObject]@{ Mock = $true; Polls = 0 }
+        $sb | Add-Member -MemberType ScriptMethod -Name Build -Value { param($wait) $this.Polls = 0 }
+        $sb | Add-Member -MemberType ScriptProperty -Name BuildState -Value { $this.Polls++; if ($this.Polls -le 1) { 2 } else { 3 } }
+        $sb | Add-Member -MemberType ScriptProperty -Name LastBuildInfo -Value { $script:UtLastBuildInfo }
+        function script:Invoke-TcComRetry {
+            param([int]$MaxRetries, [string]$OperationName, [int]$TimeoutSec, [scriptblock]$ScriptBlock)
+            if ($OperationName -eq 'LastBuildInfo' -and $null -eq $script:UtLastBuildInfo) { throw 'unit: LastBuildInfo not readable' }
+            & $ScriptBlock
+        }
+        $script:TcDte = [PSCustomObject]@{ Solution = [PSCustomObject]@{ SolutionBuild = $sb }; ToolWindows = $null }
+    } $sln
+    function Set-Scenario($Errors, $Warnings, $LastBuildInfo, $RowCap = $null, $Settle = $null) {
+        & $mod { param($e, $w, $l, $c, $s) $script:UtErrors = @($e); $script:UtWarnings = @($w); $script:UtLastBuildInfo = $l; $script:UtRowCap = $c; $script:UtSettle = $s; $script:UtSeen = $null; $script:UtBuildErrorsCalls = 0; $script:UtWaitCalls = 0
+            $script:TcBuildRequiredLocal = @{}
+            Remove-Item -Path (Join-Path $env:TCAUTO_STATE_DIR 'build-required.json*') -Force -ErrorAction SilentlyContinue } $Errors $Warnings $LastBuildInfo $RowCap $Settle
+    }
+    function Get-Seen { & $mod { $script:UtSeen } }
+    function Get-Calls { & $mod { $script:UtBuildErrorsCalls } }
+    function CapObj([bool]$ErrTrunc, [int]$ErrTotal, [int]$ErrRead, [bool]$WarnTrunc, [int]$WarnTotal, [int]$WarnRead) {
+        [PSCustomObject]@{ maxRowsPerSeverity = 500; errorsTruncated = $ErrTrunc; warningsTruncated = $WarnTrunc; errorsTotal = $ErrTotal; warningsTotal = $WarnTotal; errorsRead = $ErrRead; warningsRead = $WarnRead }
+    }
+
+    # E1: the list keeps growing for the whole wait -> ERRORLIST_NOT_SETTLED, nothing is read
+    $ns = [PSCustomObject]@{ ok = $true; skipped = $false; settled = $false; reason = ''; error = ''; startCount = 40; endCount = 213; polls = 31; waitedMs = 30020; counts = '40,52,67,213'
+        newRows = @([PSCustomObject]@{ category = 'runtime'; description = "'PlcTask' (350): | cycle 41"; file = $null; line = 0 }, [PSCustomObject]@{ category = 'build'; description = 'Identifier y not defined'; file = 'MAIN.TcPOU'; line = 7 }) }
+    Set-Scenario @() @() 0 $null $ns
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E1 list never settles: ERRORLIST_NOT_SETTLED, success false' (-not $r.success -and $r.error.code -eq 'ERRORLIST_NOT_SETTLED') (J $r.error)
+    $d = $r.data
+    Check 'E1 completeBuild false, codeVerified null (both present), buildSucceeded null' ($d.completeBuild -eq $false -and $null -ne $d.PSObject.Properties['codeVerified'] -and $null -eq $d.codeVerified -and $null -eq $d.buildSucceeded) (J $d)
+    Check 'E1 data: startCount 40, endCount 213, newRows with category and text, waitedSec 30' ($d.startCount -eq 40 -and $d.endCount -eq 213 -and @($d.newRows).Count -eq 2 -and $d.newRows[0].category -eq 'runtime' -and $d.newRows[0].text -match 'cycle 41' -and $d.newRows[1].category -eq 'build' -and $d.waitedSec -eq 30) (J $d)
+    Check 'E1 the Error List was not read (Get-TcBuildErrors not called), BUILD_REQUIRED recorded' ((Get-Calls) -eq 0 -and $null -ne $d.buildRequired) "calls=$(Get-Calls) $($d.buildRequired)"
+    Check 'E1 the hint: PLC / target keeps writing log, stop it (PlcLogout or Config), run BuildProject again' ($r.error.hint -match 'log' -and $r.error.hint -match 'Exit-TcPlcOnline|PlcLogout' -and $r.error.hint -match 'Build-TcProject|BuildProject') $r.error.hint
+
+    # E2: settled -> the read gets the 60 s limit and the 500 row cap; clean list -> success as before
+    Set-Scenario @() @() 0
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    $seen = Get-Seen
+    Check 'E2 settled list: read with TimeoutSec 60 and row cap 500, build success, completeBuild true' ($r.success -and $r.data.completeBuild -eq $true -and $seen.TimeoutSec -eq 60 -and $seen.Cap -eq 500) (J @{ seen = $seen; ok = $r.success })
+    Check 'E2 the wait is reported (errorListSettle.settled)' ($r.data.errorListSettle.settled -eq $true -and $r.data.errorListSettle.waitedMs -eq 5000) (J $r.data.errorListSettle)
+    $skipped = [PSCustomObject]@{ ok = $true; skipped = $true; settled = $true; reason = 'no-window'; error = ''; startCount = $null; endCount = $null; polls = 0; waitedMs = 0; counts = ''; newRows = @() }
+    Set-Scenario @() @() 0 $null $skipped
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E2b no Error List window (wait skipped): the read goes on as before, no errorListSettle field' ($r.success -and $null -eq $r.data.PSObject.Properties['errorListSettle'] -and (Get-Calls) -eq 1) (J $r.data)
+    $failed = [PSCustomObject]@{ ok = $false; skipped = $false; settled = $true; reason = 'com-error'; error = 'busy'; startCount = $null; endCount = $null; polls = 0; waitedMs = 0; counts = ''; newRows = @() }
+    Set-Scenario @() @() 0 $null $failed
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E2c the wait itself failed (COM error): not a reason to stop, the read goes on, the error is reported in errorListSettle.error' ($r.success -and (Get-Calls) -eq 1 -and $r.data.errorListSettle.error -match 'com-error: busy') (J $r.data.errorListSettle)
+
+    # E3..E5: the three verdicts of the cap
+    # E3: 500 Error rows read, all runtime log rows, more were left -> ERRORLIST_TRUNCATED
+    Set-Scenario (LogRows 500) @() 0 (CapObj $true 1300 500 $false 0 0)
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    $d = $r.data
+    Check 'E3 500 Error rows read, all runtime log rows, 1300 in the list: ERRORLIST_TRUNCATED, success false' (-not $r.success -and $r.error.code -eq 'ERRORLIST_TRUNCATED' -and $r.error.message -match '1300') (J $r.error)
+    Check 'E3 codeVerified null, completeBuild false, rowCap in data, the log rows in runtimeMessages, BUILD_REQUIRED recorded' ($null -eq $d.codeVerified -and $d.completeBuild -eq $false -and $d.rowCap.errorsTotal -eq 1300 -and @($d.runtimeMessages).Count -eq 500 -and @($d.errorItems).Count -eq 0 -and $null -ne $d.buildRequired) (J @{ cv = $d.codeVerified; cb = $d.completeBuild; rc = $d.rowCap; rm = @($d.runtimeMessages).Count })
+    Check 'E3 the hint names the log writer and BuildProject' ($r.error.hint -match 'log' -and $r.error.hint -match 'Build-TcProject|BuildProject') $r.error.hint
+    # E3b: LastBuildInfo unreadable: still truncated-only (not a success by default either)
+    Set-Scenario (LogRows 500) @() $null (CapObj $true 1300 500 $false 0 0)
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E3b LastBuildInfo unreadable + the same list: ERRORLIST_TRUNCATED as well' (-not $r.success -and $r.error.code -eq 'ERRORLIST_TRUNCATED') (J $r.error)
+    # E3c: a build that already failed (LastBuildInfo 1) stays BUILD_FAILED, the cap only adds the fields
+    Set-Scenario (LogRows 500) @() 1 (CapObj $true 1300 500 $false 0 0)
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E3c LastBuildInfo 1 (build failed) + 500 log rows: BUILD_FAILED stays (not ERRORLIST_TRUNCATED), rowCap and errorItemsTruncated in data' (-not $r.success -and $r.error.code -eq 'BUILD_FAILED' -and $r.data.errorItemsTruncated -eq $true -and $r.data.rowCap.errorsTotal -eq 1300) (J @{ code = $r.error.code; t = $r.data.errorItemsTruncated })
+
+    # E4: a compile error among the rows that were read -> the build failed, those Error rows come back
+    Set-Scenario (@(LogRows 499) + $c0046) @() 1 (CapObj $true 900 500 $false 0 0)
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E4 499 log rows + 1 C0046 read, more left, LastBuildInfo 1: BUILD_FAILED, errorItems = the C0046, 499 in runtimeMessages' (-not $r.success -and $r.error.code -eq 'BUILD_FAILED' -and @($r.data.errorItems).Count -eq 1 -and $r.data.errorItems[0].code -eq 'C0046' -and @($r.data.runtimeMessages).Count -eq 499 -and $r.data.errors -eq 1) (J @{ code = $r.error.code; items = @($r.data.errorItems).Count })
+    Set-Scenario (@(LogRows 499) + $c0046) @() $null (CapObj $true 900 500 $false 0 0)
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E4b the same with LastBuildInfo unreadable: the Error List decides, BUILD_FAILED (the compile error was read), not ERRORLIST_TRUNCATED' (-not $r.success -and $r.error.code -eq 'BUILD_FAILED' -and $r.data.decidedBy -eq 'ErrorList') (J @{ code = $r.error.code; by = $r.data.decidedBy })
+
+    # E5: fewer than 500 Error rows, only the warnings are capped -> codeVerified as before, only warningItems flagged
+    $warns = @(1..500 | ForEach-Object { BRow 'Warning' "unused variable v$_" 'C:\Demo345\plc\POUs\MAIN.TcPOU' $_ 'C0195' 'plc' })
+    Set-Scenario @() $warns 0 (CapObj $false 0 0 $true 740 500)
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    $d = $r.data
+    Check 'E5 0 errors, warnings capped (500 of 740): success, codeVerified true, completeBuild true (as before)' ($r.success -and $d.codeVerified -eq $true -and $d.completeBuild -eq $true) (J @{ ok = $r.success; cv = $d.codeVerified; cb = $d.completeBuild })
+    Check 'E5 only the warnings are flagged: warningItemsTruncated, rowCap.warningsTotal 740, 500 warning rows, warnings count = the total 740, no errorItemsTruncated' ($d.warningItemsTruncated -eq $true -and $null -eq $d.PSObject.Properties['errorItemsTruncated'] -and $d.rowCap.warningsTotal -eq 740 -and @($d.warningItems).Count -eq 500 -and $d.warnings -eq 740) (J @{ wt = $d.warningItemsTruncated; w = $d.warnings; items = @($d.warningItems).Count })
+    # E5b: some Error rows (fewer than the cap), all runtime, none capped -> success as before (the old runtime-log rule, no new code)
+    Set-Scenario (LogRows 7) @() 0 (CapObj $false 7 7 $true 740 500)
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E5b 7 runtime Error rows (not capped) + capped warnings: success as before, codeVerified true, not ERRORLIST_TRUNCATED' ($r.success -and $r.data.codeVerified -eq $true -and $r.data.warningItemsTruncated -eq $true) (J @{ ok = $r.success; code = $r.error.code })
+}
+finally {
+    if ((Test-Path -LiteralPath $stateRoot) -and ((Split-Path -Leaf $stateRoot) -like 'tcauto-unit-345-*')) {
+        Remove-Item -LiteralPath $stateRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+"failed: $fail"
+exit $fail
