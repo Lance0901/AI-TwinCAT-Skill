@@ -180,8 +180,20 @@ try {
     Check 'E4 caption of an unknown language -> scope-unknown' (-not $v.accept -and $v.reason -match '^scope-unknown') (J $v)
     $v = & $verdict (& $com -all 4) 1 0 3
     Check 'E5 isolated reads (3) do not add up to the all-flags count (4) -> severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch') (J $v)
+    # #340: runtime log rows that arrive while the isolated reads run make the isolated total larger than the all-on count
+    $v340 = { param($all, $iso, $explainable, $rows)
+        & $mod { param($c, $iso, $ex, $r) Get-TcErrorListComVerdict -Com $c -ErrorRows 1 -IsolatedTotal $iso -ExplainableRows $ex -DiffRows $r } (& $com -all $all) $iso $explainable $rows }
+    $logRows = @(1..3 | ForEach-Object { [PSCustomObject]@{ severity = 'Message'; description = "11/30/2026 1:36:0$_ AM | 'PlcTask' (350): #340 diag log row $_" } })
+    $v = & $v340 3 6 3 $logRows
+    Check 'E5b 3 log rows arrived during the read (isolated 6, all-on 3), 3 Message rows can explain them -> accepted with a note' ($v.accept -and (@($v.notes) -join ' ') -match '3 row\(s\) arrived' -and (@($v.notes) -join ' ') -match "diag log row 3") (J $v)
+    $v = & $v340 3 6 2 $logRows
+    Check 'E5c surplus 3 but only 2 rows can be explained -> severity-isolation-mismatch that names the surplus rows (category + text)' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch' -and $v.reason -match 'more than Message' -and $v.reason -match "Message: .*diag log row 3") (J $v)
+    $v = & $v340 4 3 9 $logRows
+    Check 'E5d fewer isolated rows than the all-on count -> still severity-isolation-mismatch (a lagged Count), rows read are named' (-not $v.accept -and $v.reason -match '1 row\(s\) fewer' -and $v.reason -match 'diag log row') (J $v)
+    $v = & $v340 3 6 0 $null
+    Check 'E5e no explainable rows given (default) -> a surplus is a mismatch as before' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch') (J $v)
     $v = & $verdict (& $com -all 3) 1 1 3
-    Check 'E6 a row whose ErrorLevel disagrees with its flag (S4) -> error-level-mismatch' (-not $v.accept -and $v.reason -match '^error-level-mismatch') (J $v)
+    Check 'E6a row whose ErrorLevel disagrees with its flag (S4) -> error-level-mismatch' (-not $v.accept -and $v.reason -match '^error-level-mismatch') (J $v)
     $v = & $verdict (& $com -all 1) 0 0 1 $true
     Check 'E7 the build failed (ExpectErrors) and the COM list has no error row -> expected-errors-none-read' (-not $v.accept -and $v.reason -match '^expected-errors-none-read') (J $v)
     $v = & $verdict (& $com -all 1) 0 0 1 $false
