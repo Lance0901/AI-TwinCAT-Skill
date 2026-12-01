@@ -404,6 +404,12 @@ function Get-TcErrorListComVerdict {
         cross-checks above catch them, which is why the deciding callers require the summary.
     .PARAMETER Com
         Read-TcErrorListCom result: ok, reason, caption, allCount, flagsRestored.
+    .PARAMETER ExplainableRows
+        #340: rows that may have arrived during the read without being a build row = Message rows + Error / Warning rows that
+        Get-TcRuntimeLogKind calls 'runtime'. An isolated total above the all-on count by at most this many is accepted (note);
+        0 (default) = the sums must be equal.
+    .PARAMETER DiffRows
+        Rows read (objects with severity, description) for the text of a mismatch: the last rows are named in the reason.
     .PARAMETER ErrorRows
         Number of rows read under ShowErrors only.
     .PARAMETER LevelMismatchRows
@@ -448,9 +454,11 @@ function Get-TcErrorListComVerdict {
         [AllowNull()][object]$PaneSummary = $null,
         [switch]$Standalone,
         [AllowNull()][object]$StaleSummary = $null,
-        [switch]$ZeroErrorsKnown
+        [switch]$ZeroErrorsKnown,
+        [int]$ExplainableRows = 0,
+        [AllowNull()][object[]]$DiffRows = $null
     )
-    $notes = [System.Collections.Generic.List[string]]::new()
+    $notes =[System.Collections.Generic.List[string]]::new()
     $flagsOk = $true
     if ($null -ne $Com.PSObject.Properties['flagsRestored']) { $flagsOk = [bool]$Com.flagsRestored }
     $restoreText = 'the Error List Errors / Warnings / Messages buttons could not be set back to their earlier state'
@@ -471,7 +479,28 @@ function Get-TcErrorListComVerdict {
     if ($scope.kind -eq 'partial') { return (& $verdict $false "scope-not-entire: the Error List caption is '$([string]$Com.caption)' (scope '$($scope.scope)'), the list is filtered") }
     if ($scope.kind -eq 'unknown') { return (& $verdict $false "scope-unknown: the Error List caption '$([string]$Com.caption)' is not a known Entire Solution caption") }
     if ($IsolatedTotal -ne [int]$Com.allCount) {
-        return (& $verdict $false "severity-isolation-mismatch: errors+warnings+messages read one flag at a time = $IsolatedTotal, all flags on = $([int]$Com.allCount)")
+        # #340: the target writes runtime log rows into the list while it is read (the all-on count comes first, the isolated reads
+        # take seconds), so the isolated reads can hold MORE rows than the all-on count. That surplus is accepted when Message /
+        # runtime-log rows (-ExplainableRows) can account for all of it; fewer rows than the all-on count, or a surplus that
+        # Message / runtime-log rows cannot explain, is still a mismatch (a Count that lagged: #336).
+        $diff = $IsolatedTotal - [int]$Com.allCount
+        $sample = ''
+        if ($null -ne $DiffRows -and @($DiffRows).Count -gt 0) {
+            $take = [Math]::Min(10, [Math]::Max(1, [Math]::Abs($diff)))
+            $tail = @($DiffRows | Select-Object -Last $take | ForEach-Object {
+                    $t = [string]$_.description
+                    if ($t.Length -gt 80) { $t = $t.Substring(0, 80) + '...' }
+                    "$([string]$_.severity): $t"
+                })
+            $sample = "; last row(s) read: " + ($tail -join ' || ')
+        }
+        if ($diff -gt 0 -and $diff -le $ExplainableRows) {
+            $notes.Add("$diff row(s) arrived in the Error List while it was read (runtime log; Message / runtime-log rows, not a build row)$sample")
+        }
+        else {
+            $dir = if ($diff -gt 0) { "$diff row(s) more than the all-on count, more than Message / runtime-log rows ($ExplainableRows) can explain" } else { "$(-$diff) row(s) fewer than the all-on count" }
+            return (& $verdict $false "severity-isolation-mismatch: errors+warnings+messages read one flag at a time = $IsolatedTotal, all flags on = $([int]$Com.allCount) ($dir)$sample")
+        }
     }
     if ($LevelMismatchRows -gt 0) {
         return (& $verdict $false "error-level-mismatch: $LevelMismatchRows row(s) have an ErrorLevel that does not fit the Show* flag they were read under")
@@ -897,7 +926,14 @@ function Get-TcErrorListViaCom {
         $staleSummary = $null
         if ($standalone) { $staleSummary = ConvertFrom-TcBuildPaneSummary -Text $paneText -LastOnly }
 
+        # #340: runtime log rows that arrive during the read can make the isolated total larger than the all-on count
+        $runtimeEw = @(@($items.Error) + @($items.Warning) | Where-Object { (Get-TcRuntimeLogKind $_) -eq 'runtime' }).Count
+        $diffRows = @(
+            @($items.Error | ForEach-Object { [PSCustomObject]@{ severity = 'Error'; description = $_.description } }) +
+            @($items.Warning | ForEach-Object { [PSCustomObject]@{ severity = 'Warning'; description = $_.description } }) +
+            @($items.Message | ForEach-Object { [PSCustomObject]@{ severity = 'Message'; description = $_.description } }))
         $verdict = Get-TcErrorListComVerdict -Com $com -ErrorRows ([int]$com.errorCount) -LevelMismatchRows $levelMismatch -IsolatedTotal $isolatedTotal `
+            -ExplainableRows ($runtimeEw + [int]$com.messageCount) -DiffRows $diffRows `
             -ExpectErrors:$ExpectErrors -PaneLines $(if ($freshPane) { $paneLines } else { $null }) -ErrorItems $items.Error.ToArray() `
             -RequireBuildSummary:$RequireBuildSummary -PaneSummary $paneSummary `
             -Standalone:$standalone -StaleSummary $staleSummary -ZeroErrorsKnown:$ZeroErrorsKnown
