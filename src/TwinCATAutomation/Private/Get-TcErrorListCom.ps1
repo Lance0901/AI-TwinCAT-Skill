@@ -391,7 +391,10 @@ function Get-TcErrorListComVerdict {
           - it failed (reason com-read-failed:<why>; errorlist-create-failed when the Error List window did not exist and could not be created)
           - the Error List scope is not provably Entire Solution (scope-not-entire / scope-unknown): the list is filtered
             and a filtered list answers 0 rows without an error
-          - isolation (severity by one Show* flag at a time) does not add up: sum of the three reads != all-flags count
+          - isolation (severity by one Show* flag at a time) does not add up: sum of the three reads != all-flags count.
+            Exception (re #340 / #345, Polar2): with -RequireBuildSummary, an end summary of THIS build whose error count equals the
+            error rows read, and an error read that was complete (not capped), the read is accepted with warningsIncomplete = $true
+            and warningsIncompleteReason: the error rows are proven by the summary, only warnings / messages are in doubt
           - the host's ErrorLevel table (DTE 15) disagrees with the flag a row was read under (error-level-mismatch)
           - the caller knows the build / check failed (-ExpectErrors) and no error row was read
           - -RequireBuildSummary and the pane of THIS build has no end summary (build-summary-missing), or the summary says
@@ -457,7 +460,8 @@ function Get-TcErrorListComVerdict {
     $restoreText = 'the Error List Errors / Warnings / Messages buttons could not be set back to their earlier state'
     if ($null -ne $Com.PSObject.Properties['restoreNote'] -and -not [string]::IsNullOrWhiteSpace([string]$Com.restoreNote)) { $restoreText += " ($([string]$Com.restoreNote))" }
     $by = $null
-    $verdict = { param([bool]$Accept, [string]$Reason) [PSCustomObject]@{ accept = $Accept; reason = $Reason; notes = $notes.ToArray(); flagsRestored = $flagsOk; verifiedBy = $by } }
+    $warnWhy = $null
+    $verdict = { param([bool]$Accept, [string]$Reason) [PSCustomObject]@{ accept = $Accept; reason = $Reason; notes = $notes.ToArray(); flagsRestored = $flagsOk; verifiedBy = $by; warningsIncomplete = ($null -ne $warnWhy); warningsIncompleteReason = $warnWhy } }
     if (-not [bool]$Com.ok) {
         if ([string]$Com.reason -eq 'errorlist-create-failed') { return (& $verdict $false 'errorlist-create-failed') }
         $why = [string]$Com.reason
@@ -472,7 +476,16 @@ function Get-TcErrorListComVerdict {
     if ($scope.kind -eq 'partial') { return (& $verdict $false "scope-not-entire: the Error List caption is '$([string]$Com.caption)' (scope '$($scope.scope)'), the list is filtered") }
     if ($scope.kind -eq 'unknown') { return (& $verdict $false "scope-unknown: the Error List caption '$([string]$Com.caption)' is not a known Entire Solution caption") }
     if ($IsolatedTotal -ne [int]$Com.allCount) {
-        return (& $verdict $false "severity-isolation-mismatch: errors+warnings+messages read one flag at a time = $IsolatedTotal, all flags on = $([int]$Com.allCount)")
+        $isoText = "severity-isolation-mismatch: errors+warnings+messages read one flag at a time = $IsolatedTotal, all flags on = $([int]$Com.allCount)"
+        # Polar2 (re #340 / #345): 0 errors / 147 warnings read one flag at a time, 0 with all flags on, on every build. The error
+        # rows stand on their own when the summary of THIS build gives the same error count and the error read was complete: the
+        # mismatch is then put on the warnings / messages (data.warningsIncomplete), it does not block. Anything else stays closed.
+        $errorsReadWhole = (-not $RowsTruncated) -and ($null -eq $Com.PSObject.Properties['errorsComplete'] -or [bool]$Com.errorsComplete)
+        $summaryErrors = $null
+        if ($RequireBuildSummary -and $null -ne $PaneSummary -and [bool]$PaneSummary.found -and $null -ne $PaneSummary.errors) { $summaryErrors = [int]$PaneSummary.errors }
+        if ($null -eq $summaryErrors -or $summaryErrors -ne $ErrorRows -or -not $errorsReadWhole) { return (& $verdict $false $isoText) }
+        $warnWhy = "$isoText; the error rows ($ErrorRows) match the build summary of this build, so only the warning / message rows are in doubt"
+        $notes.Add("warning / message rows not verified: $warnWhy")
     }
     if ($LevelMismatchRows -gt 0) {
         return (& $verdict $false "error-level-mismatch: $LevelMismatchRows row(s) have an ErrorLevel that does not fit the Show* flag they were read under")
@@ -948,6 +961,11 @@ function Get-TcErrorListViaCom {
             scope     = [PSCustomObject]@{ before = [string]$com.caption; after = [string]$com.caption; entire = $true; switched = $false }
         }
         if ($IncludeWarnings) { $data | Add-Member -NotePropertyName 'warnings' -NotePropertyValue $items.Warning.ToArray() }
+        if ([bool]$verdict.warningsIncomplete) {
+            # re #340 / #345: error rows proven by the build summary, warnings / messages not (Get-TcErrorListReadState -> WARNINGS_INCOMPLETE)
+            $data | Add-Member -NotePropertyName 'warningsIncomplete' -NotePropertyValue $true
+            $data | Add-Member -NotePropertyName 'warningsIncompleteReason' -NotePropertyValue ([string]$verdict.warningsIncompleteReason)
+        }
         if ($errorsTruncated -or $warningsTruncated) {
             # re #345: the rows were capped (MaxRowsPerSeverity); counts.* is the full count, errors / warnings the first rows
             $data | Add-Member -NotePropertyName 'rowCap' -NotePropertyValue ([PSCustomObject]@{

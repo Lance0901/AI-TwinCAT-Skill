@@ -1,4 +1,4 @@
-# Unit: Build-TcProject decides success from the Error List; with the COM source a COM list is accepted only with an
+﻿# Unit: Build-TcProject decides success from the Error List; with the COM source a COM list is accepted only with an
 # end summary of THIS build's output pane (review #332 M1). Behaviour tests: the real Build-TcProject, Get-TcErrorListSummary,
 # Get-TcBuildErrors and Get-TcErrorListViaCom run; only the IDE (DTE, build pane), the C# reader result and the UIA scan are mocked.
 #   S  failedProjects = $null (LastBuildInfo unreadable), pane unreadable, COM 0 rows, UIA cannot read -> NOT success (BUILD_STATUS_UNKNOWN)
@@ -122,6 +122,23 @@ try {
     $global:PaneRead = [PSCustomObject]@{ status = 'read'; name = 'Build'; guid = '{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}'; index = 1; matchedBy = 'guid'; text = "Generate code...`r`nBuild complete -- 0 errors, 0 warnings : ready for download"; panes = @(); error = $null }
     $r = Run-Build
     Check 'T1 summary "Build complete -- 0 errors" + COM 0 rows (Entire Solution): accepted, success, source COM' ($r.success -and $r.data.errorListSource -eq 'ErrorList(COM)' -and $r.data.buildSucceeded -eq $true -and $global:ReadCalls -eq 1 -and $global:UiaCalls -eq 0) (J $r.data.errorListSource)
+
+    # --- X (re #340 / #345, Polar2): 0 errors + warnings one flag at a time, 0 with all flags on, summary 0 errors -> complete build,
+    # warnings flagged (WARNINGS_INCOMPLETE, data.warningsIncomplete / warningsIncompleteReason)
+    $global:PaneRead = [PSCustomObject]@{ status = 'read'; name = 'Build'; guid = '{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}'; index = 1; matchedBy = 'guid'; text = "Generate code...`r`nBuild complete -- 0 errors, 2 warnings : ready for download"; panes = @(); error = $null }
+    Set-Com @{ allCount = 0; warnings = @((Row 'unused a' 'C:\p\Main.TcPOU (Impl)' 10), (Row 'unused b' 'C:\p\Main.TcPOU (Impl)' 11)) }
+    $r = Run-Build
+    Check 'X1 isolation mismatch only on warnings, summary 0 errors: success, codeVerified, completeBuild true' ($r.success -and $r.data.codeVerified -eq $true -and $r.data.completeBuild -eq $true -and $null -eq $r.data.PSObject.Properties['errorListError']) (J @{ s = $r.success; cv = $r.data.codeVerified; cb = $r.data.completeBuild; el = $r.data.errorListError; err = $r.error })
+    Check 'X1 flagged: data.warningsIncomplete true, warningsIncompleteReason has both numbers, warningCodes WARNINGS_INCOMPLETE, not CODE_NOT_VERIFIED' ($r.data.warningsIncomplete -eq $true -and [string]$r.data.warningsIncompleteReason -match '^severity-isolation-mismatch: .*= 2, all flags on = 0' -and @($r.data.warningCodes) -contains 'WARNINGS_INCOMPLETE' -and @($r.data.warningCodes) -notcontains 'CODE_NOT_VERIFIED') (J @{ wi = $r.data.warningsIncomplete; wr = $r.data.warningsIncompleteReason; wc = $r.data.warningCodes })
+    $global:PaneRead = [PSCustomObject]@{ status = 'read'; name = 'Build'; guid = '{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}'; index = 1; matchedBy = 'guid'; text = "Generate code...`r`n========== Build: 1 succeeded, 0 failed, 0 up-to-date, 0 skipped =========="; panes = @(); error = $null }
+    $r = Run-Build
+    Check 'X2 same mismatch, summary without an error count: errors not proven -> completeBuild false, ERRORLIST_UNVERIFIED, severity-isolation-mismatch' ($r.data.completeBuild -ne $true -and $r.data.errorListError -eq 'ERRORLIST_UNVERIFIED' -and [string]$r.data.errorListFallbackReason -match '^severity-isolation-mismatch' -and $null -eq $r.data.PSObject.Properties['warningsIncomplete']) (J @{ s = $r.success; cb = $r.data.completeBuild; el = $r.data.errorListError; fr = $r.data.errorListFallbackReason })
+    Set-Com @{ allCount = 0 }
+    $global:PaneRead = [PSCustomObject]@{ status = 'read'; name = 'Build'; guid = '{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}'; index = 1; matchedBy = 'guid'; text = "Generate code...`r`nBuild complete -- 0 errors, 0 warnings : ready for download"; panes = @(); error = $null }
+    Set-Com @{ allCount = 3; errorCount = 1; errors = @() }
+    $r = Run-Build
+    Check 'X3 error rows counted 1 one flag at a time but none fetched / all flags 3 vs isolated 1: summary 0 errors != 1 -> blocked (completeBuild false, ERRORLIST_UNVERIFIED)' ($r.data.completeBuild -ne $true -and $r.data.errorListError -eq 'ERRORLIST_UNVERIFIED') (J @{ s = $r.success; cb = $r.data.completeBuild; el = $r.data.errorListError; fr = $r.data.errorListFallbackReason })
+    Set-Com @{ allCount = 0 }
 
     # --- U: summary says 2 errors, the (filtered) COM list shows 1 -> rejected, UIA cannot read
     $global:PaneRead = [PSCustomObject]@{ status = 'read'; name = 'Build'; guid = '{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}'; index = 1; matchedBy = 'guid'; text = "C:\p\Main.TcPOU(209) : error: C0046: Identifier 'a' not defined`r`nC:\p\Main.TcPOU(210) : error: C0046: Identifier 'b' not defined`r`nBuild complete -- 2 errors, 0 warnings"; panes = @(); error = $null }
