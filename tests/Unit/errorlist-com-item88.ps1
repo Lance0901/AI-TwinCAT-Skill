@@ -1,4 +1,4 @@
-# Unit: Error List read through COM (DTE2 ErrorList.ErrorItems), item 88, re #320 / #329 / #300; review fixes of PR #332.
+﻿# Unit: Error List read through COM (DTE2 ErrorList.ErrorItems), item 88, re #320 / #329 / #300; review fixes of PR #332.
 # No IDE / runtime: the C# reader's result and the UIA scan are MOCKED; the parsing, mapping and fallback decisions
 # are the real code. The C# algorithm itself (flags, retry, lag) is driven with a fake source in errorlist-com-reader-332.ps1,
 # Build-TcProject end to end in build-errorlist-com-m1-332.ps1.
@@ -180,6 +180,31 @@ try {
     Check 'E4 caption of an unknown language -> scope-unknown' (-not $v.accept -and $v.reason -match '^scope-unknown') (J $v)
     $v = & $verdict (& $com -all 4) 1 0 3
     Check 'E5 isolated reads (3) do not add up to the all-flags count (4) -> severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch') (J $v)
+    # re #340 / #345 (Polar2): isolation does not add up, but the error rows are proven by THIS build's summary -> accepted, warnings flagged
+    $sum0 = [PSCustomObject]@{ found = $true; errors = 0; failedProjects = 0; lines = @('Build complete -- 0 errors, 147 warnings') }
+    $v = & $verdict (& $com -all 0) 0 0 147 $false $null $null $true $sum0
+    Check 'E5b Polar2: 0+147+0 one flag at a time, 0 all flags on, summary says 0 errors (RequireBuildSummary) -> accepted, warningsIncomplete with both numbers' ($v.accept -and $v.warningsIncomplete -and [string]$v.warningsIncompleteReason -match '^severity-isolation-mismatch: .*= 147, all flags on = 0' -and (@($v.notes) -join ' ') -match 'warning / message rows not verified') (J $v)
+    $sum1 = [PSCustomObject]@{ found = $true; errors = 1; failedProjects = 1; lines = @('Build complete -- 1 errors, 147 warnings') }
+    $v = & $verdict (& $com -all 0) 0 0 147 $false $null $null $true $sum1
+    Check 'E5c summary says 1 error, 0 error rows read, isolation mismatch -> still rejected severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch' -and -not $v.warningsIncomplete) (J $v)
+    $sumN = [PSCustomObject]@{ found = $true; errors = $null; failedProjects = 0; lines = @('========== Build: 1 succeeded, 0 failed ==========') }
+    $v = & $verdict (& $com -all 0) 0 0 147 $false $null $null $true $sumN
+    Check 'E5d summary without an error count (MSBuild line only) -> still rejected severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch') (J $v)
+    $v = & $verdict (& $com -all 0) 0 0 147 $false $null $null $false $null
+    Check 'E5e no build summary required (GetBuildErrors by itself) -> still rejected severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch') (J $v)
+    $v = & $mod { param($c, $s) Get-TcErrorListComVerdict -Com $c -ErrorRows 0 -IsolatedTotal 147 -RequireBuildSummary -PaneSummary $s -RowsTruncated } (& $com -all 0) $sum0
+    Check 'E5f error rows capped (RowsTruncated) -> still rejected severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch') (J $v)
+    $cInc = & $com -all 0
+    $cInc | Add-Member -NotePropertyName errorsComplete -NotePropertyValue $false
+    $v = & $verdict $cInc 0 0 147 $false $null $null $true $sum0
+    Check 'E5g error read not complete (errorsComplete false) -> still rejected severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch') (J $v)
+    $v = & $verdict (& $com -all 0) 0 1 147 $false $null $null $true $sum0
+    Check 'E5h isolation relaxed but a row ErrorLevel disagrees with its flag -> error-level-mismatch (not relaxed)' (-not $v.accept -and $v.reason -match '^error-level-mismatch') (J $v)
+    $paneOne = & $mod { ConvertFrom-TcBuildPaneDiagnostics -Text "A.TcPOU(1) : error: C0046: a" }
+    $v = & $verdict (& $com -all 0) 0 0 147 $false $paneOne $null $true $sum0
+    Check 'E5i isolation relaxed but the build pane lists an error line that was not read -> fewer-errors-than-build-pane (not relaxed)' (-not $v.accept -and $v.reason -match '^fewer-errors-than-build-pane') (J $v)
+    $v = & $verdict (& $com -all 3) 1 0 3
+    Check 'E5j isolation adds up -> accepted without warningsIncomplete' ($v.accept -and -not $v.warningsIncomplete -and $null -eq $v.warningsIncompleteReason) (J $v)
     $v = & $verdict (& $com -all 3) 1 1 3
     Check 'E6 a row whose ErrorLevel disagrees with its flag (S4) -> error-level-mismatch' (-not $v.accept -and $v.reason -match '^error-level-mismatch') (J $v)
     $v = & $verdict (& $com -all 1) 0 0 1 $true
@@ -351,6 +376,22 @@ try {
     Set-Com @{ allCount = 3; errors = @((Row 2 'e')); warnings = @((Row 2 'w')) }
     $r = ViaCom @{}
     Check 'F10 isolated reads add up to 2 but all-flags count is 3 -> rejected severity-isolation-mismatch' (-not $r.accepted -and $r.reason -match '^severity-isolation-mismatch') (J $r)
+    # re #340 / #345 end to end: Polar2 shape through the real Get-TcErrorListViaCom
+    $polarPane = "Generate code...`nBuild complete -- 0 errors, 3 warnings : ready for download"
+    Set-Com @{ allCount = 0; errors = @(); warnings = @((Row 2 'w1'), (Row 2 'w2'), (Row 2 'w3')) }
+    $r = ViaCom @{ BuildPaneText = $polarPane; RequireBuildSummary = $true }
+    Check 'F10b 0+3 isolated, 0 all flags on, summary 0 errors -> accepted, data.warningsIncomplete + reason, counts.errors 0' ($r.accepted -and $r.data.warningsIncomplete -eq $true -and [string]$r.data.warningsIncompleteReason -match '^severity-isolation-mismatch' -and $r.data.counts.errors -eq 0 -and @($r.data.warnings).Count -eq 3) (J @{ acc = $r.accepted; reason = $r.reason; wi = $r.data.warningsIncomplete; wr = $r.data.warningsIncompleteReason })
+    $r = ViaCom @{ BuildPaneText = "Generate code...`nBuild complete -- 1 errors, 3 warnings"; RequireBuildSummary = $true }
+    Check 'F10c same list, summary says 1 error -> rejected severity-isolation-mismatch' (-not $r.accepted -and $r.reason -match '^severity-isolation-mismatch') (J $r)
+    Set-Com @{ allCount = 3; errors = @(); warnings = @((Row 2 'w1'), (Row 2 'w2'), (Row 2 'w3')) }
+    $r = ViaCom @{ BuildPaneText = $polarPane; RequireBuildSummary = $true }
+    Check 'F10d isolation adds up -> accepted, no warningsIncomplete field' ($r.accepted -and $null -eq $r.data.PSObject.Properties['warningsIncomplete']) (J $r.data.counts)
+    # Get-TcErrorListReadState: a success carrying data.warningsIncomplete is incomplete on the warnings only
+    $okRes = [PSCustomObject]@{ success = $true; data = [PSCustomObject]@{ errors = @(); warningsIncomplete = $true; warningsIncompleteReason = 'severity-isolation-mismatch: x' } }
+    $rs = & $mod { param($x) Get-TcErrorListReadState -Result $x } $okRes
+    Check 'F10e read state: success + data.warningsIncomplete -> usable, errorsComplete, incomplete, warningsIncomplete, reason and note kept' ($rs.usable -and $rs.errorsComplete -and $rs.incomplete -and $rs.warningsIncomplete -and $rs.reason -eq 'severity-isolation-mismatch: x' -and [string]$rs.note -match 'error rows complete') (J $rs)
+    $rs = & $mod { param($x) Get-TcErrorListReadState -Result $x } ([PSCustomObject]@{ success = $true; data = [PSCustomObject]@{ errors = @() } })
+    Check 'F10f read state: plain success -> not incomplete, no reason' ($rs.usable -and $rs.errorsComplete -and -not $rs.incomplete -and -not $rs.warningsIncomplete -and $null -eq $rs.reason) (J $rs)
     $saveTde = & $mod { $script:TcDte }
     & $mod { $script:TcDte = $null }
     $r = ViaCom @{}

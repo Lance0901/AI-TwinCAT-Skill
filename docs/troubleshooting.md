@@ -1266,6 +1266,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 - **現象**:`Build-TcProject` 回 success,`data.warningCodes` 含 `WARNINGS_INCOMPLETE`;`Test-TcPlcProject`(CheckAllObjects)沒有 warningCodes,只在 `data.warningTexts` 加一筆帶 `(WARNINGS_INCOMPLETE)` 的說明。`data.missingRows` 只列出 `warnings`(或 `messages`),`data.errorListNote` 寫著讀到幾列、總數幾列。
 - **為什麼(#138)**:Error List 的 error 列完整(Errors 總數對得上，可隔離 severity),只有 warnings 讀得比按鈕總數少。`data.warningItems` 因此不是整份清單，但程式碼有沒有編譯是看 error 列，所以不影響 `codeVerified` / `completeBuild`,也不會留下 `BUILD_REQUIRED`。`Get-TcBuildErrors` 本身遇到同樣情況仍回 `ERRORLIST_INCOMPLETE`。
+- **另一種情況(re #340 / #345,Polar2)**:COM 一次開一個 severity 讀到的列數加起來，和三個按鈕全開讀到的列數對不上(`severity-isolation-mismatch`;Polar2 每次都是 0 error + 147 warning,全開讀到 0)。只要這次 build 的窗格摘要(`Build complete -- N errors`)的 error 數等於讀到的 error 列、error 列沒被截斷,`Build-TcProject` 就接受 error 列，回 `data.warningsIncomplete = true`、`data.warningsIncompleteReason`(兩種讀法的數字)和 `WARNINGS_INCOMPLETE`,`completeBuild` 照 error 列判定。摘要缺、摘要沒有 error 數、摘要的 error 數和讀到的不同，或 error 列被截斷：照舊 `ERRORLIST_UNVERIFIED`,`completeBuild = false`。單獨的 `Get-TcBuildErrors`(沒有這次 build 的摘要)也照舊擋。
 - **下一步**:需要完整的 warning 清單時，照 `ERRORLIST_INCOMPLETE` 的下一步(scope 切 `整個方案`、清空搜尋框)後重跑 `Get-TcBuildErrors`。
 
 ### PROJECT_LOAD_ERRORS

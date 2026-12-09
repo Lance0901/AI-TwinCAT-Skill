@@ -34,6 +34,7 @@
           scope              Get-TcBuildErrors data.scope ($null when not read)
           warningsIncomplete $true when only warnings (or messages) were read short: errorListError stays
                              $null (the error rows are complete), Build-TcProject adds WARNINGS_INCOMPLETE
+          warningsIncompleteReason  why the warnings are not the whole list (the COM isolation text, or errorListNote), else $null
           errorListNote      text for that non-blocking case, else $null
           runtimeMessages    only with -SplitRuntimeLog (else @()): runtime / system log rows ("'<source>' (<n>): ...",
                              e.g. TcUnit / ADSLOGSTR output, 'TCOM Server', 'TwinCAT System'; Get-TcRuntimeLogKind
@@ -251,6 +252,7 @@
         missingRows        = @($rs.missingRows)
         scope              = $rs.scope
         warningsIncomplete = [bool]($rs.incomplete -and $rs.errorsComplete -and $rs.warningsIncomplete)
+        warningsIncompleteReason = $(if ($rs.incomplete -and $rs.errorsComplete -and $rs.warningsIncomplete) { if ($null -ne $rs.reason) { [string]$rs.reason } else { [string]$rs.note } } else { $null })
         errorListNote      = $errorListNote
         runtimeMessages    = @($runtimeMessages)
         xaeLogItems        = @($xaeLogItems)

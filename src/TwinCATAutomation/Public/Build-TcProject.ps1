@@ -184,6 +184,10 @@
         data.missingRows     with an incomplete read: [ @{ severity; expected; read } ]
         data.errorListNote   warnings (only) read short, or a filtered scope whose counts all match: the error
                              rows are complete; warnings short also adds WARNINGS_INCOMPLETE to warningCodes
+        data.warningsIncomplete / data.warningsIncompleteReason   only when the warning rows are not the whole list while the
+                             error rows are (WARNINGS_INCOMPLETE): rows short of the button total, or (COM, re #340 / #345) the
+                             severities read one at a time do not add up to the all-flags count but the error rows equal the
+                             error count of this build's summary. Does not affect codeVerified / completeBuild
         data.scanCleanupWarning  only when Get-TcBuildErrors dropped leftover timed-out UIA scans (#75); when one may still
                              be running the Error List is not read in that call (errorListError = ERRORLIST_UNAVAILABLE, codeVerified = $null)
         data.buildSec        seconds from Build($false) until BuildState reported Done
@@ -941,6 +945,8 @@
         }
         # after the codes that decide completeBuild: WARNINGS_INCOMPLETE never does (#138)
         if ($els.warningsIncomplete) {
+            $data | Add-Member -NotePropertyName 'warningsIncomplete' -NotePropertyValue $true -Force
+            $data | Add-Member -NotePropertyName 'warningsIncompleteReason' -NotePropertyValue ([string]$els.warningsIncompleteReason) -Force
             Add-TcBuildWarning -Data $data -Code 'WARNINGS_INCOMPLETE' -Text "Build-TcProject: $($els.errorListNote); data.warningItems is not the whole list (WARNINGS_INCOMPLETE). The error rows are complete, so this does not affect codeVerified. $(Get-TcErrorHint -Code 'WARNINGS_INCOMPLETE')"
         }
         # #275 point c: TE1200 Static Analysis rows are Error rows while the build succeeds (實測 2026-11-13,
