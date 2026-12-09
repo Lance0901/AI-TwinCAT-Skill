@@ -265,7 +265,7 @@ try {
             if ($OperationName -eq 'View.ErrorList') { $global:ViewErrorListCalls++ }
             & $ScriptBlock
         }
-        function script:Read-TcErrorListCom { [CmdletBinding()] param([int]$MaxMs, [int]$CapMs, [bool]$FetchWarnings = $true, [bool]$FetchMessages = $true, [bool]$ReadLevel = $true) $global:ReadCalls.Add($MaxMs) | Out-Null; $global:ReadArgs = @{ MaxMs = $MaxMs; CapMs = $CapMs; W = $FetchWarnings; M = $FetchMessages; L = $ReadLevel }; $global:ComRead }
+        function script:Read-TcErrorListCom { [CmdletBinding()] param([int]$MaxMs, [int]$CapMs, [bool]$FetchWarnings = $true, [bool]$FetchMessages = $true, [bool]$ReadLevel = $true, [int]$MaxRowsPerSeverity = 0) $global:ReadCalls.Add($MaxMs) | Out-Null; $global:ReadArgs = @{ MaxMs = $MaxMs; CapMs = $CapMs; W = $FetchWarnings; M = $FetchMessages; L = $ReadLevel }; $global:ComRead }
         function script:Get-TcBuildOutputPane { [CmdletBinding()] param($Dte) $global:PaneRead }
     }
     $global:ReadCalls = [System.Collections.ArrayList]::new()
@@ -622,7 +622,7 @@ try {
     $strip = { param($t) ($t -split "`n" | Where-Object { $_ -notmatch '^\s*//' }) -join "`n" }
     $codeAll = (& $strip $csCore) + "`n" + (& $strip $csRead)
     Check 'J1 helper never shows / focuses the window (S7): no ExecuteCommand / Activate / SetFocus / Visible = true / AutoHides = false / Close / WindowState; the only window writes are Visible = false and AutoHides = true (hide again)' ($codeAll -notmatch 'ExecuteCommand|\.Activate\(|\.Visible\s*=\s*true|AutoHides\s*=\s*false|\.Close\(|WindowState|SetFocus|SendKeys' -and ([regex]::Matches($codeAll, '\.Visible\s*=')).Count -eq 1 -and ([regex]::Matches($codeAll, '\.AutoHides\s*=')).Count -eq 1) ''
-    Check 'J2 restore in finally, rows 1..Count inclusive' ((& $strip $csCore) -match 'finally' -and (& $strip $csCore) -match 'for \(int i = 1; i <= count; i\+\+\)') ''
+    Check 'J2 restore in finally, rows 1..Count inclusive' ((& $strip $csCore) -match 'finally' -and (& $strip $csCore) -match 'for \(int i = 1; i <= (count|fetch); i\+\+\)') ''
     $rd = & $strip $csRead
     $openAt = $rd.IndexOf('public bool Open('); $createAt = $rd.IndexOf('public bool Create(')
     $openBody = $rd.Substring($openAt, $createAt - $openAt)

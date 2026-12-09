@@ -47,6 +47,9 @@
                              codeErrors (category unchanged); the callers decide what they mean
           errorListSource    Get-TcBuildErrors data.source ('ErrorList(COM)' / 'ErrorList(UIA)'), $null when not read
           errorListFallbackReason  Get-TcBuildErrors data.fallbackReason: why COM was not used (only after a UIA read), else $null
+          rowCap / errorsTruncated / warningsTruncated / errorsTotal / warningsTotal   only with -MaxRowsPerSeverity (re #345): the COM read
+                             fetched the first rows only; errorsTotal / warningsTotal are the full counts, $null / $false when nothing was capped
+          comRead            Get-TcBuildErrors data.comRead (where the read time went, also of a failed read), else $null
           staticAnalysisItems errorItems with a TE1200 Static Analysis code SA<nnnn> (Test-TcStaticAnalysisItem, #275)
         errorListError = ERRORLIST_INCOMPLETE only when the ERROR rows are not proven complete
         (Get-TcErrorListReadState: errors / total shortfall, Errors total unreadable, or a filtered
@@ -73,6 +76,8 @@
         ERRORLIST_UNVERIFIED / ERRORLIST_UNAVAILABLE, the screen is not touched). Auto = COM, then UIA.
         UIA = the UI Automation scan only. Callers that have no build pane of their own to prove the list is not filtered
         (Save-TcArchive, New-TcBootProject, Clear-TcProject) use it: the UIA readback compares the rows with the button totals.
+    .PARAMETER MaxRowsPerSeverity
+        Fetch at most this many Error rows and this many Warning rows over COM (Build-TcProject: 500, re #345); 0 = every row.
     .PARAMETER FallbackErrorCount
         errorCount when the Error List cannot be read (Build-TcProject: LastBuildInfo).
     .PARAMETER FallbackWarningCount
@@ -88,7 +93,8 @@
         [Parameter()][switch]$ZeroErrorsKnown,
         [Parameter()][AllowNull()][string]$BuildPaneText = $null,
         [Parameter()][switch]$RequireBuildSummary,
-        [Parameter()][ValidateSet('COM', 'Auto', 'UIA')][string]$Source = 'COM'
+        [Parameter()][ValidateSet('COM', 'Auto', 'UIA')][string]$Source = 'COM',
+        [Parameter()][int]$MaxRowsPerSeverity = 0
     )
     $errorCount = $FallbackErrorCount
     $warningCount = $FallbackWarningCount
@@ -107,13 +113,19 @@
     if (-not [string]::IsNullOrWhiteSpace($BuildPaneText)) { $elArgs['BuildPaneText'] = $BuildPaneText }
     if ($RequireBuildSummary) { $elArgs['RequireBuildSummary'] = $true }
     if ($Source -ne 'COM') { $elArgs['Source'] = $Source }
+
     # re #335: the Build pane stands in for an unreadable Error List only for a standalone GetBuildErrors (Get-TcBuildErrors reads this flag):
     # the callers that decide success or compare rows keep their own fallbacks. A script flag, not a parameter: it is no part of the tool contract.
     $script:TcBuildErrorsNoPaneFallback = $true
+    $script:TcBuildErrorsRowCap = [Math]::Max(0, $MaxRowsPerSeverity)   # re #345: the COM read fetches at most this many rows per severity
     try { $el = Get-TcBuildErrors @elArgs }
-    finally { $script:TcBuildErrorsNoPaneFallback = $false }
+    finally { $script:TcBuildErrorsNoPaneFallback = $false; $script:TcBuildErrorsRowCap = 0 }
     $rs = Get-TcErrorListReadState -Result $el
     $errorListNote = $null
+    $rowCap = $null
+    if ($null -ne $el.data -and $null -ne $el.data.PSObject.Properties['rowCap']) { $rowCap = $el.data.rowCap }
+    $elComRead = $null
+    if ($null -ne $el.data -and $null -ne $el.data.PSObject.Properties['comRead']) { $elComRead = $el.data.comRead }
     if ($rs.usable) {
         # Success, or ERRORLIST_INCOMPLETE: the rows that were read are kept either way (#138), so a
         # failed build still lists the code errors that were read.
@@ -248,5 +260,11 @@
         staticAnalysisItems = $staticAnalysisItems
         errorListSource    = $elSource
         errorListFallbackReason = $elFallback
+        rowCap             = $rowCap
+        errorsTruncated    = [bool]($null -ne $rowCap -and [bool]$rowCap.errorsTruncated)
+        warningsTruncated  = [bool]($null -ne $rowCap -and [bool]$rowCap.warningsTruncated)
+        errorsTotal        = $(if ($null -ne $rowCap) { [int]$rowCap.errorsTotal } else { $null })
+        warningsTotal      = $(if ($null -ne $rowCap) { [int]$rowCap.warningsTotal } else { $null })
+        comRead            = $elComRead
     }
 }
