@@ -354,7 +354,7 @@ export const GetIdeModalDialog = {
     'or (after a bridge restart) the last ConnectIde this server saw, or an explicit ProcessId. ' +
     'Returns data.scanComplete = true and data.dialog = null when nothing is blocking, otherwise {title, text, kind, reloadTarget, hwnd, buttons}. ' +
     'A scan that did not finish within TimeoutSec is NOT "no dialog": success false, code MODAL_SCAN_INCOMPLETE, data.scanComplete = false, ' +
-    'data.modalScan.reason (timeout | prepare-timeout | error); retry with a larger TimeoutSec (e.g. 15). kind "reload-prompt" is ' +
+    'data.modalScan.reason (timeout | prepare-timeout | error); retry with a larger TimeoutSec (e.g. 15). data.scanMs / prepareMs: how long a completed scan took. kind "reload-prompt" is ' +
     'either the VS prompt "File has been changed outside the environment. Reload the new file?" (reloadTarget "file": a file open in an XAE ' +
     'editor was changed on disk) or the XAE prompt "The project file ... has been modified outside of TwinCAT XAE. Do you want to reload the ' +
     'project?" (reloadTarget "project": a .plcproj was rewritten on disk). For both call ResetSolution: it answers Yes to the project prompt ' +

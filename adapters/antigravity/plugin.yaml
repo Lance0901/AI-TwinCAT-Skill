@@ -1279,6 +1279,13 @@ actions:
         type: boolean
         description: "Accept a build whose Error List shows unresolved libraries as success (data.warningCode=LIBRARY_UNRESOLVED, codeVerified=false) instead of returning LIBRARY_UNRESOLVED. It is not a complete build (data.completeBuild=false): BUILD_REQUIRED stays recorded and EnableConfig / PlcLogin / RunLifecycle still refuse to activate or download it (#61); install the missing libraries for that."
         required: false
+      ModalScanTimeoutSec:
+        type: integer
+        minimum: 1
+        maximum: 60
+        description: "Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the build (#352). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget. Right after ConnectIde / SetTarget a visible IDE with a large solution answers UI Automation slowly (Polar2: 12-17 s per scan for 1-2 min, small solution 0.3 s). The scan returns as soon as it is done. Still not done -> MODAL_SCAN_INCOMPLETE, nothing built (never read as no dialog). data.modalScanMs / modalScanBudgetSec report the last completed scan."
+        required: false
+        default: 60
 
   - name: CleanProject
     description: "Clean the open solution (Build > Clean Solution) and wait until SolutionBuild.BuildState is Done (TimeoutSec default 300 -> CLEAN_TIMEOUT). Use instead of touching DTE yourself: issue #18 once hit a null-valued expression on Solution / SolutionBuild right after ConnectIde (cause not confirmed); this tool waits for them and counts the null answers (data.nullReads). A modal dialog returns IDE_MODAL_DIALOG. Readback SolutionBuild.LastBuildInfo: 0 -> success, data.cleanVerified=true; unreadable -> CLEAN_UNVERIFIED (always a failure); > 0 with only unresolved-library Error List rows (<plc>.Library Manager, no line) -> LIBRARY_UNRESOLVED (data.libraryErrorItems; a later BuildProject success may not have compiled the PLC code, #45), or with AllowUnresolvedLibrary=true success with data.warningCode=LIBRARY_UNRESOLVED and cleanVerified=false; any other error -> CLEAN_FAILED (data.errorItems). data: buildState, failedProjects, cleanVerified, cleanSec, nullReads, errorItems."

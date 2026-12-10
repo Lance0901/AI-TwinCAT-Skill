@@ -674,7 +674,14 @@ function Invoke-OpModal {
         # 'unknown' (reloadTarget null). Classification is the module's (Add-TcDialogKind).
         $dialogOut = ConvertTo-BridgeDialog $dialog
     }
-    return New-SuccessResult -Data ([ordered]@{ ideProcessId = [int]$ideProcessId; scanComplete = $true; dialog = $dialogOut })
+    # #352: how long the completed scan took ($null when nothing was scanned)
+    $scanMs = $null; $prepareMs = $null
+    try {
+        $tm = Get-ModuleVar 'TcLastModalScanTiming'
+        if ($null -ne $tm -and [int]$tm.ProcessId -eq $ideProcessId) { $scanMs = [long]$tm.ScanMs; $prepareMs = [long]$tm.PrepareMs }
+    }
+    catch { $scanMs = $null; $prepareMs = $null }
+    return New-SuccessResult -Data ([ordered]@{ ideProcessId = [int]$ideProcessId; scanComplete = $true; dialog = $dialogOut; scanMs = $scanMs; prepareMs = $prepareMs })
 }
 
 function ConvertTo-BridgeDialog {

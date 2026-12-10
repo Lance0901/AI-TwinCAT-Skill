@@ -53,7 +53,7 @@
    "name": "BuildProject",
    "cmdlet": "Build-TcProject",
    "description": "BuildProject (#258 consent fixture, schema copied from tools.json)",
-   "timeoutMs": 690000,
+   "timeoutMs": 735000,
    "annotations": {
     "readOnlyHint": false,
     "destructiveHint": false

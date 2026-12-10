@@ -10,11 +10,14 @@ const GRACE_MS = 30000;
 // reading the Error List (#138), so it gets 90 s. Bounding the Error List by the build's remaining
 // time instead was not chosen: a long build would get a short Error List budget again and come
 // back CODE_NOT_VERIFIED, the bug #107 fixed.
+// #352: the pre-build modal gate runs BEFORE the build wait: first scan 5 s (+ up to 60 s prepare on a cold
+// bridge) and, when it timed out, a retry of ModalScanTimeoutSec (default and maximum 60 s, + 5 s prepare) =
+// 130 s, 45 s more than the fixed 15 s retry of #230; the grace grows by those 45 s.
 // CleanProject reads the Error List (30 s) after a failed clean as well: 30 s more than the default.
 // #229: GetPackageInfo runs up to 6 tcpkg calls of TimeoutSec each (list -i + list -a per id, at
 // most 5 ids, TimeoutSec <= 120: 6 x 120 = 720 s = 120 s + 600 s, + 30 s margin); InstallPackage runs 3 tcpkg list
 // calls of 120 s around the install of TimeoutSec (<= 6600 s, so the total stays under the 7200 s cap).
-export const TOOL_GRACE_MS = Object.freeze({ BuildProject: 90000, CleanProject: 60000, GetPackageInfo: 630000, InstallPackage: 400000 });
+export const TOOL_GRACE_MS = Object.freeze({ BuildProject: 135000, CleanProject: 60000, GetPackageInfo: 630000, InstallPackage: 400000 });
 export { MAX_CALL_TIMEOUT_MS, MIN_CALL_TIMEOUT_MS };
 
 /** Read tools.json and return Map<name, tool>. */
