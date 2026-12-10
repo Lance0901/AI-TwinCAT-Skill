@@ -12,6 +12,8 @@
 #   I  #340 which view shows a value (data.pathViews): GVL first level -> GVL table; array element / member -> the POU
 #      line that writes it with := (fixed index literally, not =>, not in a comment, within the visible lines);
 #      struct value / not found / line out of view -> pathsWithoutView; none -> ONLINE_VIEW_FAILED, no file
+#   J  #340 PR #355 Verify r2: frame settling and identity of each image (settled, frames, sha256, sameImageAs), the
+#      Watch image note, values before / after the shot, a struct value omitted from values (MCP stdout overflow)
 #   powershell.exe -NoProfile -File tests/Unit/online-screenshot-333.ps1
 # Exit code = number of failed checks.
 $ErrorActionPreference = 'Stop'
@@ -299,6 +301,41 @@ Check 'I7 View Pou: line 4 of -PouFile + its own declaration, one image' ($r.suc
 Reset-Cfg
 $r = Get-TcOnlineScreenshot -Path 'GVL_Module.Other[3].n' -View Pou -PouFile $mainFile -OutPath (Out 'i8.png')
 Check 'I8 View Pou looks only at -PouFile (FB_X is not used) -> ONLINE_VIEW_FAILED, no file' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and -not ($global:Calls -match '^(open|capture)') -and -not (Test-Path (Out 'i8.png'))) ($r.data.pathViews | ConvertTo-Json -Compress)
+
+# --- J #340 image freshness / settling / values ------------------------------------------------
+Reset-Cfg
+$global:Cfg.capture = { param($path) [System.IO.File]::WriteAllBytes($path, [byte[]](1, 2, 3)); [PSCustomObject]@{ width = 800; height = 600; sampledColors = 6; blank = $false; settled = $true; frames = 5; settleMs = 1250; sha256 = 'aa11'; capturedAt = '2026-12-11T02:00:00.0000000+08:00' } }
+& $mod { $script:TcOnlineCaptureLog = @() }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'j1.png')
+$im = @($r.data.images)[0]
+Check 'J1 image carries settled, frames, settleMs, sha256, capturedAt; imagesSettled true' ($r.success -and $im.settled -eq $true -and $im.frames -eq 5 -and $im.settleMs -eq 1250 -and $im.sha256 -eq 'aa11' -and $im.capturedAt -and $r.data.imagesSettled -eq $true) ($im | ConvertTo-Json -Compress)
+Check 'J1 the Watch image is the same screen as an earlier capture -> sameImageAs names it; Watch note says it is taken before any view was opened' ($r.data.watchImage.sha256 -eq 'aa11' -and $null -eq $r.data.watchImage.sameImageAs -and $im.sameImageAs.imagePath -eq (Out 'j1-watch1.png') -and [string]$r.data.watchImageNote -match 'before this call opened') ($r.data | ConvertTo-Json -Compress -Depth 4)
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'j1b.png')
+Check 'J1 the next call with the same pixels -> sameImageAs points at the last earlier capture (j1.png)' ($r.success -and $r.data.watchImage.sameImageAs.imagePath -eq (Out 'j1.png')) ($r.data.watchImage | ConvertTo-Json -Compress -Depth 3)
+
+Reset-Cfg
+$global:Cfg.capture = { param($path) [System.IO.File]::WriteAllBytes($path, [byte[]](1, 2, 3)); [PSCustomObject]@{ width = 800; height = 600; sampledColors = 6; blank = $false; settled = $false; frames = 40; settleMs = 10000; sha256 = [guid]::NewGuid().ToString('N'); capturedAt = (Get-Date).ToString('o') } }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'j2.png')
+Check 'J2 still changing after 10 s -> success, imagesSettled false, images[].settled false' ($r.success -and $r.data.imagesSettled -eq $false -and @($r.data.images)[0].settled -eq $false) ($r.data | ConvertTo-Json -Compress -Depth 3)
+
+Reset-Cfg
+$global:Cfg.readValues = @{ 'MAIN.fb' = [int[]](1..5000) }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a', 'MAIN.fb' -OutPath (Out 'j3.png')
+$fbv = @($r.data.values | Where-Object { $_.path -eq 'MAIN.fb' })[0]
+Check 'J3 struct (raw bytes) value omitted from data.values: value null, valueOmitted not-a-scalar; result stays small' ($r.success -and $null -eq $fbv.value -and $fbv.valueOmitted -eq 'not-a-scalar' -and ($r | ConvertTo-Json -Compress -Depth 8).Length -lt 20000) "$((($r | ConvertTo-Json -Compress -Depth 8).Length))"
+
+Reset-Cfg
+$global:ReadN = 0
+$global:Cfg.read = { param($p)
+    $global:ReadN++
+    $d = @($p | ForEach-Object { [PSCustomObject]@{ path = $_; value = $(if ($_ -eq 'MAIN.b') { $global:ReadN } else { 7 }); type = 'INT' } })
+    [PSCustomObject]@{ success = $true; data = $d } }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a', 'MAIN.b' -OutPath (Out 'j4.png')
+Check 'J4 a value that changed between the reads before / after the shot -> unchangedAcrossShot false, valuesUnchangedAcrossShot false' ($r.success -and $r.data.valuesUnchangedAcrossShot -eq $false -and @($r.data.values | Where-Object { $_.path -eq 'MAIN.a' })[0].unchangedAcrossShot -eq $true -and @($r.data.values | Where-Object { $_.path -eq 'MAIN.b' })[0].unchangedAcrossShot -eq $false) ($r.data.values | ConvertTo-Json -Compress)
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'j5.png')
+Check 'J5 static values -> valuesUnchangedAcrossShot true' ($r.success -and $r.data.valuesUnchangedAcrossShot -eq $true) ''
+Check 'J6 settle parameters: the saved frame >= 1 s after the view command, 3 identical frames 250 ms apart, at most 10 s' ((& $mod { "$script:TcCaptureSettleMinMs,$script:TcCaptureSettleFrames,$script:TcCaptureSettleIntervalMs,$script:TcCaptureSettleMaxMs" }) -eq '1000,3,250,10000') ''
 
 # --- E exports and source guard ----------------------------------------------------------------
 Check 'E1 cmdlet exported' ($null -ne (Get-Command -Module TwinCATAutomation -Name Get-TcOnlineScreenshot -ErrorAction SilentlyContinue)) ''

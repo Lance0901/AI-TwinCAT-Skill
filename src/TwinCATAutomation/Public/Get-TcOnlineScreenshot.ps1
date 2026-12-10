@@ -20,6 +20,15 @@ function Get-TcOnlineScreenshot {
              connect, else the largest unowned top-level window of the IDE process) and must be at least
              400 x 300 px (data.window: hwnd, source, width, height); a smaller window is reason window-too-small.
         Success needs the PNG on disk, not blank, and the values read after it. A blank image is never reported as a screenshot.
+        #340 (PR #355 Verify 2026-12-11: a frame taken right after the view command was blank or showed <???> values):
+        every image is the last of frames taken every 250 ms, saved once 3 frames in a row are identical and at least
+        1 s passed (images[].settled, frames, settleMs); still changing after 10 s (live values) -> the last frame,
+        settled = false, data.imagesSettled = false. images[].sha256 (pixels) and capturedAt identify the frame;
+        sameImageAs names an earlier capture of this session with the same pixels (the IDE showed exactly the same
+        screen, e.g. static values: the file is still written by this call). values[].unchangedAcrossShot /
+        data.valuesUnchangedAcrossShot: same value before and after the shot, so the picture taken in between shows it.
+        A structure / array value is omitted from values (valueOmitted = not-a-scalar, size): its raw bytes made the
+        MCP result too large (2.6 MB struct, stdout overflow).
 
         Which view shows a value (#340, data.pathViews[] { path, file, kind, line, inView, reason }):
           - a value that is a structure / FB / array never shows (collapsed row, no inline value): not-a-scalar
@@ -45,11 +54,12 @@ function Get-TcOnlineScreenshot {
 
         data: imagePath, width, height, view (Pou: the evidence image is always a POU / GVL online view), requestedView,
         watchIndex, command (the DTE command that opened the view), images[] { file, paths, imagePath, width, height,
-        command }, watchFallback, watchFallbackReason, watchImagePath, watchCommand, watchError, pathViews[],
+        command, capturedAt, settled, frames, settleMs, sha256, sameImageAs }, watchFallback, watchFallbackReason, watchImagePath, watchCommand, watchError, pathViews[],
         pathsWithoutView[], visibleImplementationLines, plcProjectPath, loggedIn (true), values[] { path, value, type,
         readAt (ISO 8601) } (same conversion as Read-TcVariable: IEC literal for TIME/DATE, enum name in name),
         valuesReadAfterShot (true: read after the image was saved, so a fast-changing variable can differ from the
-        picture), variablesInView, viewNote, window, foregroundTouched (always false).
+        picture), valuesUnchangedAcrossShot, imagesSettled, watchImage { settled, sha256, capturedAt, sameImageAs },
+        watchImageNote, variablesInView, viewNote, window, foregroundTouched (always false).
     .PARAMETER Path
         Variable path(s) to show, e.g. "MAIN.fbCylinder.eState". Every path must be readable (ADS) before anything is opened.
     .PARAMETER View
@@ -203,6 +213,26 @@ function Get-TcOnlineScreenshot {
                 -PouFile $(if ($View -eq 'Pou') { $PouFile } else { $null }))
         $pathsWithoutView = @($pathViews | Where-Object { -not $_.inView } | ForEach-Object { $_.path })
         $captures = @()
+        $watchImage = $null
+        $imageInfo = {
+            # #340: when the frame was taken, whether it had stopped changing, and an earlier capture of this module
+            # session with the same pixels (the IDE showed exactly the same screen then: a static screen, not a reused file)
+            param($Img, [string]$File)
+            $hash = if ($null -ne $Img.PSObject.Properties['sha256']) { [string]$Img.sha256 } else { $null }
+            $same = $null
+            if (-not [string]::IsNullOrEmpty($hash)) {
+                $prev = @($script:TcOnlineCaptureLog | Where-Object { $_.sha256 -eq $hash }) | Select-Object -Last 1
+                if ($null -ne $prev) { $same = [PSCustomObject]@{ imagePath = $prev.imagePath; capturedAt = $prev.capturedAt } }
+                $script:TcOnlineCaptureLog = @(@($script:TcOnlineCaptureLog) + [PSCustomObject]@{ sha256 = $hash; imagePath = $File; capturedAt = $Img.capturedAt } | Select-Object -Last 100)
+            }
+            [PSCustomObject]@{
+                capturedAt = $(if ($null -ne $Img.PSObject.Properties['capturedAt']) { $Img.capturedAt } else { $null })
+                settled = $(if ($null -ne $Img.PSObject.Properties['settled']) { [bool]$Img.settled } else { $null })
+                frames = $(if ($null -ne $Img.PSObject.Properties['frames']) { $Img.frames } else { $null })
+                settleMs = $(if ($null -ne $Img.PSObject.Properties['settleMs']) { $Img.settleMs } else { $null })
+                sha256 = $hash; sameImageAs = $same
+            }
+        }
         $watchFallback = $false; $watchFallbackReason = $null; $watchImagePath = $null; $watchCommand = $null; $watchError = $null
         $sideOut = {
             # a second image next to OutPath: <name>-<suffix>.png, never an existing file
@@ -237,7 +267,7 @@ function Get-TcOnlineScreenshot {
         if ($View -eq 'Watch') {
             $wOut = & $sideOut "watch$WatchIndex"
             $s = Save-TcOnlineViewImage -View Watch -WatchIndex $WatchIndex -OutPath $wOut -Window $window
-            if ($s.ok) { $watchImagePath = $wOut; $watchCommand = $s.command } else { $watchError = $s.failure.error }
+            if ($s.ok) { $watchImagePath = $wOut; $watchCommand = $s.command; $watchImage = & $imageInfo $s.img $wOut } else { $watchError = $s.failure.error }
         }
         # one image per file, in the order of the paths
         $files = @(); foreach ($pv in $shown) { if ($files -notcontains $pv.file) { $files += $pv.file } }
@@ -246,7 +276,11 @@ function Get-TcOnlineScreenshot {
             $fp = @($shown | Where-Object { $_.file -eq $f } | ForEach-Object { $_.path })
             $out = if ($captures.Count -eq 0) { $OutPath } else { & $sideOut ([string]($captures.Count + 1)) }
             $s = Save-TcOnlineViewImage -View Pou -PouFile $f -OutPath $out -Window $window
-            if ($s.ok) { $captures += [PSCustomObject]@{ file = $f; paths = $fp; imagePath = $out; width = $s.img.width; height = $s.img.height; command = $s.command } }
+            if ($s.ok) {
+                $i = & $imageInfo $s.img $out
+                $captures += [PSCustomObject][ordered]@{ file = $f; paths = $fp; imagePath = $out; width = $s.img.width; height = $s.img.height; command = $s.command
+                    capturedAt = $i.capturedAt; settled = $i.settled; frames = $i.frames; settleMs = $i.settleMs; sha256 = $i.sha256; sameImageAs = $i.sameImageAs }
+            }
             else {
                 $viewFailures += [PSCustomObject]@{ file = $f; paths = $fp; code = $s.failure.error.code; error = $s.failure.error.message }
                 foreach ($pv in $pathViews) { if ($fp -contains $pv.path) { $pv.inView = $false; $pv.reason = "capture-failed: $($s.failure.error.code)" } }
@@ -267,11 +301,26 @@ function Get-TcOnlineScreenshot {
                 -Data ([PSCustomObject]@{ imagePath = $OutPath; failed = @($postEntries) })
         }
         $readAt = (Get-Date).ToString('o')
+        $preByPath = @{}; foreach ($e in $preEntries) { if ($null -ne $e) { $preByPath[[string]$e.path] = $e.value } }
         $values = @($postEntries | ForEach-Object {
-                $o = [ordered]@{ path = [string]$_.path; value = $_.value; type = $_.type; readAt = $readAt }
+                $p = [string]$_.path
+                $o = [ordered]@{ path = $p; value = $_.value; type = $_.type; readAt = $readAt }
                 if ($null -ne $_.PSObject.Properties['name']) { $o['name'] = $_.name }
+                if ($scalar.ContainsKey($p) -and -not $scalar[$p]) {
+                    # #340: a structure / array comes back as its raw bytes (Read-TcVariable); a 2.6 MB struct made the
+                    # result too large for the MCP stdio transport (PR #355 Verify, stdout overflow). It is never in a picture.
+                    $o['value'] = $null; $o['valueOmitted'] = 'not-a-scalar'
+                    if ($null -ne $_.PSObject.Properties['size']) { $o['size'] = $_.size }
+                }
+                else {
+                    # #340: the same value before and after the shot = the picture (taken in between) shows the current value
+                    $same = $preByPath.ContainsKey($p) -and ((ConvertTo-Json -InputObject $preByPath[$p] -Compress -Depth 3) -eq (ConvertTo-Json -InputObject $_.value -Compress -Depth 3))
+                    $o['unchangedAcrossShot'] = $same
+                }
                 [PSCustomObject]$o
             })
+        $unchanged = -not (@($values | Where-Object { $null -ne $_.PSObject.Properties['unchangedAcrossShot'] -and -not $_.unchangedAcrossShot }).Count -gt 0)
+        $settledAll = -not (@($captures | Where-Object { $_.settled -eq $false }).Count -gt 0)
         $first = $captures[0]
         New-TcResult -Success $true -Data ([PSCustomObject][ordered]@{
                 imagePath                  = $first.imagePath
@@ -287,6 +336,8 @@ function Get-TcOnlineScreenshot {
                 watchImagePath             = $watchImagePath
                 watchCommand               = $watchCommand
                 watchError                 = $watchError
+                watchImage                 = $watchImage
+                watchImageNote             = $(if ($null -ne $watchImagePath) { 'Taken before this call opened any POU / GVL view: the editor area shows the document that was in front before the call (e.g. the file of the previous call), and the Watch window only expressions someone added by hand. Not evidence of the values.' } else { $null })
                 pathViews                  = @($pathViews)
                 pathsWithoutView           = @($pathsWithoutView)
                 visibleImplementationLines = $visibleLines
@@ -294,6 +345,8 @@ function Get-TcOnlineScreenshot {
                 loggedIn                   = $true
                 values                     = $values
                 valuesReadAfterShot        = $true
+                valuesUnchangedAcrossShot  = $unchanged
+                imagesSettled              = $settledAll
                 variablesInView            = ($pathsWithoutView.Count -eq 0)
                 viewNote                   = "variablesInView is true when every path is in an image (data.pathViews): a first-level GVL / POU variable in its declaration table, anything deeper only on a POU implementation line that writes it with := (not =>) within lines 1..$visibleLines of a freshly opened editor (window height $($window.height) px; a file that was already open and scrolled can show other lines)."
                 window                     = $window

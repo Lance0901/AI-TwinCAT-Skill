@@ -14,7 +14,7 @@ function Initialize-TcWindowCapture {
     #>
     [CmdletBinding()]
     param()
-    if ($null -ne ([System.Management.Automation.PSTypeName]'TcAutomation.WindowCapture2').Type) { return }
+    if ($null -ne ([System.Management.Automation.PSTypeName]'TcAutomation.WindowCapture3').Type) { return }
     Add-Type -AssemblyName System.Drawing -ErrorAction Stop
     Add-Type -ReferencedAssemblies 'System.Drawing' -TypeDefinition @'
 using System;
@@ -22,8 +22,8 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 namespace TcAutomation {
-    // #340: renamed from WindowCapture (new members; a module reload in the same process keeps the old type)
-    public static class WindowCapture2 {
+    // #340: renamed from WindowCapture / WindowCapture2 (new members; a module reload in the same process keeps the old type)
+    public static class WindowCapture3 {
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
         [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
@@ -59,37 +59,81 @@ namespace TcAutomation {
             }, IntPtr.Zero);
             return best;
         }
-        // Returns "width,height,distinctSampledColors" or throws. Never activates the window.
-        public static string Save(long hwnd, string path) {
-            IntPtr h = new IntPtr(hwnd);
-            if (!IsWindow(h)) throw new InvalidOperationException("window handle " + hwnd + " is not a window");
+        // One PrintWindow frame (PW_RENDERFULLCONTENT = 2) of the window; the caller disposes it. Never activates the window.
+        static Bitmap Grab(IntPtr h) {
+            if (!IsWindow(h)) throw new InvalidOperationException("window handle " + h.ToInt64() + " is not a window");
             RECT r; if (!GetWindowRect(h, out r)) throw new InvalidOperationException("GetWindowRect failed");
             int w = r.Right - r.Left, ht = r.Bottom - r.Top;
             if (w <= 0 || ht <= 0) throw new InvalidOperationException("window has no size (" + w + "x" + ht + ")");
-            using (Bitmap bmp = new Bitmap(w, ht, PixelFormat.Format32bppArgb)) {
+            Bitmap bmp = new Bitmap(w, ht, PixelFormat.Format32bppArgb);
+            try {
                 using (Graphics g = Graphics.FromImage(bmp)) {
                     IntPtr hdc = g.GetHdc();
                     bool ok;
                     try { ok = PrintWindow(h, hdc, 2); } finally { g.ReleaseHdc(hdc); }
                     if (!ok) throw new InvalidOperationException("PrintWindow returned false");
                 }
+                return bmp;
+            } catch { bmp.Dispose(); throw; }
+        }
+        // SHA-256 of the pixels (not of the PNG file)
+        static string PixelHash(Bitmap bmp) {
+            var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+            BitmapData d = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try {
+                byte[] buf = new byte[Math.Abs(d.Stride) * bmp.Height];
+                Marshal.Copy(d.Scan0, buf, 0, buf.Length);
+                using (var sha = System.Security.Cryptography.SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(buf)).Replace("-", "").ToLowerInvariant();
+            } finally { bmp.UnlockBits(d); }
+        }
+        // #340: frames every intervalMs until `stableFrames` consecutive frames have the same pixels and at least minMs
+        // passed since the call (the view a DTE command just opened paints its text and online values after the command
+        // returned: PR #355 Verify 2026-12-11 got a blank editor and <???> values when the frame was taken at once).
+        // Saves the last frame. Returns "width,height,distinctSampledColors,settled(0|1),frames,elapsedMs,pixelSha256".
+        public static string SaveSettled(long hwnd, string path, int minMs, int maxMs, int intervalMs, int stableFrames) {
+            IntPtr h = new IntPtr(hwnd);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Bitmap last = null; string lastHash = null; int same = 1, frames = 0; bool settled = false;
+            try {
+                while (true) {
+                    Bitmap cur = Grab(h); frames++;
+                    string hash = PixelHash(cur);
+                    if (hash == lastHash) same++; else same = 1;
+                    if (last != null) last.Dispose();
+                    last = cur; lastHash = hash;
+                    if (same >= stableFrames && sw.ElapsedMilliseconds >= minMs) { settled = true; break; }
+                    if (sw.ElapsedMilliseconds >= maxMs) break;
+                    System.Threading.Thread.Sleep(intervalMs);
+                }
+                int w = last.Width, ht = last.Height;
                 var seen = new System.Collections.Generic.HashSet<int>();
                 int stepX = Math.Max(1, w / 40), stepY = Math.Max(1, ht / 40);
                 for (int y = 0; y < ht && seen.Count < 8; y += stepY)
-                    for (int x = 0; x < w && seen.Count < 8; x += stepX) seen.Add(bmp.GetPixel(x, y).ToArgb());
-                bmp.Save(path, ImageFormat.Png);
-                return w + "," + ht + "," + seen.Count;
-            }
+                    for (int x = 0; x < w && seen.Count < 8; x += stepX) seen.Add(last.GetPixel(x, y).ToArgb());
+                last.Save(path, ImageFormat.Png);
+                return w + "," + ht + "," + seen.Count + "," + (settled ? 1 : 0) + "," + frames + "," + sw.ElapsedMilliseconds + "," + lastHash;
+            } finally { if (last != null) last.Dispose(); }
         }
     }
 }
 '@
 }
 
+# #340: frame settling of every capture (Save-TcWindowImage): first frame no earlier than 1 s after the view command,
+# then frames every 250 ms until 3 in a row are identical (>= 500 ms without a change), at most 10 s.
+$script:TcCaptureSettleMinMs = 1000
+$script:TcCaptureSettleMaxMs = 10000
+$script:TcCaptureSettleIntervalMs = 250
+$script:TcCaptureSettleFrames = 3
+
 function Save-TcWindowImage {
     <#
     .SYNOPSIS
-        Saves the image of one window as PNG without activating it. Returns @{ width; height; sampledColors; blank } or throws.
+        Saves the image of one window as PNG without activating it, after the picture stopped changing (#340).
+        Returns @{ width; height; sampledColors; blank; settled; frames; settleMs; sha256; capturedAt } or throws.
+    .DESCRIPTION
+        settled = false: the window still changed after 10 s (live values); the last frame is saved.
+        sha256 is of the pixels; capturedAt is the time of the saved frame (ISO 8601).
     .PARAMETER Hwnd
         Window handle.
     .PARAMETER Path
@@ -101,10 +145,11 @@ function Save-TcWindowImage {
         [Parameter(Mandatory)][string]$Path
     )
     Initialize-TcWindowCapture
-    $parts = ([TcAutomation.WindowCapture2]::Save($Hwnd, $Path)).Split(',')
+    $parts = ([TcAutomation.WindowCapture3]::SaveSettled($Hwnd, $Path, $script:TcCaptureSettleMinMs, $script:TcCaptureSettleMaxMs, $script:TcCaptureSettleIntervalMs, $script:TcCaptureSettleFrames)).Split(',')
     $colors = [int]$parts[2]
     # fewer than 3 distinct colours in a 40 x 40 sample grid of an IDE window = nothing was painted
-    [PSCustomObject]@{ width = [int]$parts[0]; height = [int]$parts[1]; sampledColors = $colors; blank = ($colors -lt 3) }
+    [PSCustomObject]@{ width = [int]$parts[0]; height = [int]$parts[1]; sampledColors = $colors; blank = ($colors -lt 3)
+        settled = ($parts[3] -eq '1'); frames = [int]$parts[4]; settleMs = [int]$parts[5]; sha256 = $parts[6]; capturedAt = (Get-Date).ToString('o') }
 }
 
 function Get-TcOnlineScreenshotCommands {
@@ -279,10 +324,10 @@ function Get-TcWindowGeometry {
     [CmdletBinding()]
     param([Parameter(Mandatory)][long]$Hwnd)
     Initialize-TcWindowCapture
-    $r = [TcAutomation.WindowCapture2]::Rect($Hwnd)
+    $r = [TcAutomation.WindowCapture3]::Rect($Hwnd)
     if ([string]::IsNullOrEmpty($r)) { return $null }
     $p = $r.Split(',')
-    [PSCustomObject]@{ width = [int]$p[2]; height = [int]$p[3]; topLevel = [TcAutomation.WindowCapture2]::IsUnownedTopLevel($Hwnd) }
+    [PSCustomObject]@{ width = [int]$p[2]; height = [int]$p[3]; topLevel = [TcAutomation.WindowCapture3]::IsUnownedTopLevel($Hwnd) }
 }
 
 function Get-TcProcessLargestWindow {
@@ -295,7 +340,7 @@ function Get-TcProcessLargestWindow {
     [CmdletBinding()]
     param([Parameter(Mandatory)][int]$ProcessId)
     Initialize-TcWindowCapture
-    [long][TcAutomation.WindowCapture2]::LargestTopLevel($ProcessId)
+    [long][TcAutomation.WindowCapture3]::LargestTopLevel($ProcessId)
 }
 
 # --- #340: which online view shows the value of a path -----------------------------------------

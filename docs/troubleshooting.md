@@ -1830,6 +1830,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **現象(#333)**:`data.reason`:`no-window`(`DTE.MainWindow.HWnd` = 0 且行程沒有主視窗)、`capture-error`(PrintWindow 失敗)、`blank`(整張圖幾乎同色)。空白圖不算證據,檔案已刪。
 - **為什麼**:截圖用 PrintWindow 畫進 bitmap,不啟動、不顯示、不還原視窗,所以不搶前景;代價是視窗沒畫出來時就拍不到。
 - **`window-too-small`(#340)**:PR #355 實測(2026-12-11,UmRT_Default)Watch 圖只有 199x34,內容是 IDE 左上角圖示和前兩個選單，拍到的不是主視窗。現在每次呼叫只解析一次主視窗:`DTE.MainWindow.HWnd` → 連線時記下的主視窗 → IDE 行程最大的無 owner 頂層視窗，每個候選都要是頂層視窗且至少 400 x 300 px,否則不拍、回 `window-too-small`。`data.window` 有 hwnd、source、尺寸。
+- **空白圖、`<???>`、跟別次相同的圖(#340,PR #355 Verify 2026-12-11)**:`ItemOperations.OpenFile` 回來時編輯器還沒畫好(空白)、online 值還沒讀到(`<???>`),原本馬上截圖就會拍到。現在每張圖每 250 ms 拍一次，連續 3 張像素相同、且離開檔至少 1 s 才存最後一張(`images[].settled`、`frames`、`settleMs`);10 s 內一直在變(值在跳)就存最後一張、`settled = false`、`data.imagesSettled = false`。`images[].sha256`(像素)和 `capturedAt` 標出是哪一張;`sameImageAs` 是這個 session 之前像素完全相同的那張，代表 IDE 當時畫面一模一樣(值是靜態的)，檔案還是這次寫的。Watch 圖是在開任何 POU / GVL 之前拍的，編輯區是呼叫前在前面的檔(常是上一次呼叫的檔)，見 `data.watchImageNote`。`values[].unchangedAcrossShot` / `data.valuesUnchangedAcrossShot`:拍照前後讀到同一個值，圖上(兩次讀之間拍的)就是這個值。
 - **下一步**:把 `data.reason` 回報給使用者,不要為了截圖把 IDE 切到前景。
 
 ### LOGIN_FAILED
