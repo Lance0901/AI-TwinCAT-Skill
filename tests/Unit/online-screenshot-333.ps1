@@ -14,6 +14,8 @@
 #      struct value / not found / line out of view -> pathsWithoutView; none -> ONLINE_VIEW_FAILED, no file
 #   J  #340 PR #355 Verify r2: frame settling and identity of each image (settled, frames, sha256, sameImageAs), the
 #      Watch image note, values before / after the shot, a struct value omitted from values (MCP stdout overflow)
+#   K  #340 r3: the settle loop itself on synthetic frames: static, blinking caret, blinking icon (A-B-A), alpha-only
+#      noise, a value cell changing once / all the time
 #   powershell.exe -NoProfile -File tests/Unit/online-screenshot-333.ps1
 # Exit code = number of failed checks.
 $ErrorActionPreference = 'Stop'
@@ -336,6 +338,43 @@ Reset-Cfg
 $r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'j5.png')
 Check 'J5 static values -> valuesUnchangedAcrossShot true' ($r.success -and $r.data.valuesUnchangedAcrossShot -eq $true) ''
 Check 'J6 settle parameters: the saved frame >= 1 s after the view command, 3 identical frames 250 ms apart, at most 10 s' ((& $mod { "$script:TcCaptureSettleMinMs,$script:TcCaptureSettleFrames,$script:TcCaptureSettleIntervalMs,$script:TcCaptureSettleMaxMs" }) -eq '1000,3,250,10000') ''
+
+# --- K #340 r3: settle loop over synthetic frames (WindowCapture4.SettleLoop, the real comparison code) ----------
+& $mod { Initialize-TcWindowCapture }
+$W = 100; $H = 60
+function New-Frame([int]$Fill = 0x202020) { $f = New-Object int[] ($W * $H); for ($i = 0; $i -lt $f.Length; $i++) { $f[$i] = $Fill -bor 0xFF000000 }; , $f }
+function Set-Box([int[]]$F, [int]$Left, [int]$Top, [int]$BW, [int]$BH, [int]$C) { $g = [int[]]$F.Clone(); for ($py = $Top; $py -lt $Top + $BH; $py++) { for ($px = $Left; $px -lt $Left + $BW; $px++) { $g[$py * $W + $px] = $C } }; , $g }
+function Invoke-Settle([object[]]$Frames, [int]$MinMs = 1000, [int]$MaxMs = 10000) {
+    # fake clock: every frame takes 250 ms; the last frame repeats when the list ends
+    $global:SF = @{ i = 0; t = 0; list = $Frames }
+    $grab = [Func[int[]]] { $k = [Math]::Min($global:SF.i, $global:SF.list.Count - 1); $global:SF.i++; , [int[]]$global:SF.list[$k] }
+    $sleep = [Action[int]] { param($ms) $global:SF.t += $ms }
+    $clock = [Func[long]] { [long]$global:SF.t }
+    $r = [TcAutomation.WindowCapture4]::SettleLoop($grab, $sleep, $clock, $W, $MinMs, $MaxMs, 250, 3).Split(',')
+    [PSCustomObject]@{ settled = ($r[0] -eq '1'); frames = [int]$r[1]; ms = [int]$r[2]; blinks = [int]$r[3]; lastChange = $r[4] }
+}
+$base = New-Frame
+$caretOn = Set-Box $base 40 20 2 19 0xFFFFFF
+$alphaNoise = [int[]]$base.Clone(); for ($i = 0; $i -lt $alphaNoise.Length; $i += 7) { $alphaNoise[$i] = $alphaNoise[$i] -band 0x00FFFFFF }
+$valueCell = Set-Box $base 10 30 40 15 0xC0C0C0
+$icon = Set-Box $base 60 5 30 30 0x3399FF
+
+$k = Invoke-Settle @($base)
+Check 'K1 static frames -> settled after 1 s, 5 frames, no blink' ($k.settled -and $k.frames -eq 5 -and $k.ms -eq 1000 -and $k.blinks -eq 0) ($k | ConvertTo-Json -Compress)
+$k = Invoke-Settle (@($base, $caretOn) * 30)
+Check 'K2 a caret (2 x 19 px) blinking every frame -> settled, blinks counted (r3: never settled before)' ($k.settled -and $k.frames -le 6 -and $k.blinks -gt 0) ($k | ConvertTo-Json -Compress)
+$k = Invoke-Settle (@($base, $icon) * 30)
+Check 'K3 a 30 x 30 icon blinking A-B-A -> settled (back to the frame before the last)' ($k.settled -and $k.frames -le 7) ($k | ConvertTo-Json -Compress)
+$k = Invoke-Settle (@($base, $alphaNoise) * 30)
+Check 'K4 only the alpha byte differs -> no change at all' ($k.settled -and $k.blinks -eq 0 -and $k.frames -eq 5) ($k | ConvertTo-Json -Compress)
+$k = Invoke-Settle @($base, $base, $base, $valueCell)
+Check 'K5 a 40 x 15 value cell changes (<???> -> FALSE) at 750 ms -> waits for 3 steady frames after it, lastChange names the box' ($k.settled -and $k.frames -eq 6 -and $k.lastChange -eq '600:10:30:40:15') ($k | ConvertTo-Json -Compress)
+$live = @(); for ($n = 0; $n -lt 60; $n++) { $live += , (Set-Box $base 10 30 40 15 (0x101010 * ($n % 15 + 1))) }
+$k = Invoke-Settle $live
+Check 'K6 a value cell that keeps changing -> not settled after 10 s, 41 frames, lastChange set' ((-not $k.settled) -and $k.ms -ge 10000 -and $k.frames -eq 41 -and $k.lastChange -like '600:10:30:40:15') ($k | ConvertTo-Json -Compress)
+$d = [TcAutomation.WindowCapture4]::Diff($base, $caretOn, $W)
+Check 'K7 Diff: 38 px in a 2 x 19 box at 40,20; IsSteady true; a 40 x 15 box is not steady' (($d -join ',') -eq '38,40,20,2,19' -and [TcAutomation.WindowCapture4]::IsSteady($d) -and -not [TcAutomation.WindowCapture4]::IsSteady([TcAutomation.WindowCapture4]::Diff($base, $valueCell, $W))) ($d -join ',')
+Check 'K8 pixel hash ignores the alpha byte' ([TcAutomation.WindowCapture4]::PixelHash($base) -eq [TcAutomation.WindowCapture4]::PixelHash($alphaNoise)) ''
 
 # --- E exports and source guard ----------------------------------------------------------------
 Check 'E1 cmdlet exported' ($null -ne (Get-Command -Module TwinCATAutomation -Name Get-TcOnlineScreenshot -ErrorAction SilentlyContinue)) ''

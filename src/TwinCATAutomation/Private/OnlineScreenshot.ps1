@@ -14,7 +14,7 @@ function Initialize-TcWindowCapture {
     #>
     [CmdletBinding()]
     param()
-    if ($null -ne ([System.Management.Automation.PSTypeName]'TcAutomation.WindowCapture3').Type) { return }
+    if ($null -ne ([System.Management.Automation.PSTypeName]'TcAutomation.WindowCapture4').Type) { return }
     Add-Type -AssemblyName System.Drawing -ErrorAction Stop
     Add-Type -ReferencedAssemblies 'System.Drawing' -TypeDefinition @'
 using System;
@@ -22,8 +22,8 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 namespace TcAutomation {
-    // #340: renamed from WindowCapture / WindowCapture2 (new members; a module reload in the same process keeps the old type)
-    public static class WindowCapture3 {
+    // #340: renamed from WindowCapture / WindowCapture2 / WindowCapture3 (new members; a module reload in the same process keeps the old type)
+    public static class WindowCapture4 {
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
         [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
@@ -76,51 +76,103 @@ namespace TcAutomation {
                 return bmp;
             } catch { bmp.Dispose(); throw; }
         }
-        // SHA-256 of the pixels (not of the PNG file)
-        static string PixelHash(Bitmap bmp) {
+        static int[] Pixels(Bitmap bmp) {
             var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
             BitmapData d = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             try {
-                byte[] buf = new byte[Math.Abs(d.Stride) * bmp.Height];
-                Marshal.Copy(d.Scan0, buf, 0, buf.Length);
-                using (var sha = System.Security.Cryptography.SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(buf)).Replace("-", "").ToLowerInvariant();
+                int[] px = new int[bmp.Width * bmp.Height];
+                for (int y = 0; y < bmp.Height; y++)
+                    Marshal.Copy(new IntPtr(d.Scan0.ToInt64() + (long)y * d.Stride), px, y * bmp.Width, bmp.Width);
+                return px;
             } finally { bmp.UnlockBits(d); }
         }
-        // #340: frames every intervalMs until `stableFrames` consecutive frames have the same pixels and at least minMs
-        // passed since the call (the view a DTE command just opened paints its text and online values after the command
-        // returned: PR #355 Verify 2026-12-11 got a blank editor and <???> values when the frame was taken at once).
-        // Saves the last frame. Returns "width,height,distinctSampledColors,settled(0|1),frames,elapsedMs,pixelSha256".
+        // SHA-256 of the pixels (not of the PNG file)
+        public static string PixelHash(int[] px) {
+            // RGB only, as Diff: the alpha byte PrintWindow leaves is not part of the picture
+            byte[] buf = new byte[px.Length * 4];
+            for (int i = 0; i < px.Length; i++) { int v = px[i] & 0x00FFFFFF; buf[4 * i] = (byte)v; buf[4 * i + 1] = (byte)(v >> 8); buf[4 * i + 2] = (byte)(v >> 16); }
+            using (var sha = System.Security.Cryptography.SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(buf)).Replace("-", "").ToLowerInvariant();
+        }
+        // Pixels that differ between two frames (RGB only: the alpha byte PrintWindow leaves is not part of the picture).
+        // Returns { changedPixels, left, top, width, height }; changedPixels -1 when the frames have another size.
+        public static int[] Diff(int[] a, int[] b, int width) {
+            if (a == null || b == null || a.Length != b.Length || width <= 0) return new int[] { -1, 0, 0, 0, 0 };
+            int n = 0, minX = int.MaxValue, minY = int.MaxValue, maxX = -1, maxY = -1;
+            for (int i = 0; i < a.Length; i++) {
+                if (((a[i] ^ b[i]) & 0x00FFFFFF) == 0) continue;
+                n++; int x = i % width, y = i / width;
+                if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+            }
+            if (n == 0) return new int[] { 0, 0, 0, 0, 0 };
+            return new int[] { n, minX, minY, maxX - minX + 1, maxY - minY + 1 };
+        }
+        // #340 r3: a change inside a box of at most BlinkBox x BlinkBox px (a blinking text caret: 1-2 px x one line,
+        // ~19 px at 100 %) does not count as "the picture changed"; a value cell going from <???> to FALSE or a newly
+        // painted editor changes a larger area.
+        public const int BlinkBox = 24;
+        public static bool IsSteady(int[] diff) {
+            return diff[0] == 0 || (diff[0] > 0 && diff[3] <= BlinkBox && diff[4] <= BlinkBox);
+        }
+        // #340: the settle loop over a frame source (testable with synthetic frames). Frames every intervalMs until
+        // `stableFrames` frames in a row are steady and at least minMs passed, at most maxMs. Steady: IsSteady against
+        // the previous frame, or the same pixels as the frame before that (A-B-A: something blinks and comes back,
+        // whatever its size - a caret, an icon; a value that changed for good never comes back). Returns "settled(0|1),frames,elapsedMs,ignoredBlinks,lastChange" with lastChange
+        // "changedPixels:left:top:width:height" of the last change that counted (empty = none).
+        public static string SettleLoop(Func<int[]> grab, Action<int> sleep, Func<long> elapsedMs, int width, int minMs, int maxMs, int intervalMs, int stableFrames) {
+            int[] last = null, before = null; int steady = 1, frames = 0, blinks = 0; bool settled = false; string lastChange = "";
+            while (true) {
+                int[] cur = grab(); frames++;
+                if (last != null) {
+                    int[] d = Diff(last, cur, width);
+                    if (IsSteady(d)) { steady++; if (d[0] > 0) blinks++; }
+                    else if (before != null && Diff(before, cur, width)[0] == 0) { steady++; blinks++; }
+                    else { steady = 1; lastChange = d[0] + ":" + d[1] + ":" + d[2] + ":" + d[3] + ":" + d[4]; }
+                }
+                before = last; last = cur;
+                if (steady >= stableFrames && elapsedMs() >= minMs) { settled = true; break; }
+                if (elapsedMs() >= maxMs) break;
+                sleep(intervalMs);
+            }
+            return (settled ? 1 : 0) + "," + frames + "," + elapsedMs() + "," + blinks + "," + lastChange;
+        }
+        // #340: SettleLoop over PrintWindow frames of the window; saves the last frame. Returns
+        // "width,height,distinctSampledColors,settled(0|1),frames,elapsedMs,pixelSha256,ignoredBlinks,lastChange".
         public static string SaveSettled(long hwnd, string path, int minMs, int maxMs, int intervalMs, int stableFrames) {
             IntPtr h = new IntPtr(hwnd);
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            Bitmap last = null; string lastHash = null; int same = 1, frames = 0; bool settled = false;
+            Bitmap lastBmp = null; int[] lastPx = null; int width = 0;
             try {
-                while (true) {
-                    Bitmap cur = Grab(h); frames++;
-                    string hash = PixelHash(cur);
-                    if (hash == lastHash) same++; else same = 1;
-                    if (last != null) last.Dispose();
-                    last = cur; lastHash = hash;
-                    if (same >= stableFrames && sw.ElapsedMilliseconds >= minMs) { settled = true; break; }
-                    if (sw.ElapsedMilliseconds >= maxMs) break;
-                    System.Threading.Thread.Sleep(intervalMs);
-                }
-                int w = last.Width, ht = last.Height;
+                Func<int[]> grab = delegate {
+                    Bitmap b = Grab(h);
+                    if (lastBmp != null) lastBmp.Dispose();
+                    lastBmp = b; width = b.Width; lastPx = Pixels(b);
+                    return lastPx;
+                };
+                // the first frame gives the width SettleLoop compares with; it is also the loop's first frame
+                int[] f0 = grab();
+                bool usedFirst = false;
+                Func<int[]> source = delegate { if (!usedFirst) { usedFirst = true; return f0; } return grab(); };
+                string r = SettleLoop(source, delegate (int ms) { System.Threading.Thread.Sleep(ms); }, delegate { return sw.ElapsedMilliseconds; }, width, minMs, maxMs, intervalMs, stableFrames);
+                string[] p = r.Split(',');
+                int w = lastBmp.Width, ht = lastBmp.Height;
                 var seen = new System.Collections.Generic.HashSet<int>();
                 int stepX = Math.Max(1, w / 40), stepY = Math.Max(1, ht / 40);
                 for (int y = 0; y < ht && seen.Count < 8; y += stepY)
-                    for (int x = 0; x < w && seen.Count < 8; x += stepX) seen.Add(last.GetPixel(x, y).ToArgb());
-                last.Save(path, ImageFormat.Png);
-                return w + "," + ht + "," + seen.Count + "," + (settled ? 1 : 0) + "," + frames + "," + sw.ElapsedMilliseconds + "," + lastHash;
-            } finally { if (last != null) last.Dispose(); }
+                    for (int x = 0; x < w && seen.Count < 8; x += stepX) seen.Add(lastPx[y * w + x]);
+                lastBmp.Save(path, ImageFormat.Png);
+                return w + "," + ht + "," + seen.Count + "," + p[0] + "," + p[1] + "," + p[2] + "," + PixelHash(lastPx) + "," + p[3] + "," + p[4];
+            } finally { if (lastBmp != null) lastBmp.Dispose(); }
         }
     }
 }
 '@
 }
 
-# #340: frame settling of every capture (Save-TcWindowImage): first frame no earlier than 1 s after the view command,
-# then frames every 250 ms until 3 in a row are identical (>= 500 ms without a change), at most 10 s.
+# #340: frame settling of every capture (Save-TcWindowImage): frames every 250 ms, saved once 3 in a row are steady
+# (no change, a change inside 24 x 24 px, or back to the frame before the last: something blinking - WindowCapture4
+# SettleLoop) and >= 1 s passed, at most
+# 10 s. r3 (PR #355 Verify 2026-12-11): with "identical" frames the loop never settled (27 frames / 10.4 s each time)
+# although the saved frames of two calls had the same pixels - something small changed between frames.
 $script:TcCaptureSettleMinMs = 1000
 $script:TcCaptureSettleMaxMs = 10000
 $script:TcCaptureSettleIntervalMs = 250
@@ -133,7 +185,9 @@ function Save-TcWindowImage {
         Returns @{ width; height; sampledColors; blank; settled; frames; settleMs; sha256; capturedAt } or throws.
     .DESCRIPTION
         settled = false: the window still changed after 10 s (live values); the last frame is saved.
-        sha256 is of the pixels; capturedAt is the time of the saved frame (ISO 8601).
+        sha256 is of the pixels; capturedAt is the time of the saved frame (ISO 8601). ignoredBlinks: frame changes
+        not counted (inside 24 x 24 px, or back to the frame before the last); lastChange { changedPixels, left, top, width, height }: the last change
+        that did count (window coordinates), $null when none - shows what kept moving when settled is false.
     .PARAMETER Hwnd
         Window handle.
     .PARAMETER Path
@@ -145,11 +199,26 @@ function Save-TcWindowImage {
         [Parameter(Mandatory)][string]$Path
     )
     Initialize-TcWindowCapture
-    $parts = ([TcAutomation.WindowCapture3]::SaveSettled($Hwnd, $Path, $script:TcCaptureSettleMinMs, $script:TcCaptureSettleMaxMs, $script:TcCaptureSettleIntervalMs, $script:TcCaptureSettleFrames)).Split(',')
+    $parts = ([TcAutomation.WindowCapture4]::SaveSettled($Hwnd, $Path, $script:TcCaptureSettleMinMs, $script:TcCaptureSettleMaxMs, $script:TcCaptureSettleIntervalMs, $script:TcCaptureSettleFrames)).Split(',')
     $colors = [int]$parts[2]
     # fewer than 3 distinct colours in a 40 x 40 sample grid of an IDE window = nothing was painted
     [PSCustomObject]@{ width = [int]$parts[0]; height = [int]$parts[1]; sampledColors = $colors; blank = ($colors -lt 3)
-        settled = ($parts[3] -eq '1'); frames = [int]$parts[4]; settleMs = [int]$parts[5]; sha256 = $parts[6]; capturedAt = (Get-Date).ToString('o') }
+        settled = ($parts[3] -eq '1'); frames = [int]$parts[4]; settleMs = [int]$parts[5]; sha256 = $parts[6]; capturedAt = (Get-Date).ToString('o')
+        ignoredBlinks = [int]$parts[7]; lastChange = $(ConvertFrom-TcFrameChange $parts[8]) }
+}
+
+function ConvertFrom-TcFrameChange {
+    <#
+    .SYNOPSIS
+        "changedPixels:left:top:width:height" of WindowCapture4.SettleLoop -> @{ changedPixels; left; top; width; height }, $null when empty.
+    .PARAMETER Text
+        The lastChange field.
+    #>
+    [CmdletBinding()]
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $v = $Text.Split(':')
+    [PSCustomObject]@{ changedPixels = [int]$v[0]; left = [int]$v[1]; top = [int]$v[2]; width = [int]$v[3]; height = [int]$v[4] }
 }
 
 function Get-TcOnlineScreenshotCommands {
@@ -324,10 +393,10 @@ function Get-TcWindowGeometry {
     [CmdletBinding()]
     param([Parameter(Mandatory)][long]$Hwnd)
     Initialize-TcWindowCapture
-    $r = [TcAutomation.WindowCapture3]::Rect($Hwnd)
+    $r = [TcAutomation.WindowCapture4]::Rect($Hwnd)
     if ([string]::IsNullOrEmpty($r)) { return $null }
     $p = $r.Split(',')
-    [PSCustomObject]@{ width = [int]$p[2]; height = [int]$p[3]; topLevel = [TcAutomation.WindowCapture3]::IsUnownedTopLevel($Hwnd) }
+    [PSCustomObject]@{ width = [int]$p[2]; height = [int]$p[3]; topLevel = [TcAutomation.WindowCapture4]::IsUnownedTopLevel($Hwnd) }
 }
 
 function Get-TcProcessLargestWindow {
@@ -340,7 +409,7 @@ function Get-TcProcessLargestWindow {
     [CmdletBinding()]
     param([Parameter(Mandatory)][int]$ProcessId)
     Initialize-TcWindowCapture
-    [long][TcAutomation.WindowCapture3]::LargestTopLevel($ProcessId)
+    [long][TcAutomation.WindowCapture4]::LargestTopLevel($ProcessId)
 }
 
 # --- #340: which online view shows the value of a path -----------------------------------------
@@ -421,8 +490,8 @@ function Find-TcExpressionLine {
     .DESCRIPTION
         Text match, case-insensitive (ST identifiers), the index exactly as written ([1] matches [1]; [i] never matches [1]),
         not inside a longer path (MAIN.a does not match MAIN.ab or MAIN.a.b) and not in a comment. An occurrence on the right
-        of an output assignment (=>) is unusable: the online editor shows no inline value there (PR #355 Verify, MAIN lines
-        15-22). A struct / FB value never shows inline either; the caller checks that with the type of the value.
+        of an output assignment (=>) is unusable by rule (#340): the outputs of PR #355 Verify MAIN lines 15-22 (structures)
+        had no inline value; a scalar there (MAIN line 1, STRING) does show one (r3 2026-12-11) - whether it counts is open. A struct / FB value never shows inline either; the caller checks that with the type of the value.
     .PARAMETER Text
         Implementation text.
     .PARAMETER Expression
@@ -508,7 +577,7 @@ function Resolve-TcOnlineEvidence {
         }
         if (-not $entry.inView) {
             $entry.reason = if ($null -ne $bestHidden) { "line-not-visible: $([System.IO.Path]::GetFileName($bestHidden[0])) writes it on implementation line $($bestHidden[1]), a freshly opened editor shows lines 1..$VisibleLines" }
-            elseif ($sawOutputOnly) { 'output-only: every POU line that writes it has it on the right of =>, which shows no inline value' }
+            elseif ($sawOutputOnly) { 'output-only: every POU line that writes it has it on the right of =>, which TcAuto does not count by rule (#340); the editor may still show an inline value there' }
             elseif ($firstLevel) { "no-source-file: no .TcPOU / .TcGVL named $first below the PLC project" }
             else { 'not-written-in-a-pou: no POU implementation writes this exact expression (a fixed index must match literally), and the GVL table shows it collapsed' }
         }

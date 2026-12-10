@@ -21,9 +21,11 @@ function Get-TcOnlineScreenshot {
              400 x 300 px (data.window: hwnd, source, width, height); a smaller window is reason window-too-small.
         Success needs the PNG on disk, not blank, and the values read after it. A blank image is never reported as a screenshot.
         #340 (PR #355 Verify 2026-12-11: a frame taken right after the view command was blank or showed <???> values):
-        every image is the last of frames taken every 250 ms, saved once 3 frames in a row are identical and at least
-        1 s passed (images[].settled, frames, settleMs); still changing after 10 s (live values) -> the last frame,
-        settled = false, data.imagesSettled = false. images[].sha256 (pixels) and capturedAt identify the frame;
+        every image is the last of frames taken every 250 ms, saved once 3 frames in a row are steady and at least
+        1 s passed (images[].settled, frames, settleMs). Steady = no change, a change inside 24 x 24 px or back to the
+        frame before the last (something blinking, images[].ignoredBlinks; r3 2026-12-11: with identical frames only it
+        never settled). Still changing after 10 s (live values) -> the last frame, settled = false,
+        data.imagesSettled = false, images[].lastChange = the last change that counted (pixels and box). images[].sha256 (pixels) and capturedAt identify the frame;
         sameImageAs names an earlier capture of this session with the same pixels (the IDE showed exactly the same
         screen, e.g. static values: the file is still written by this call). values[].unchangedAcrossShot /
         data.valuesUnchangedAcrossShot: same value before and after the shot, so the picture taken in between shows it.
@@ -54,7 +56,7 @@ function Get-TcOnlineScreenshot {
 
         data: imagePath, width, height, view (Pou: the evidence image is always a POU / GVL online view), requestedView,
         watchIndex, command (the DTE command that opened the view), images[] { file, paths, imagePath, width, height,
-        command, capturedAt, settled, frames, settleMs, sha256, sameImageAs }, watchFallback, watchFallbackReason, watchImagePath, watchCommand, watchError, pathViews[],
+        command, capturedAt, settled, frames, settleMs, ignoredBlinks, lastChange, sha256, sameImageAs }, watchFallback, watchFallbackReason, watchImagePath, watchCommand, watchError, pathViews[],
         pathsWithoutView[], visibleImplementationLines, plcProjectPath, loggedIn (true), values[] { path, value, type,
         readAt (ISO 8601) } (same conversion as Read-TcVariable: IEC literal for TIME/DATE, enum name in name),
         valuesReadAfterShot (true: read after the image was saved, so a fast-changing variable can differ from the
@@ -230,6 +232,8 @@ function Get-TcOnlineScreenshot {
                 settled = $(if ($null -ne $Img.PSObject.Properties['settled']) { [bool]$Img.settled } else { $null })
                 frames = $(if ($null -ne $Img.PSObject.Properties['frames']) { $Img.frames } else { $null })
                 settleMs = $(if ($null -ne $Img.PSObject.Properties['settleMs']) { $Img.settleMs } else { $null })
+                ignoredBlinks = $(if ($null -ne $Img.PSObject.Properties['ignoredBlinks']) { $Img.ignoredBlinks } else { $null })
+                lastChange = $(if ($null -ne $Img.PSObject.Properties['lastChange']) { $Img.lastChange } else { $null })
                 sha256 = $hash; sameImageAs = $same
             }
         }
@@ -279,7 +283,7 @@ function Get-TcOnlineScreenshot {
             if ($s.ok) {
                 $i = & $imageInfo $s.img $out
                 $captures += [PSCustomObject][ordered]@{ file = $f; paths = $fp; imagePath = $out; width = $s.img.width; height = $s.img.height; command = $s.command
-                    capturedAt = $i.capturedAt; settled = $i.settled; frames = $i.frames; settleMs = $i.settleMs; sha256 = $i.sha256; sameImageAs = $i.sameImageAs }
+                    capturedAt = $i.capturedAt; settled = $i.settled; frames = $i.frames; settleMs = $i.settleMs; ignoredBlinks = $i.ignoredBlinks; lastChange = $i.lastChange; sha256 = $i.sha256; sameImageAs = $i.sameImageAs }
             }
             else {
                 $viewFailures += [PSCustomObject]@{ file = $f; paths = $fp; code = $s.failure.error.code; error = $s.failure.error.message }

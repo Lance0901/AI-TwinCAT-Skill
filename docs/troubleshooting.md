@@ -1819,10 +1819,10 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **`View=Watch` 的情況(#340)**:Watch 視窗的內容 DTE 讀不到也加不進去(`PLC.AddWatch` 只吃編輯器目前的選取),所以拍完現有的 Watch(`data.watchImagePath`)後，會改拍能顯示值的 POU / GVL online 畫面，回 `data.view = Pou`、`watchFallback = true`。沒有任何 path 看得到值，或那些檔一張都拍不到，才回這個錯誤;Watch 圖也會刪掉，空的 Watch 圖不算證據。
 - **哪個畫面算看得到值(#340,`data.pathViews[]`)**:每個 path 回 `file`、`kind`、`line`、`inView`、`reason`,看不到的放進 `data.pathsWithoutView`,全部看得到 `variablesInView = true`。`View=Pou` 只看 `-PouFile`。
   - GVL / POU 第一層的單一變數(`GVL_Module.bRun`、`MAIN.a`):拍那個檔，宣告表格裡有值(`gvl-top-level` / `pou-declaration`)。
-  - 陣列元素、結構成員(`GVL_Module.Chamber_Control[1].HeartbeatIndex`):GVL 表格裡是收合的，不算。改到 `.plcproj` 目錄下的 `.TcPOU` 實作區用文字找(先找 Path 第一段那個 POU,用相對路徑；再找其他 POU,依檔名排序):大小寫不分，固定索引要一字不差(`[1]` 對 `[1]`,`[i]` 不算),註解不算,`=>` 右邊不算(輸出參數沒有行內值，實測 2026-12-11 PR #355 Verify,MAIN 第 15–22 行)。找到的行是 `pou-line`。
+  - 陣列元素、結構成員(`GVL_Module.Chamber_Control[1].HeartbeatIndex`):GVL 表格裡是收合的，不算。改到 `.plcproj` 目錄下的 `.TcPOU` 實作區用文字找(先找 Path 第一段那個 POU,用相對路徑；再找其他 POU,依檔名排序):大小寫不分，固定索引要一字不差(`[1]` 對 `[1]`,`[i]` 不算),註解不算,`=>` 右邊依規則不算(PR #355 Verify 2026-12-11:MAIN 第 15–22 行的 struct 輸出沒有行內值，第 1 行 STRING 純量的 `=>` 右邊則有，要不要算還沒定)。找到的行是 `pou-line`。
   - 值本身是 struct / FB / 陣列：行內和表格都不會有值,`not-a-scalar`。
   - 可見行數 `data.visibleImplementationLines = floor((視窗高 − 461) / 19)`:實測 2026-12-11(G16,TcXaeShell 4026.22,視窗 2578x1038)實作第 1 行在 y = 408,最後一行下方留 53 px(捲軸、狀態列),縮放 100% 行距 19 px,所以 1038 px 高可見第 1–30 行。前提是檔案剛打開、停在第 1 行；檔案原本就開著且捲動過時不成立。行號超出範圍回 `line-not-visible`。
-  - 其他原因：`output-only`(只出現在 `=>` 右邊)、`not-written-in-a-pou`(沒有 POU 寫這個完整運算式)、`no-source-file`(找不到第一段的檔)。
+  - 其他原因：`output-only`(只出現在 `=>` 右邊，依規則不算，畫面上可能還是有行內值)、`not-written-in-a-pou`(沒有 POU 寫這個完整運算式)、`no-source-file`(找不到第一段的檔)。
 - **下一步**:`GetIdeModalDialog` 確認沒有 dialog;`View=Pou` 的 `PouFile` 要是這個 solution 的 `.TcPOU` 絕對路徑。回報 `data.error`,不要改用 GUI。
 
 ### SCREENSHOT_FAILED
@@ -1830,7 +1830,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **現象(#333)**:`data.reason`:`no-window`(`DTE.MainWindow.HWnd` = 0 且行程沒有主視窗)、`capture-error`(PrintWindow 失敗)、`blank`(整張圖幾乎同色)。空白圖不算證據,檔案已刪。
 - **為什麼**:截圖用 PrintWindow 畫進 bitmap,不啟動、不顯示、不還原視窗,所以不搶前景;代價是視窗沒畫出來時就拍不到。
 - **`window-too-small`(#340)**:PR #355 實測(2026-12-11,UmRT_Default)Watch 圖只有 199x34,內容是 IDE 左上角圖示和前兩個選單，拍到的不是主視窗。現在每次呼叫只解析一次主視窗:`DTE.MainWindow.HWnd` → 連線時記下的主視窗 → IDE 行程最大的無 owner 頂層視窗，每個候選都要是頂層視窗且至少 400 x 300 px,否則不拍、回 `window-too-small`。`data.window` 有 hwnd、source、尺寸。
-- **空白圖、`<???>`、跟別次相同的圖(#340,PR #355 Verify 2026-12-11)**:`ItemOperations.OpenFile` 回來時編輯器還沒畫好(空白)、online 值還沒讀到(`<???>`),原本馬上截圖就會拍到。現在每張圖每 250 ms 拍一次，連續 3 張像素相同、且離開檔至少 1 s 才存最後一張(`images[].settled`、`frames`、`settleMs`);10 s 內一直在變(值在跳)就存最後一張、`settled = false`、`data.imagesSettled = false`。`images[].sha256`(像素)和 `capturedAt` 標出是哪一張;`sameImageAs` 是這個 session 之前像素完全相同的那張，代表 IDE 當時畫面一模一樣(值是靜態的)，檔案還是這次寫的。Watch 圖是在開任何 POU / GVL 之前拍的，編輯區是呼叫前在前面的檔(常是上一次呼叫的檔)，見 `data.watchImageNote`。`values[].unchangedAcrossShot` / `data.valuesUnchangedAcrossShot`:拍照前後讀到同一個值，圖上(兩次讀之間拍的)就是這個值。
+- **空白圖、`<???>`、跟別次相同的圖(#340,PR #355 Verify 2026-12-11)**:`ItemOperations.OpenFile` 回來時編輯器還沒畫好(空白)、online 值還沒讀到(`<???>`),原本馬上截圖就會拍到。現在每張圖每 250 ms 拍一次，連續 3 張「穩定」、且開檔後至少 1 s 才存最後一張(`images[].settled`、`frames`、`settleMs`)。穩定 = 和前一張相同、只差在 24 x 24 px 以內，或回到前前一張(有東西在閃，`images[].ignoredBlinks`);第三輪實測(2026-12-11)只認完全相同時，三次都跑滿 10 s、27 張沒穩定，兩次呼叫存下的圖卻像素相同，表示 frame 之間有小東西在變;10 s 內一直在變(值在跳)就存最後一張、`settled = false`、`data.imagesSettled = false`,`images[].lastChange` 是最後一次算數的變化(像素數和範圍),看得出是哪裡在動。`images[].sha256`(像素)和 `capturedAt` 標出是哪一張;`sameImageAs` 是這個 session 之前像素完全相同的那張，代表 IDE 當時畫面一模一樣(值是靜態的)，檔案還是這次寫的。Watch 圖是在開任何 POU / GVL 之前拍的，編輯區是呼叫前在前面的檔(常是上一次呼叫的檔)，見 `data.watchImageNote`。`values[].unchangedAcrossShot` / `data.valuesUnchangedAcrossShot`:拍照前後讀到同一個值，圖上(兩次讀之間拍的)就是這個值。
 - **下一步**:把 `data.reason` 回報給使用者,不要為了截圖把 IDE 切到前景。
 
 ### LOGIN_FAILED

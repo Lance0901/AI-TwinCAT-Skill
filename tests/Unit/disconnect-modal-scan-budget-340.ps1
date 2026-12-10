@@ -1,4 +1,4 @@
-# Unit: #340 the modal-dialog gate of Disconnect-TcIde -Quit is the one of Build-TcProject (#352): 5 s first and,
+﻿# Unit: #340 the modal-dialog gate of Disconnect-TcIde -Quit is the one of Build-TcProject (#352): 5 s first and,
 # when that ran out of time, once more up to -ModalScanTimeoutSec (default 60) instead of a single fixed 5 s scan.
 # Still fail closed. No IDE / runtime needed.
 # Real machine (2026-12-10, G16, TcXaeShell 4026.22, visible IDE after a PLC session, UmRT_Default): one scan
@@ -9,6 +9,7 @@
 #   Q3  first scan complete -> no second scan
 #   Q4  a dialog in the retry -> IDE_QUIT_FAILED, nothing closed
 #   Q5  -ModalScanTimeoutSec outside 1..60 is refused by the parameter binder
+#   Q1/Q3 also: data.modalScanRetried / modalScanBudgetSec are returned (PR #355 Verify r3: the field was missing)
 #   powershell.exe -NoProfile -File tests/Unit/disconnect-modal-scan-budget-340.ps1
 # Exit code = number of failed checks.
 $ErrorActionPreference = 'Stop'
@@ -55,6 +56,7 @@ try {
     $r = RunQuit @('timeout', 'none')
     Check 'Q1 default: 5 s first, retry 60 s' (($global:Q.Budgets -join ',') -eq '5,60') "budgets=$($global:Q.Budgets -join ',')"
     Check 'Q1 retry complete without a dialog -> Solution.Close + DTE.Quit, disconnected' ($r.success -and $global:Q.Closed -and $global:Q.Quit -and $r.data.quit -eq $true -and $r.data.disconnected -eq $true) (J $r)
+    Check 'Q1 data.modalScanRetried true, modalScanBudgetSec 60 (as Build-TcProject / Connect-TcIde)' ($r.data.modalScanRetried -eq $true -and $r.data.modalScanBudgetSec -eq 60) (J $r.data)
 
     $r = RunQuit @('timeout', 'timeout') @{ ModalScanTimeoutSec = 20 }
     $still = & $mod { $null -ne $script:TcDte -and $script:TcIdeConnected }
@@ -66,6 +68,7 @@ try {
 
     $r = RunQuit @('none')
     Check 'Q3 first scan complete -> one scan only, quit' ($global:Q.Budgets.Count -eq 1 -and $r.success -and $global:Q.Quit) "budgets=$($global:Q.Budgets -join ',')"
+    Check 'Q3 data.modalScanRetried false, modalScanBudgetSec 5' ($null -ne $r.data.PSObject.Properties['modalScanRetried'] -and $r.data.modalScanRetried -eq $false -and $r.data.modalScanBudgetSec -eq 5) (J $r.data)
 
     $r = RunQuit @('timeout', 'dialog')
     Check 'Q4 dialog in the retry -> IDE_QUIT_FAILED, nothing closed' ((-not $r.success) -and $r.error.code -eq 'IDE_QUIT_FAILED' -and -not $global:Q.Closed -and -not $global:Q.Quit) (J $r)

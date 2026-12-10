@@ -87,7 +87,8 @@ function Disconnect-TcIde {
         data.message, and with -Quit: data.solutionClosed, data.quit, data.quitError,
         data.ideProcessId, data.selectedBy, data.ownedBySession, data.disconnected,
         data.dialog (when a modal was seen), data.killed / data.alreadyExited (kill path),
-        data.reason ('not connected' when there was nothing to quit), data.launchRecordWarning
+        data.reason ('not connected' when there was nothing to quit), data.modalScanRetried / data.modalScanBudgetSec
+        (#340, whenever the modal-dialog scan ran: the 5 s scan was repeated with -ModalScanTimeoutSec), data.launchRecordWarning
         (launched-ides.json could not be read / written).
         Always (#233): data.silentModeRestored (the SilentMode value written back - false is the normal original, NOT a failure; $null = nothing
         written: quit / killed / nothing to restore), data.silentModeReadBack (the value the IDE reported afterwards, #336) and
@@ -170,6 +171,11 @@ function Disconnect-TcIde {
             disconnected   = $Disconnected
         }
         if ($null -ne $QuitResult.reason) { $d | Add-Member -NotePropertyName 'reason' -NotePropertyValue $QuitResult.reason }
+        if ($modalScanned) {
+            # #340: as Build-TcProject / Connect-TcIde (#230): whether the 5 s scan ran out of time and was repeated with -ModalScanTimeoutSec
+            $d | Add-Member -NotePropertyName 'modalScanRetried' -NotePropertyValue ([bool]$script:TcLastModalScanRetried) -Force
+            $d | Add-Member -NotePropertyName 'modalScanBudgetSec' -NotePropertyValue $(if ($script:TcLastModalScanRetried) { $ModalScanTimeoutSec } else { 5 }) -Force
+        }
         Add-SilentRestoreData $d
         if (Test-TcModalScanIncomplete $Dialog) {
             # #42: the scan did not complete - reported as unknown, not as a dialog
@@ -208,11 +214,13 @@ function Disconnect-TcIde {
     $quitResult = $null
     $dialog = $null
     $wantKill = $false
+    $modalScanned = $false
     if ($Quit -and ($null -eq $script:TcDte -or -not $script:TcIdeConnected)) {
         if ($Kill -and $ideProcessId -gt 0) {
             # A previous -Quit failed (state kept) or the COM link is gone: kill what we still know.
             $quitResult = @{ solutionClosed = $false; quit = $false; error = 'not connected (COM references already released); quit not attempted'; reason = $null }
             $dialog = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $ModalScanTimeoutSec   # #340
+            $modalScanned = $true
             $wantKill = $true
         }
         else {
@@ -226,6 +234,7 @@ function Disconnect-TcIde {
         # A modal dialog blocks Solution.Close / DTE.Quit forever: check first, do not spend
         # 2 x 60 s in Invoke-TcComRetry. #340: 5 s, then once more up to -ModalScanTimeoutSec (as Build-TcProject, #352)
         $dialog = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $ModalScanTimeoutSec
+        $modalScanned = $true
         if (Test-TcModalScanIncomplete $dialog) {
             # #42: unknown whether a dialog blocks Solution.Close / DTE.Quit - never read as "no dialog".
             # -Kill: the kill path (as for a dialog); otherwise nothing is attempted, connection kept.
