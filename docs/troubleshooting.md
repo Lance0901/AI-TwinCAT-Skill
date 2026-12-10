@@ -1816,6 +1816,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### ONLINE_VIEW_FAILED
 
 - **現象(#333)**:Watch / POU online 視窗打不開,`data.error` 是 DTE 的原因。畫面沒拍,沒寫任何值。
+- **`View=Watch` 的情況(#340)**:Watch 視窗的內容 DTE 讀不到也加不進去(`PLC.AddWatch` 只吃編輯器目前的選取),所以拍完現有的 Watch(`data.watchImagePath`)後，會改拍每個變數所在 POU / GVL 的 online 畫面(用 Path 第一段在 `.plcproj` 目錄下找 `MAIN.TcPOU`、`GVL_Module.TcGVL`,略過 `_` 開頭的資料夾),回 `data.view = Pou`、`watchFallback = true`。一張 POU / GVL 圖都拍不到才回這個錯誤:`data.pathsWithoutView` 是找不到檔的 path,`data.viewFailures` 是打不開或拍不到的檔;Watch 圖也會刪掉，空的 Watch 圖不算證據。
 - **下一步**:`GetIdeModalDialog` 確認沒有 dialog;`View=Pou` 的 `PouFile` 要是這個 solution 的 `.TcPOU` 絕對路徑。回報 `data.error`,不要改用 GUI。
 
 ### SCREENSHOT_FAILED

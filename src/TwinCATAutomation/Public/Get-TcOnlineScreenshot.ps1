@@ -18,14 +18,26 @@ function Get-TcOnlineScreenshot {
           7. no window / the capture failed or is blank       SCREENSHOT_FAILED (no file is left behind)
         Success needs the PNG on disk, not blank, and the values read after it. A blank image is never reported as a screenshot.
 
-        data: imagePath, width, height, view, watchIndex, command (the DTE command that opened the view),
+        View = Watch (#340): the existing Watch window is photographed first (data.watchImagePath), but TcAuto cannot
+        read or add its expressions (PLC.AddWatch takes only the editor selection, measured 2026-11-29 TcXaeShell
+        4026.22; typing into it would be GUI automation), so that image never proves a value. The evidence image is
+        the online view of the POU / GVL each variable is declared in, found from the first segment of the path below
+        the .plcproj folder (MAIN.x -> MAIN.TcPOU, GVL_Module.y -> GVL_Module.TcGVL): data.view = Pou,
+        data.watchFallback = true, data.watchFallbackReason, one image per file in data.images[] (imagePath = the
+        first), data.pathsWithoutView[] = paths with no file / no capture. No POU / GVL image at all ->
+        ONLINE_VIEW_FAILED and no file is left (the Watch image is removed too): an empty Watch image is not evidence.
+
+        data: imagePath, width, height, view (Pou: the evidence image is always a POU / GVL online view), requestedView,
+        watchIndex, command (the DTE command that opened the view), images[] { file, paths, imagePath, width, height,
+        command }, watchFallback, watchFallbackReason, watchImagePath, watchCommand, watchError, pathsWithoutView[],
         plcProjectPath, loggedIn (true), values[] { path, value, type, readAt (ISO 8601) } (same conversion as
         Read-TcVariable: IEC literal for TIME/DATE, enum name in name), valuesReadAfterShot (true: read after the
-        image was saved, so a fast-changing variable can differ from the picture), foregroundTouched (always false), variablesInView (false: the variables are only in values[], see viewNote; DTE cannot add a variable to a Watch window, measured 2026-11-29 TcXaeShell 4026.22).
+        image was saved, so a fast-changing variable can differ from the picture), foregroundTouched (always false), variablesInView (false: TcAuto cannot check which values the picture shows, see viewNote).
     .PARAMETER Path
         Variable path(s) to show, e.g. "MAIN.fbCylinder.eState". Every path must be readable (ADS) before anything is opened.
     .PARAMETER View
-        Watch (default) or Pou. Watch opens Watch 1..4 (-WatchIndex), Pou opens the file -PouFile (its online values show when logged in).
+        Watch (default) or Pou. Pou opens the file -PouFile (its online values show when logged in). Watch photographs
+        Watch 1..4 (-WatchIndex) and then the online views of the POU / GVL that declare the variables (#340, see above).
     .PARAMETER WatchIndex
         Which Watch window, 1..4. Default 1.
     .PARAMETER PouFile
@@ -143,39 +155,50 @@ function Get-TcOnlineScreenshot {
                 -Data ([PSCustomObject]@{ failed = $failed })
         }
 
-        # 6. open the view
-        $opened = Open-TcOnlineView -Dte $script:TcDte -View $View -WatchIndex $WatchIndex -PouFile $PouFile
-        if (-not $opened.opened) {
-            return New-TcResult -Success $false -ErrorCode 'ONLINE_VIEW_FAILED' -Hint (Get-TcErrorHint -Code 'ONLINE_VIEW_FAILED') `
-                -ErrorMessage "The $View view could not be opened: $($opened.error)" `
-                -Data ([PSCustomObject]@{ view = $View; watchIndex = $WatchIndex; error = $opened.error })
+        # 6.-7. open the view(s) and capture them without touching the foreground
+        $captures = @()
+        $watchFallback = $false; $watchFallbackReason = $null; $watchImagePath = $null; $watchCommand = $null; $watchError = $null
+        $pathsWithoutView = @()
+        $sideOut = {
+            # a second image next to OutPath: <name>-<suffix>.png, never an existing file
+            param([string]$Suffix)
+            $base = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($OutPath), [System.IO.Path]::GetFileNameWithoutExtension($OutPath))
+            $c = "$base-$Suffix.png"
+            if (Test-Path -LiteralPath $c) { $c = "$base-$Suffix-$([guid]::NewGuid().ToString('N').Substring(0, 8)).png" }
+            $c
         }
-
-        # 7. capture without touching the foreground
-        $hwnd = 0L
-        try { $hwnd = [long](Invoke-TcComRetry -OperationName 'MainWindow.HWnd' -ScriptBlock { $script:TcDte.MainWindow.HWnd }) } catch {
-            if ($_.Exception.Message -match 'IDE_MODAL_DIALOG|IDE_TIMEOUT|IDE_CRASHED|IDE_BUSY') { throw }
-            $hwnd = 0L
+        if ($View -eq 'Pou') {
+            $s = Save-TcOnlineViewImage -View Pou -PouFile $PouFile -OutPath $OutPath
+            if (-not $s.ok) { return $s.failure }
+            $captures += [PSCustomObject]@{ file = $PouFile; paths = @($Path); imagePath = $OutPath; width = $s.img.width; height = $s.img.height; command = $s.command }
         }
-        if ($hwnd -le 0 -and $null -ne $script:TcIdeProcessId) {
-            try { $hwnd = [long](Get-Process -Id ([int]$script:TcIdeProcessId) -ErrorAction Stop).MainWindowHandle } catch { $hwnd = 0L }
-        }
-        if ($hwnd -le 0) {
-            return New-TcResult -Success $false -ErrorCode 'SCREENSHOT_FAILED' -Hint (Get-TcErrorHint -Code 'SCREENSHOT_FAILED') `
-                -ErrorMessage 'No screenshot: the IDE main window has no handle (DTE.MainWindow.HWnd = 0).' -Data ([PSCustomObject]@{ reason = 'no-window'; command = $opened.command })
-        }
-        $img = $null
-        try { $img = Save-TcWindowImage -Hwnd $hwnd -Path $OutPath }
-        catch {
-            if (Test-Path -LiteralPath $OutPath) { Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue }
-            return New-TcResult -Success $false -ErrorCode 'SCREENSHOT_FAILED' -Hint (Get-TcErrorHint -Code 'SCREENSHOT_FAILED') `
-                -ErrorMessage "No screenshot: the window capture failed: $($_.Exception.Message)" -Data ([PSCustomObject]@{ reason = 'capture-error'; hwnd = $hwnd; command = $opened.command })
-        }
-        if ($img.blank) {
-            Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
-            return New-TcResult -Success $false -ErrorCode 'SCREENSHOT_FAILED' -Hint (Get-TcErrorHint -Code 'SCREENSHOT_FAILED') `
-                -ErrorMessage "No screenshot: the captured window image is blank ($($img.width)x$($img.height), $($img.sampledColors) colour(s) sampled); a blank image is not evidence." `
-                -Data ([PSCustomObject]@{ reason = 'blank'; hwnd = $hwnd; width = $img.width; height = $img.height; sampledColors = $img.sampledColors; command = $opened.command })
+        else {
+            # #340: the existing Watch window is photographed first (data.watchImagePath), but TcAuto cannot read or add
+            # its expressions (PLC.AddWatch takes only the editor selection; DTE has no Watch API; typing into it is GUI
+            # automation, not done), so it never proves the values. The evidence is the online view of the POU / GVL
+            # each variable is declared in (first segment of the path), like View=Pou.
+            $watchFallback = $true
+            $watchFallbackReason = 'the Watch window contents cannot be read or set through DTE (PLC.AddWatch takes only the editor selection), so the online views of the POU / GVL that declare the variables were captured instead'
+            $wOut = & $sideOut "watch$WatchIndex"
+            $s = Save-TcOnlineViewImage -View Watch -WatchIndex $WatchIndex -OutPath $wOut
+            if ($s.ok) { $watchImagePath = $wOut; $watchCommand = $s.command } else { $watchError = $s.failure.error }
+            $src = Find-TcOnlineSourceFile -PlcProjectFile $plcEntry.projectFile -Path $Path
+            $pathsWithoutView = @($src.missing)
+            $viewFailures = @()
+            foreach ($g in $src.groups) {
+                $out = if ($captures.Count -eq 0) { $OutPath } else { & $sideOut ([string]($captures.Count + 1)) }
+                $s = Save-TcOnlineViewImage -View Pou -PouFile $g.file -OutPath $out
+                if ($s.ok) { $captures += [PSCustomObject]@{ file = $g.file; paths = @($g.paths); imagePath = $out; width = $s.img.width; height = $s.img.height; command = $s.command } }
+                else { $viewFailures += [PSCustomObject]@{ file = $g.file; paths = @($g.paths); code = $s.failure.error.code; error = $s.failure.error.message }; $pathsWithoutView += @($g.paths) }
+            }
+            if ($captures.Count -eq 0) {
+                # no picture shows a value: an empty Watch image is not evidence (#340), nothing is left on disk
+                if ($null -ne $watchImagePath) { Remove-Item -LiteralPath $watchImagePath -Force -ErrorAction SilentlyContinue }
+                $why = if (@($src.groups).Count -eq 0) { "no .TcPOU / .TcGVL named after the first segment of any path was found below the PLC project ($($plcEntry.projectFile))" } else { "no online view of $(@($src.groups).Count) POU / GVL file(s) could be captured: $(($viewFailures | ForEach-Object { "$([System.IO.Path]::GetFileName($_.file)) ($($_.code))" }) -join ', ')" }
+                return New-TcResult -Success $false -ErrorCode 'ONLINE_VIEW_FAILED' -Hint (Get-TcErrorHint -Code 'ONLINE_VIEW_FAILED') `
+                    -ErrorMessage "No evidence image: the Watch window cannot show the variables and $why." `
+                    -Data ([PSCustomObject]@{ view = 'Watch'; watchIndex = $WatchIndex; watchFallback = $true; watchFallbackReason = $watchFallbackReason; pathsWithoutView = @($pathsWithoutView); viewFailures = @($viewFailures); watchError = $watchError; plcProjectFile = $plcEntry.projectFile })
+            }
         }
 
         # the values the picture is about: read right after the shot
@@ -192,19 +215,28 @@ function Get-TcOnlineScreenshot {
                 if ($null -ne $_.PSObject.Properties['name']) { $o['name'] = $_.name }
                 [PSCustomObject]$o
             })
+        $first = $captures[0]
         New-TcResult -Success $true -Data ([PSCustomObject][ordered]@{
-                imagePath            = $OutPath
-                width                = $img.width
-                height               = $img.height
-                view                 = $View
+                imagePath            = $first.imagePath
+                width                = $first.width
+                height               = $first.height
+                view                 = 'Pou'
+                requestedView        = $View
                 watchIndex           = $(if ($View -eq 'Watch') { $WatchIndex } else { $null })
-                command              = $opened.command
+                command              = $first.command
+                images               = @($captures)
+                watchFallback        = $watchFallback
+                watchFallbackReason  = $watchFallbackReason
+                watchImagePath       = $watchImagePath
+                watchCommand         = $watchCommand
+                watchError           = $watchError
+                pathsWithoutView     = @($pathsWithoutView)
                 plcProjectPath       = $plcEntry.projectPath
                 loggedIn             = $true
                 values               = $values
                 valuesReadAfterShot  = $true
                 variablesInView      = $false
-                viewNote             = $(if ($View -eq 'Watch') { 'The Watch window was opened but DTE has no command to add a variable to it (PLC.AddWatch needs a selected variable): the image shows the window as it is; the variables are only in data.values.' } else { 'The POU online view shows the variables the POU declares; a variable that is not declared there or is scrolled out of view is only in data.values.' })
+                viewNote             = 'The POU / GVL online view shows the variables it declares (and the ones its code uses); a variable that is scrolled out of view or a member of a collapsed structure is only in data.values.'
                 foregroundTouched    = $false
             })
     }

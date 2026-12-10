@@ -5,6 +5,8 @@
 #      SYMBOL_NOT_FOUND (single / several) - none of them opens a view or writes a file
 #   C  ONLINE_VIEW_FAILED, SCREENSHOT_FAILED (no window / capture error / blank: no file left)
 #   D  success shape, read-only: no write / login / state call is ever made
+#   F  #340 View=Watch: Watch image first, then the POU / GVL online views from the first path segment
+#      (watchFallback); no POU / GVL image -> ONLINE_VIEW_FAILED with no file left
 #   powershell.exe -NoProfile -File tests/Unit/online-screenshot-333.ps1
 # Exit code = number of failed checks.
 $ErrorActionPreference = 'Stop'
@@ -19,6 +21,10 @@ function Check([string]$Name, [bool]$Ok, [string]$Detail) {
 }
 $tmp = Join-Path $env:TEMP ("tcauto-unit-333-{0}" -f [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
+$plcDir = Join-Path $tmp 'Plc1'
+New-Item -ItemType Directory -Path (Join-Path $plcDir 'POUs'), (Join-Path $plcDir 'GVLs'), (Join-Path $plcDir '_Boot') | Out-Null
+$global:PlcFile = Join-Path $plcDir 'Plc1.plcproj'; Set-Content -LiteralPath $global:PlcFile -Value '<Project/>'
+foreach ($f in 'POUs\MAIN.TcPOU', 'POUs\FB_X.TcPOU', 'GVLs\GVL_Module.TcGVL', '_Boot\GVL_Boot.TcGVL') { Set-Content -LiteralPath (Join-Path $plcDir $f) -Value '<x/>' }
 $global:Calls = New-Object System.Collections.ArrayList
 $global:Cfg = @{}
 
@@ -30,11 +36,11 @@ $global:Cfg = @{}
     function script:Assert-TcConnection { if (-not $global:Cfg.connected) { throw 'Not connected to TwinCAT IDE. Call Connect-TcIde first.' } }
     function script:Get-TcSysManager { [PSCustomObject]@{ } }
     function script:Find-TcIdeModalDialog { [CmdletBinding()] param() $null = $global:Calls.Add('scan'); $global:Cfg.dialog }
-    function script:Get-TcPlcProjectList { param($SysManager) , @([PSCustomObject]@{ name = 'Plc1'; nodePath = 'TIPC^Plc1'; projectPath = 'TIPC^Plc1^Plc1 Project'; adsPort = 851 }) }
+    function script:Get-TcPlcProjectList { param($SysManager) , @([PSCustomObject]@{ name = 'Plc1'; nodePath = 'TIPC^Plc1'; projectPath = 'TIPC^Plc1^Plc1 Project'; adsPort = 851; projectFile = $global:PlcFile }) }
     function script:Resolve-TcPlcProjectPath { param($SysManager, [switch]$RequireSingle) 'TIPC^Plc1^Plc1 Project' }
     function script:Get-TcPlcLoginState { param($SysManager, $Plc) $null = $global:Calls.Add('loginstate'); [PSCustomObject]@{ plc = 'Plc1'; loggedIn = $global:Cfg.loggedIn; source = 'IsLoggedIn'; error = $global:Cfg.loginErr } }
     function script:Read-TcVariable { param([string[]]$Path) $null = $global:Calls.Add('read'); & $global:Cfg.read $Path }
-    function script:Open-TcOnlineView { param($Dte, $View, $WatchIndex, $PouFile) $null = $global:Calls.Add("open:$View"); & $global:Cfg.open }
+    function script:Open-TcOnlineView { param($Dte, $View, $WatchIndex, $PouFile) $null = $global:Calls.Add("open:$View$(if ($PouFile) { ':' + [System.IO.Path]::GetFileName($PouFile) })"); & $global:Cfg.open $View $PouFile }
     function script:Save-TcWindowImage { param([long]$Hwnd, [string]$Path) $null = $global:Calls.Add("capture:$Hwnd"); & $global:Cfg.capture $Path }
     # read-only guard: none of these may ever be called
     foreach ($n in 'Write-TcVariable', 'Enter-TcPlcOnline', 'Exit-TcPlcOnline', 'Set-TcPlcState', 'Set-TcSystemState', 'Enable-TcConfig') {
@@ -48,7 +54,7 @@ function Reset-Cfg {
         read = { param($p)
             $d = @($p | ForEach-Object { [PSCustomObject]@{ path = $_; value = 7; type = 'INT'; reconnected = $false } })
             if (@($p).Count -eq 1) { [PSCustomObject]@{ success = $true; data = $d[0] } } else { [PSCustomObject]@{ success = $true; data = $d } } }
-        open = { [PSCustomObject]@{ opened = $true; command = 'Debug.Watch.Watch1'; error = $null } }
+        open = { param($v, $f) [PSCustomObject]@{ opened = $true; command = $(if ($v -eq 'Watch') { 'PLC.PLCWatch1' } else { 'ItemOperations.OpenFile' }); error = $null } }
         capture = { param($path) [System.IO.File]::WriteAllBytes($path, [byte[]](1, 2, 3)); [PSCustomObject]@{ width = 800; height = 600; sampledColors = 6; blank = $false } }
     }
 }
@@ -112,22 +118,23 @@ Check 'B7 one of two missing -> SYMBOL_NOT_FOUND, only the missing one in data.f
 Check 'B7 nothing opened' (-not ($global:Calls -match '^(open|capture)')) ($global:Calls -join ',')
 
 # --- C view / capture failures -----------------------------------------------------------------
-Reset-Cfg; $global:Cfg.open = { [PSCustomObject]@{ opened = $false; command = $null; error = 'Debug.Watch.Watch1 : command not available' } }
-$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'c1.png')
+Reset-Cfg; $global:Cfg.open = { [PSCustomObject]@{ opened = $false; command = $null; error = 'ItemOperations.OpenFile : command not available' } }
+$c1pou = Out 'C1.TcPOU'; Set-Content -LiteralPath $c1pou -Value '<x/>'
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'c1.png')
 Check 'C1 view not opened -> ONLINE_VIEW_FAILED + reason' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and $r.data.error -match 'not available') "$($r.error.code)"
 Check 'C1 no capture, no file' (-not ($global:Calls -match '^capture') -and -not (Test-Path (Out 'c1.png'))) ($global:Calls -join ',')
 
 Reset-Cfg; & $mod { $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 0 } }; $script:TcIdeProcessId = 99999999 }
-$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'c2.png')
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'c2.png')
 Check 'C2 no window handle -> SCREENSHOT_FAILED reason no-window' ($r.error.code -eq 'SCREENSHOT_FAILED' -and $r.data.reason -eq 'no-window') "$($r.error.code) $($r.data.reason)"
 & $mod { $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 12345 } }; $script:TcIdeProcessId = 4242 }
 
 Reset-Cfg; $global:Cfg.capture = { param($path) Set-Content -LiteralPath $path -Value 'partial'; throw 'PrintWindow returned false' }
-$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'c3.png')
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'c3.png')
 Check 'C3 capture throws -> SCREENSHOT_FAILED capture-error, partial file removed' ($r.error.code -eq 'SCREENSHOT_FAILED' -and $r.data.reason -eq 'capture-error' -and -not (Test-Path (Out 'c3.png'))) "$($r.data.reason)"
 
 Reset-Cfg; $global:Cfg.capture = { param($path) [System.IO.File]::WriteAllBytes($path, [byte[]](0)); [PSCustomObject]@{ width = 800; height = 600; sampledColors = 1; blank = $true } }
-$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'c4.png')
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'c4.png')
 Check 'C4 blank image -> SCREENSHOT_FAILED blank, file removed' ($r.error.code -eq 'SCREENSHOT_FAILED' -and $r.data.reason -eq 'blank' -and -not (Test-Path (Out 'c4.png'))) "$($r.data.reason)"
 
 # --- D success ---------------------------------------------------------------------------------
@@ -136,8 +143,8 @@ $r = Get-TcOnlineScreenshot -Path 'MAIN.a', 'MAIN.b' -WatchIndex 2 -OutPath (Out
 Check 'D1 success' ($r.success -eq $true) ($r | ConvertTo-Json -Compress -Depth 5)
 Check 'D1 image on disk, path returned' ((Test-Path (Out 'd1.png')) -and $r.data.imagePath -eq (Out 'd1.png') -and $r.data.width -eq 800) ''
 Check 'D1 values as text for every variable, read after the shot' (@($r.data.values).Count -eq 2 -and $r.data.values[0].path -eq 'MAIN.a' -and $r.data.values[1].value -eq 7 -and $r.data.valuesReadAfterShot -eq $true -and $r.data.values[0].readAt) ''
-Check 'D1 order: scan, loginstate, read, open, capture, read' (($global:Calls -join ',') -eq 'scan,loginstate,read,open:Watch,capture:12345,read') ($global:Calls -join ',')
-Check 'D1 foregroundTouched false, loggedIn true, watchIndex 2' ($r.data.foregroundTouched -eq $false -and $r.data.loggedIn -eq $true -and $r.data.watchIndex -eq 2 -and $r.data.view -eq 'Watch') ''
+Check 'D1 order: scan, loginstate, read, Watch shot, MAIN online shot, read' (($global:Calls -join ',') -eq 'scan,loginstate,read,open:Watch,capture:12345,open:Pou:MAIN.TcPOU,capture:12345,read') ($global:Calls -join ',')
+Check 'D1 foregroundTouched false, loggedIn true, watchIndex 2, view Pou (Watch fallback)' ($r.data.foregroundTouched -eq $false -and $r.data.loggedIn -eq $true -and $r.data.watchIndex -eq 2 -and $r.data.view -eq 'Pou' -and $r.data.requestedView -eq 'Watch' -and $r.data.watchFallback -eq $true) ''
 Check 'D1 read-only: no forbidden call' (-not ($global:Calls -match 'FORBIDDEN')) ($global:Calls -join ',')
 
 Reset-Cfg
@@ -148,7 +155,39 @@ if ($r.success) { Remove-Item -LiteralPath $r.data.imagePath -Force -ErrorAction
 Reset-Cfg
 $pou = Out 'MAIN.TcPOU'; Set-Content -LiteralPath $pou -Value '<x/>'
 $r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $pou -OutPath (Out 'd3.png')
-Check 'D3 Pou view: opened as Pou, watchIndex null' ($r.success -eq $true -and ($global:Calls -contains 'open:Pou') -and $null -eq $r.data.watchIndex) ($global:Calls -join ',')
+Check 'D3 Pou view: opened as Pou, watchIndex null' ($r.success -eq $true -and ($global:Calls -contains 'open:Pou:MAIN.TcPOU') -and $r.data.watchFallback -eq $false -and $r.data.requestedView -eq 'Pou' -and $null -eq $r.data.watchIndex) ($global:Calls -join ',')
+
+# --- F #340 Watch fallback ---------------------------------------------------------------------
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a', 'GVL_Module.Arr[1].n', 'MAIN.fb.x' -OutPath (Out 'f1.png')
+Check 'F1 success, view Pou, watchFallback + reason' ($r.success -and $r.data.view -eq 'Pou' -and $r.data.watchFallback -eq $true -and $r.data.watchFallbackReason -match 'PLC.AddWatch') ($r | ConvertTo-Json -Compress -Depth 5)
+Check 'F1 Watch image kept as watchImagePath (f1-watch1.png), command PLC.PLCWatch1' ($r.data.watchImagePath -eq (Out 'f1-watch1.png') -and (Test-Path (Out 'f1-watch1.png')) -and $r.data.watchCommand -eq 'PLC.PLCWatch1') "$($r.data.watchImagePath)"
+$imgs = @($r.data.images)
+Check 'F1 one image per file in path order: MAIN -> OutPath, GVL_Module -> f1-2.png' ($imgs.Count -eq 2 -and [System.IO.Path]::GetFileName($imgs[0].file) -eq 'MAIN.TcPOU' -and $imgs[0].imagePath -eq (Out 'f1.png') -and (@($imgs[0].paths) -join ',') -eq 'MAIN.a,MAIN.fb.x' -and [System.IO.Path]::GetFileName($imgs[1].file) -eq 'GVL_Module.TcGVL' -and $imgs[1].imagePath -eq (Out 'f1-2.png') -and (Test-Path (Out 'f1-2.png'))) ($imgs | ConvertTo-Json -Compress -Depth 4)
+Check 'F1 imagePath = first image, nothing without a view' ($r.data.imagePath -eq (Out 'f1.png') -and @($r.data.pathsWithoutView).Count -eq 0 -and @($r.data.values).Count -eq 3) ''
+
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a', 'Lib_Thing.x' -OutPath (Out 'f2.png')
+Check 'F2 a path without a file -> success for the rest, listed in pathsWithoutView' ($r.success -and (@($r.data.pathsWithoutView) -join ',') -eq 'Lib_Thing.x' -and @($r.data.images).Count -eq 1) ($r.data | ConvertTo-Json -Compress -Depth 4)
+
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'Lib_Thing.x', 'GVL_Boot.y' -OutPath (Out 'f3.png')
+Check 'F3 no POU / GVL file (a _Boot copy does not count) -> ONLINE_VIEW_FAILED, watchFallback, both paths listed' ($r.success -eq $false -and $r.error.code -eq 'ONLINE_VIEW_FAILED' -and $r.data.watchFallback -eq $true -and (@($r.data.pathsWithoutView) -join ',') -eq 'Lib_Thing.x,GVL_Boot.y') ($r | ConvertTo-Json -Compress -Depth 5)
+Check 'F3 no file left: neither the evidence image nor the Watch image' (-not (Test-Path (Out 'f3.png')) -and -not (Test-Path (Out 'f3-watch1.png'))) ''
+Check 'F3 no values read after a failed shot' ((@($global:Calls | Where-Object { $_ -eq 'read' })).Count -eq 1) ($global:Calls -join ',')
+
+Reset-Cfg; $global:Cfg.open = { param($v, $f) if ($v -eq 'Watch') { [PSCustomObject]@{ opened = $true; command = 'PLC.PLCWatch1'; error = $null } } else { [PSCustomObject]@{ opened = $false; command = 'ItemOperations.OpenFile'; error = 'cannot open' } } }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'f4.png')
+Check 'F4 POU view fails -> ONLINE_VIEW_FAILED, viewFailures names MAIN.TcPOU, Watch image removed' ($r.success -eq $false -and $r.error.code -eq 'ONLINE_VIEW_FAILED' -and [System.IO.Path]::GetFileName(@($r.data.viewFailures)[0].file) -eq 'MAIN.TcPOU' -and -not (Test-Path (Out 'f4-watch1.png'))) ($r | ConvertTo-Json -Compress -Depth 5)
+
+Reset-Cfg; $global:Cfg.open = { param($v, $f) if ($v -eq 'Watch') { [PSCustomObject]@{ opened = $false; command = $null; error = 'PLC.PLCWatch1 : not available' } } else { [PSCustomObject]@{ opened = $true; command = 'ItemOperations.OpenFile'; error = $null } } }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'f5.png')
+Check 'F5 Watch cannot open -> still the POU image, watchError set, no watchImagePath' ($r.success -and $null -eq $r.data.watchImagePath -and $r.data.watchError.code -eq 'ONLINE_VIEW_FAILED' -and (Test-Path (Out 'f5.png'))) ($r.data | ConvertTo-Json -Compress -Depth 4)
+
+Reset-Cfg
+& $mod { Set-Item -Path function:script:Get-TcPlcProjectList -Value { param($SysManager) , @([PSCustomObject]@{ name = 'Plc1'; nodePath = 'TIPC^Plc1'; projectPath = 'TIPC^Plc1^Plc1 Project'; adsPort = 851; projectFile = $null }) } }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'f6.png')
+Check 'F6 .plcproj unknown -> ONLINE_VIEW_FAILED (fail closed), no file' ($r.success -eq $false -and $r.error.code -eq 'ONLINE_VIEW_FAILED' -and -not (Test-Path (Out 'f6.png')) -and -not (Test-Path (Out 'f6-watch1.png'))) "$($r.error.message)"
 
 # --- E exports and source guard ----------------------------------------------------------------
 Check 'E1 cmdlet exported' ($null -ne (Get-Command -Module TwinCATAutomation -Name Get-TcOnlineScreenshot -ErrorAction SilentlyContinue)) ''
