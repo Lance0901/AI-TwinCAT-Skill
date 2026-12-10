@@ -265,6 +265,15 @@
         PLC project name(s) that must take part in the build (e.g. 'FrameworkUnitTest').
         Matched against the .plcproj file name (without extension). A disabled PLC project
         is refused with EXPECTED_PROJECT_DISABLED.
+    .PARAMETER ModalScanTimeoutSec
+        Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the build
+        (#352). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with
+        this budget (#230 used a fixed 15 s). A visible VS2022 with a large solution (Polar2, 645-694
+        test cases) needed more than 15 s right after Set-TcTarget (2026-12-10, G16, UmRT), while a
+        separate 60 s scan always completed. The scan returns as soon as it finished, so a large budget
+        costs time only when the IDE really is slow. A scan that still does not finish is
+        MODAL_SCAN_INCOMPLETE and nothing is built: an incomplete scan is never read as "no dialog".
+        data.modalScanMs / data.modalScanBudgetSec report what the last completed scan took.
     .PARAMETER AllowUnresolvedLibrary
         Accept a build whose Error List shows unresolved libraries (missing / not installed)
         as success, with data.warningCode = LIBRARY_UNRESOLVED and codeVerified = $false.
@@ -283,7 +292,12 @@
         [string[]]$ExpectedProject,
 
         [Parameter()]
-        [switch]$AllowUnresolvedLibrary
+        [switch]$AllowUnresolvedLibrary,
+
+        # #352: upper bound of the retry of the pre-build modal-dialog scan (1..60, default 60)
+        [Parameter()]
+        [ValidateRange(1, 60)]
+        [int]$ModalScanTimeoutSec = 60
     )
 
     try { Assert-TcConnection } catch {
@@ -295,8 +309,17 @@
         return New-TcNoSysManagerResult
     }
 
-    $dialog = Find-TcIdeModalDialogColdRetry   # #230: one longer retry when the first scan timed out
+    # #230: one longer retry when the first scan timed out; #352: its budget is -ModalScanTimeoutSec
+    # (was a fixed 15 s, too short for a visible IDE with a large solution right after Set-TcTarget)
+    $dialog = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $ModalScanTimeoutSec
     $modalScanRetried = [bool]$script:TcLastModalScanRetried
+    $modalScanMs = $null
+    if ($null -eq $dialog -and $null -ne $script:TcLastModalScanTiming) { $modalScanMs = [long]$script:TcLastModalScanTiming.ScanMs }
+    if (Test-TcModalScanIncomplete $dialog) {
+        # unknown is never "no dialog" (#42): nothing is built
+        $hs = ([string]$script:TcHintFragments['MODAL_SCAN_INCOMPLETE_BUILD']) -replace '<sec>', [string]$ModalScanTimeoutSec
+        return New-TcModalScanIncompleteResult -Scan $dialog -Operation 'SolutionBuild.Build' -HintSuffix $hs
+    }
     if ($null -ne $dialog) {
         return New-TcModalDialogResult -Dialog $dialog -Operation 'SolutionBuild.Build'
     }
@@ -1118,6 +1141,8 @@
             $first = @($loadErrorItems | Select-Object -First 2 | ForEach-Object { "$(([string]$_.description -split "[`r`n]+")[0].Trim()) ($(([string]$_.file).Trim()))" }) -join '; '
             & $recordUnverified "PROJECT_LOAD_ERRORS, $($loadErrorItems.Count) project load error(s)" $data
             $data | Add-Member -NotePropertyName 'modalScanRetried' -NotePropertyValue ([bool]$modalScanRetried) -Force   # #230
+            $data | Add-Member -NotePropertyName 'modalScanMs' -NotePropertyValue $modalScanMs -Force   # #352
+            $data | Add-Member -NotePropertyName 'modalScanBudgetSec' -NotePropertyValue $(if ($modalScanRetried) { $ModalScanTimeoutSec } else { 5 }) -Force   # #352
             New-TcResult -Success $false -ErrorCode 'PROJECT_LOAD_ERRORS' -Hint (Get-TcErrorHint -Code 'PROJECT_LOAD_ERRORS') -Data $data `
                 -ErrorMessage "Build finished without compiler errors, but XAE could not load $($files.Count) project file(s): $($files -join ', ') ($($loadErrorItems.Count) Error List row(s) without a compiler code, data.loadErrorItems). Those objects were not compiled and are broken in the IDE. $first"
         }
@@ -1161,6 +1186,8 @@
                 warningCodes     = @($(if ($null -ne $data.PSObject.Properties['warningCodes']) { $data.warningCodes } else { @() }))
             }
             $data | Add-Member -NotePropertyName 'modalScanRetried' -NotePropertyValue ([bool]$modalScanRetried) -Force   # #230
+            $data | Add-Member -NotePropertyName 'modalScanMs' -NotePropertyValue $modalScanMs -Force   # #352
+            $data | Add-Member -NotePropertyName 'modalScanBudgetSec' -NotePropertyValue $(if ($modalScanRetried) { $ModalScanTimeoutSec } else { 5 }) -Force   # #352
             New-TcResult -Success $true -Data $data
         }
     }

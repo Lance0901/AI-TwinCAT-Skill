@@ -25,6 +25,8 @@ function Get-TcIdeModalDialog {
         The first scan of a process loads UI Automation and compiles its helper types; that
         cold start runs before the -TimeoutSec budget starts.
         data.ideProcessId (same name as the MCP tool and the hints) is the pid that was scanned.
+        data.scanMs / data.prepareMs (#352): how long the completed scan and its preparation took
+        ($null when nothing was scanned); compare scanMs with the 15 s / 60 s budgets of the gates.
     .PARAMETER ProcessId
         IDE process id. Default 0 = the pid Connect-TcIde recorded. Pass it explicitly to inspect
         an IDE this session is not connected to (e.g. one that blocked Connect-TcIde).
@@ -75,9 +77,15 @@ function Get-TcIdeModalDialog {
 
     $dialogOut = $null
     if ($null -ne $dialog) { $dialogOut = ConvertTo-TcDialogRecord -Dialog $dialog }
+    # #352: how long the scan took (null when nothing was scanned, e.g. the process is gone)
+    $scanMs = $null; $prepareMs = $null
+    $tm = $script:TcLastModalScanTiming
+    if ($null -ne $tm -and [int]$tm.ProcessId -eq $ProcessId) { $scanMs = [long]$tm.ScanMs; $prepareMs = [long]$tm.PrepareMs }
     New-TcResult -Success $true -Data ([PSCustomObject][ordered]@{
             ideProcessId = $ProcessId
             scanComplete = $true
             dialog       = $dialogOut
+            scanMs       = $scanMs
+            prepareMs    = $prepareMs
         })
 }

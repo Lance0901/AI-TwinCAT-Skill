@@ -134,7 +134,7 @@ $consentNotes['SetTcComParameter'] = $consentRuntimeNote.Replace('Any other targ
 # Per-tool timeouts in ms (Node side kills and restarts the bridge when exceeded).
 $defaultTimeoutMs = 120000
 $timeoutOverrides = @{
-    'BuildProject'   = 690000   # default TimeoutSec 600 + 90 s (Error List 30 s + readbacks, #107 / #138; mcp-server/lib/tools.js TOOL_GRACE_MS)
+    'BuildProject'   = 735000   # default TimeoutSec 600 + 135 s (Error List 30 s + readbacks, #107 / #138; pre-build modal gate up to 130 s with ModalScanTimeoutSec 60, #352; mcp-server/lib/tools.js TOOL_GRACE_MS)
     'CleanProject'   = 360000   # default TimeoutSec 300 + 60 s (Error List after a failed clean; lib/tools.js TOOL_GRACE_MS, #138)
     'CheckAllObjects' = 600000
     'GenerateBootProject' = 600000
@@ -273,6 +273,7 @@ $paramDescriptionOverrides = @{
     'GetProjectTree.Depth'    = 'Levels below each root node (1-10, default 4). 4 reaches the POUs: TIPC(0)^<Plc>(1)^<Plc> Project(2)^POUs(3)^<POU>(4). Nodes at the limit that have children return truncated=true.'
     'GetProjectTree.PlcOnly'  = 'true = return only the TIPC (PLC) subtree.'
     'BuildProject.AllowUnresolvedLibrary' = 'Accept a build whose Error List shows unresolved libraries as success (data.warningCode=LIBRARY_UNRESOLVED, codeVerified=false) instead of returning LIBRARY_UNRESOLVED. It is not a complete build (data.completeBuild=false): BUILD_REQUIRED stays recorded and EnableConfig / PlcLogin / RunLifecycle still refuse to activate or download it (#61); install the missing libraries for that.'
+    'BuildProject.ModalScanTimeoutSec' = 'Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the build (#352). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget. Right after ConnectIde / SetTarget a visible IDE with a large solution answers UI Automation slowly (Polar2: 12-17 s per scan for 1-2 min, small solution 0.3 s). The scan returns as soon as it is done. Still not done -> MODAL_SCAN_INCOMPLETE, nothing built (never read as no dialog). data.modalScanMs / modalScanBudgetSec report the last completed scan.'
     'BuildProject.ExpectedProject' = 'PLC project name(s) that must be compiled, e.g. ["FrameworkUnitTest"] (the .plcproj file name without extension). Skipped by the active solution configuration -> PROJECT_SKIPPED_BY_CONFIGURATION (build not started); not in the solution -> EXPECTED_PROJECT_NOT_FOUND; disabled in the TwinCAT project -> EXPECTED_PROJECT_DISABLED.'
     'EnableConfig.PlcProjectPath'  = 'PLC project(s) to log in and start, by name (["FrameworkUnitTest"]) or tree path. Default: every PLC project of the solution.'
     'AddLibrary.PlcProjectPath'    = 'PLC name (FrameworkUnitTest) or tree path (TIPC^FrameworkUnitTest^FrameworkUnitTest Project). Required when the solution has more than one PLC project.'
@@ -314,6 +315,7 @@ $schemaOverrides = @{
     # #321 review m1: the cmdlet parameter is [double] + ValidateScript (a whole number 1..60, checked before
     # rounding); over MCP it is an integer 1..60 (validateParams refuses a fraction itself)
     'ExportChild.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
+    'BuildProject.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
     'DeleteChild.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
 }
 

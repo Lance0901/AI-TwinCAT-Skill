@@ -897,6 +897,7 @@ function Find-TcIdeModalDialog {
         [switch]$Strict
     )
 
+    $script:TcLastModalScanTiming = $null   # #352: set again only by a scan that completed
     if ($ProcessId -le 0 -and $null -ne $script:TcIdeProcessId) {
         try { $ProcessId = [int]$script:TcIdeProcessId } catch { $ProcessId = 0 }
     }
@@ -971,6 +972,9 @@ function Find-TcIdeModalDialog {
         }
         $out = $ps.EndInvoke($handle)
         Write-Verbose "Find-TcIdeModalDialog: pid $ProcessId prepare $prepareMs ms, scan $($scanWatch.ElapsedMilliseconds) ms (budget $TimeoutSec s)."
+        # #352: how long the last scan that finished took (Get-TcIdeModalDialog data.scanMs, Build-TcProject
+        # data.modalScanMs), so a too small budget shows up before it runs out
+        $script:TcLastModalScanTiming = @{ ProcessId = $ProcessId; PrepareMs = [long]$prepareMs; ScanMs = [long]$scanWatch.ElapsedMilliseconds; TimeoutSec = $TimeoutSec }
         $hasOut = ($null -ne $out -and $out.Count -gt 0 -and $null -ne $out[0])
         if ($ps.Streams.Error.Count -gt 0) {
             Write-Verbose "Find-TcIdeModalDialog: scan error: $($ps.Streams.Error[0])"
@@ -1356,6 +1360,9 @@ function Find-TcIdeModalDialogColdRetry {
         Solution.Open (Connect-TcIde) and before the build (Build-TcProject), not by polling loops.
         -ProcessId (#235): scan that IDE process instead of the connected one (the empty orphan IDE
         Connect-TcIde checks before it attaches it); 0 = the connected IDE, as before.
+        #352: Build-TcProject passes its -ModalScanTimeoutSec (default 60) as -RetryTimeoutSec: a
+        visible VS2022 with a large solution needed more than 15 s right after Set-TcTarget
+        (2026-12-10, G16, UmRT AI2: Polar2 first scan 16.7 s, small solution 0.25-0.56 s).
     #>
     [CmdletBinding()]
     param([ValidateRange(1, 60)][int]$RetryTimeoutSec = 15, [int]$ProcessId = 0)

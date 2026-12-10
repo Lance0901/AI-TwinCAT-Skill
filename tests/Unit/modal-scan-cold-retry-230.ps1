@@ -6,6 +6,7 @@
 #   4  other incomplete reasons (error, prepare-timeout) are not retried
 #   5  a complete first scan is not repeated
 #   6  Connect-TcIde and Build-TcProject use the retrying gate
+#   7  #352: -RetryTimeoutSec is passed to the retry scan (Build-TcProject: -ModalScanTimeoutSec, default 60)
 #   powershell.exe -NoProfile -File tests/Unit/modal-scan-cold-retry-230.ps1
 # Exit code = number of failed checks.
 $ErrorActionPreference = 'Stop'
@@ -52,6 +53,14 @@ foreach ($reason in @('error', 'prepare-timeout')) {
 $r = Run @('none', 'none')
 Check '5 complete first scan -> one scan' ($null -eq $r -and $global:ScanCalls.Count -eq 1) "calls=$($global:ScanCalls -join ',')"
 Check '5 no retry -> TcLastModalScanRetried false' ((& $mod { $script:TcLastModalScanRetried }) -eq $false) ''
+
+# 7 #352: the retry budget is the caller's; the first scan keeps 5 s
+$global:ScanPlan = @('timeout', 'none'); $global:ScanCalls = @(); $global:PrepCalls = @()
+$r = & $mod { Find-TcIdeModalDialogColdRetry -RetryTimeoutSec 60 }
+Check '7 -RetryTimeoutSec 60 -> scans 5 s then 60 s' ($null -eq $r -and ($global:ScanCalls -join ',') -eq '5,60') "calls=$($global:ScanCalls -join ',')"
+$global:ScanPlan = @('timeout', 'timeout'); $global:ScanCalls = @(); $global:PrepCalls = @()
+$r = & $mod { Find-TcIdeModalDialogColdRetry -RetryTimeoutSec 60 }
+Check '7 -RetryTimeoutSec 60, both time out -> still incomplete (fail closed), no third scan' ((Inc $r) -and $global:ScanCalls.Count -eq 2) "calls=$($global:ScanCalls -join ',')"
 
 $src = Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\Public'
 foreach ($f in @('Connect-TcIde.ps1', 'Build-TcProject.ps1')) {

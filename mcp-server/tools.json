@@ -550,7 +550,7 @@
                       "name":  "BuildProject",
                       "cmdlet":  "Build-TcProject",
                       "description":  "Build the PLC project of the open solution and wait for the result (TimeoutSec default 600 -> BUILD_TIMEOUT; a dialog during the build -> IDE_MODAL_DIALOG). Run it after every code or project change: EnableConfig / PlcLogin / SendPlcProgram refuse with BUILD_REQUIRED until a build returns data.completeBuild=true (coverageComplete and codeVerified true). Failures (success=false): BUILD_FAILED -> read data.codeErrors (description, file, line from the XAE Error List) and fix the code, never guess; with the PLC logged in XAE does not compile (data.plcOnlineSuspected, hint BUILD_FAILED_PLC_ONLINE): PlcLogout, then build again. LIBRARY_UNRESOLVED -> install the missing libraries (data.libraryErrorItems); AllowUnresolvedLibrary=true accepts such a build but it is never complete. PROJECT_LOAD_ERRORS -> XAE could not load project files (data.loadErrorFiles): report them, fix the XML (ask before restoring whole files), ResetSolution, build again. Warnings in data.warningCodes: PROJECT_SKIPPED_BY_CONFIGURATION (a PLC project was not built; ExpectedProject=[names] makes it a failure, EXPECTED_PROJECT_NOT_FOUND / EXPECTED_PROJECT_DISABLED), CODE_NOT_VERIFIED, STATIC_ANALYSIS_ERRORS. data: errors (code errors only), errorItems, codeErrors, warningItems, codeWarnings, libraryErrors, libraryErrorItems, runtimeMessages, staticAnalysisItems, projects[] (built / skipped / failed / unknown / disabled), coverageComplete, codeVerified, completeBuild, buildRequired, decidedBy, failedProjects, solutionConfiguration, buildPaneMessages, warningLines. Details GetGuide('change-code').",
-                      "timeoutMs":  690000,
+                      "timeoutMs":  735000,
                       "annotations":  {
                                           "readOnlyHint":  false,
                                           "destructiveHint":  false
@@ -576,7 +576,14 @@
                                                              "AllowUnresolvedLibrary":  {
                                                                                             "type":  "boolean",
                                                                                             "description":  "Accept a build whose Error List shows unresolved libraries as success (data.warningCode=LIBRARY_UNRESOLVED, codeVerified=false) instead of returning LIBRARY_UNRESOLVED. It is not a complete build (data.completeBuild=false): BUILD_REQUIRED stays recorded and EnableConfig / PlcLogin / RunLifecycle still refuse to activate or download it (#61); install the missing libraries for that."
-                                                                                        }
+                                                                                        },
+                                                             "ModalScanTimeoutSec":  {
+                                                                                         "type":  "integer",
+                                                                                         "minimum":  1,
+                                                                                         "maximum":  60,
+                                                                                         "description":  "Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the build (#352). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget. Right after ConnectIde / SetTarget a visible IDE with a large solution answers UI Automation slowly (Polar2: 12-17 s per scan for 1-2 min, small solution 0.3 s). The scan returns as soon as it is done. Still not done -> MODAL_SCAN_INCOMPLETE, nothing built (never read as no dialog). data.modalScanMs / modalScanBudgetSec report the last completed scan.",
+                                                                                         "default":  60
+                                                                                     }
                                                          },
                                           "required":  [
 

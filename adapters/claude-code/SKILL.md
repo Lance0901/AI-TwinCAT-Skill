@@ -311,7 +311,7 @@ Session 或上下文被壓縮後,重新讀這份 SKILL.md 的本段再繼續。
 | `Add-TcPou` | `AddPou` | `-Name <string> -Type <string> [-ReturnType <string>] [-PlcProjectPath <string>]` |
 | `Add-TcPouMember` | `AddPouMember` | `-ParentPath <string> -Kind <string> [-Name <string>] [-ReturnType <string>] [-Access <string>] [-Language <string>]` |
 | `Add-TcTaskProgram` | `LinkProgramToTask` | `-ProgramName <string> [-PlcTask <string>] [-PlcProjectPath <string>] [-DryRun <bool>]` |
-| `Build-TcProject` | `BuildProject` | `[-TimeoutSec <int>] [-ExpectedProject <string[]>] [-AllowUnresolvedLibrary]` |
+| `Build-TcProject` | `BuildProject` | `[-TimeoutSec <int>] [-ExpectedProject <string[]>] [-AllowUnresolvedLibrary] [-ModalScanTimeoutSec <int>]` |
 | `Clear-TcLifecycleBlock` | `ClearLifecycleBlock` | `[-AmsNetId <string>] [-Reason <string>] [-FallbackMethod <string>] [-AllowedSideEffects <string[]>] [-MaxVerifyLevel <string>]` |
 | `Clear-TcProject` | `CleanProject` | `[-TimeoutSec <int>] [-AllowUnresolvedLibrary]` |
 | `Connect-TcAds` | `ConnectAds` | `[-AmsNetId <string>] [-Port <int>]` |
