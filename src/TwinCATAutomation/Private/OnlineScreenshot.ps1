@@ -223,55 +223,6 @@ function Save-TcOnlineViewImage {
     [PSCustomObject]@{ ok = $true; command = $opened.command; img = $img; failure = $null }
 }
 
-function Find-TcOnlineSourceFile {
-    <#
-    .SYNOPSIS
-        #340: the .TcPOU / .TcGVL file each variable path is declared in, from the first segment of the path
-        (MAIN.fbX.eState -> MAIN.TcPOU, GVL_Module.Arr[1].n -> GVL_Module.TcGVL), searched below the folder of the
-        .plcproj (folders whose name starts with '_' - _Boot, _CompileInfo, _Libraries - are skipped).
-        Returns @{ groups = @(@{ file; paths[] }) in the order of the paths; missing = paths[] without a file }.
-        TwinCAT names the file after the object; a path whose first segment has no such file is in missing.
-    .PARAMETER PlcProjectFile
-        Absolute path of the .plcproj ($null / missing file: every path is missing).
-    .PARAMETER Path
-        Variable paths.
-    #>
-    [CmdletBinding()]
-    param([string]$PlcProjectFile, [string[]]$Path)
-    $index = @{}
-    if (-not [string]::IsNullOrWhiteSpace($PlcProjectFile) -and (Test-Path -LiteralPath $PlcProjectFile -PathType Leaf)) {
-        $root = Split-Path -Parent $PlcProjectFile
-        $stack = New-Object System.Collections.Stack
-        $stack.Push($root)
-        while ($stack.Count -gt 0) {
-            $dir = [string]$stack.Pop()
-            foreach ($item in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
-                if ($item.PSIsContainer) { if (-not $item.Name.StartsWith('_')) { $stack.Push($item.FullName) }; continue }
-                if ($item.Extension -in '.TcPOU', '.TcGVL') {
-                    $key = $item.BaseName.ToUpperInvariant()
-                    if (-not $index.ContainsKey($key)) { $index[$key] = $item.FullName }
-                }
-            }
-        }
-    }
-    $groups = [ordered]@{}
-    $missing = @()
-    foreach ($p in $Path) {
-        $first = (([string]$p).Split('.')[0] -replace '\[.*$', '').Trim()
-        $key = $first.ToUpperInvariant()
-        if ($first.Length -gt 0 -and $index.ContainsKey($key)) {
-            $f = $index[$key]
-            if (-not $groups.Contains($f)) { $groups[$f] = @() }
-            $groups[$f] += [string]$p
-        }
-        else { $missing += [string]$p }
-    }
-    [PSCustomObject]@{
-        groups  = @($groups.Keys | ForEach-Object { [PSCustomObject]@{ file = $_; paths = @($groups[$_]) } })
-        missing = $missing
-    }
-}
-
 function Resolve-TcIdeCaptureWindow {
     <#
     .SYNOPSIS
@@ -345,4 +296,177 @@ function Get-TcProcessLargestWindow {
     param([Parameter(Mandatory)][int]$ProcessId)
     Initialize-TcWindowCapture
     [long][TcAutomation.WindowCapture2]::LargestTopLevel($ProcessId)
+}
+
+# --- #340: which online view shows the value of a path -----------------------------------------
+# Measured 2026-12-11 (G16, TcXaeShell 4026.22, UmRT_Default, PR #355 Verify, pou-element-main.png): in a 2578 x 1038
+# IDE window the POU online editor showed implementation line 1 at y = 408 .. 427 and had room down to y = 985
+# (53 px of scroll bar / status bar below), 19 px per line at zoom 100 %: lines 1..30 visible right after the file
+# was opened. Visible lines = floor((window height - 408 - 53) / 19). The declaration pane above keeps the height the
+# IDE gives it; a file that was already open keeps its scroll position (not knowable through DTE), so this is the
+# range of a freshly opened editor.
+$script:TcOnlineImplTopPx = 408
+$script:TcOnlineImplBottomPx = 53
+$script:TcOnlineImplLinePx = 19
+
+function Get-TcVisibleImplementationLines {
+    <#
+    .SYNOPSIS
+        Number of implementation lines a freshly opened POU online editor shows in an IDE window of this height (see the constants above).
+    .PARAMETER WindowHeight
+        Height of the IDE main window in px.
+    #>
+    [CmdletBinding()]
+    param([int]$WindowHeight)
+    [Math]::Max(0, [int][Math]::Floor(($WindowHeight - $script:TcOnlineImplTopPx - $script:TcOnlineImplBottomPx) / $script:TcOnlineImplLinePx))
+}
+
+function Get-TcPlcSourceIndex {
+    <#
+    .SYNOPSIS
+        .TcPOU / .TcGVL files below the folder of a .plcproj (folders starting with '_' skipped): @{ byName = @{ NAME = file }; pous = file[] (sorted) }.
+    .PARAMETER PlcProjectFile
+        Absolute path of the .plcproj.
+    #>
+    [CmdletBinding()]
+    param([string]$PlcProjectFile)
+    $byName = @{}; $pous = @()
+    if (-not [string]::IsNullOrWhiteSpace($PlcProjectFile) -and (Test-Path -LiteralPath $PlcProjectFile -PathType Leaf)) {
+        $stack = New-Object System.Collections.Stack
+        $stack.Push((Split-Path -Parent $PlcProjectFile))
+        while ($stack.Count -gt 0) {
+            $dir = [string]$stack.Pop()
+            foreach ($item in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
+                if ($item.PSIsContainer) { if (-not $item.Name.StartsWith('_')) { $stack.Push($item.FullName) }; continue }
+                if ($item.Extension -in '.TcPOU', '.TcGVL') {
+                    $key = $item.BaseName.ToUpperInvariant()
+                    if (-not $byName.ContainsKey($key)) { $byName[$key] = $item.FullName }
+                    if ($item.Extension -eq '.TcPOU') { $pous += $item.FullName }
+                }
+            }
+        }
+    }
+    [PSCustomObject]@{ byName = $byName; pous = @($pous | Sort-Object) }
+}
+
+function Get-TcPouImplementationText {
+    <#
+    .SYNOPSIS
+        The ST implementation of the POU itself (TcPlcObject/POU/Implementation/ST; not its methods / actions), $null when there is none.
+    .PARAMETER File
+        .TcPOU file.
+    #>
+    [CmdletBinding()]
+    param([string]$File)
+    try {
+        $x = New-Object System.Xml.XmlDocument
+        $x.Load($File)
+        $n = $x.SelectSingleNode('/TcPlcObject/POU/Implementation/ST')
+        if ($null -eq $n) { return $null }
+        return [string]$n.InnerText
+    }
+    catch { return $null }
+}
+
+function Find-TcExpressionLine {
+    <#
+    .SYNOPSIS
+        Lines (1-based, in the implementation) where an expression is written so that the online editor shows its value inline.
+        Returns @{ usable = int[]; unusable = int[] }.
+    .DESCRIPTION
+        Text match, case-insensitive (ST identifiers), the index exactly as written ([1] matches [1]; [i] never matches [1]),
+        not inside a longer path (MAIN.a does not match MAIN.ab or MAIN.a.b) and not in a comment. An occurrence on the right
+        of an output assignment (=>) is unusable: the online editor shows no inline value there (PR #355 Verify, MAIN lines
+        15-22). A struct / FB value never shows inline either; the caller checks that with the type of the value.
+    .PARAMETER Text
+        Implementation text.
+    .PARAMETER Expression
+        Expression to find, e.g. GVL_Module.Chamber_Control[1].HeartbeatIndex.
+    #>
+    [CmdletBinding()]
+    param([string]$Text, [string]$Expression)
+    $usable = @(); $unusable = @()
+    if ([string]::IsNullOrEmpty($Text) -or [string]::IsNullOrEmpty($Expression)) { return [PSCustomObject]@{ usable = $usable; unusable = $unusable } }
+    # comments become spaces (line breaks kept, so line numbers stay)
+    $clean = [regex]::Replace($Text, '(?s)\(\*.*?\*\)', { param($m) [regex]::Replace($m.Value, '[^\r\n]', ' ') })
+    $clean = [regex]::Replace($clean, '//[^\r\n]*', { param($m) ' ' * $m.Value.Length })
+    $re = New-Object System.Text.RegularExpressions.Regex ('(?<![\w.\]])' + [regex]::Escape($Expression) + '(?![\w\[]|\s*\.\s*\w)'), 'IgnoreCase'
+    $lines = $clean -split '\r?\n'
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        foreach ($m in $re.Matches($lines[$i])) {
+            $before = $lines[$i].Substring(0, $m.Index)
+            $argStart = [Math]::Max([Math]::Max($before.LastIndexOf(','), $before.LastIndexOf('(')), $before.LastIndexOf(';'))
+            $arg = if ($argStart -ge 0) { $before.Substring($argStart + 1) } else { $before }
+            if ($arg -match '=>') { $unusable += ($i + 1) } else { $usable += ($i + 1) }
+        }
+    }
+    [PSCustomObject]@{ usable = @($usable | Select-Object -Unique); unusable = @($unusable | Select-Object -Unique) }
+}
+
+function Resolve-TcOnlineEvidence {
+    <#
+    .SYNOPSIS
+        #340: for each path, the file whose online view shows its value, or why none does. Returns one entry per path:
+        @{ path; file; kind (gvl-top-level | pou-declaration | pou-line | $null); line; inView; reason }.
+    .DESCRIPTION
+        A value that is a structure / FB / array (not a scalar) never shows in a view (collapsed row, no inline value): reason not-a-scalar.
+        A first-level variable of a GVL / POU (exactly two segments, no index) shows in the declaration table of that file.
+        Anything deeper (array element, structure member) is collapsed in the GVL table, so it counts only where a POU
+        implementation writes the expression (Find-TcExpressionLine) on a line the freshly opened editor shows
+        (Get-TcVisibleImplementationLines): first the POU named by the first segment (with the path relative to it), then
+        every other .TcPOU of the project (sorted by path) with the full path. -PouFile restricts the search to that file.
+    .PARAMETER PlcProjectFile
+        .plcproj of the PLC.
+    .PARAMETER Path
+        Variable paths.
+    .PARAMETER Scalar
+        Hashtable path -> $true when the value read is a scalar.
+    .PARAMETER VisibleLines
+        Implementation lines a freshly opened editor shows.
+    .PARAMETER PouFile
+        View = Pou: only this file.
+    #>
+    [CmdletBinding()]
+    param([string]$PlcProjectFile, [string[]]$Path, [hashtable]$Scalar, [int]$VisibleLines, [string]$PouFile)
+    $idx = Get-TcPlcSourceIndex -PlcProjectFile $PlcProjectFile
+    $implCache = @{}
+    $impl = { param($f) if (-not $implCache.ContainsKey($f)) { $implCache[$f] = Get-TcPouImplementationText -File $f }; $implCache[$f] }
+    foreach ($p in $Path) {
+        $p = [string]$p
+        $first = ($p.Split('.')[0] -replace '\[.*$', '').Trim()
+        $firstLevel = ($p.Split('.').Count -eq 2 -and $p -notmatch '\[')
+        $entry = [ordered]@{ path = $p; file = $null; kind = $null; line = $null; inView = $false; reason = $null }
+        if (-not ($Scalar.ContainsKey($p) -and $Scalar[$p])) {
+            $entry.reason = 'not-a-scalar: a structure / FB / array value has no inline value and is collapsed in the declaration table'
+            [PSCustomObject]$entry; continue
+        }
+        $own = $idx.byName[$first.ToUpperInvariant()]
+        if (-not [string]::IsNullOrEmpty($PouFile)) {
+            $own = if ([System.IO.Path]::GetFileNameWithoutExtension($PouFile) -ieq $first) { $PouFile } else { $null }
+        }
+        if ($firstLevel -and $null -ne $own) {
+            $entry.file = $own; $entry.kind = $(if ([System.IO.Path]::GetExtension($own) -ieq '.TcGVL') { 'gvl-top-level' } else { 'pou-declaration' }); $entry.inView = $true
+            [PSCustomObject]$entry; continue
+        }
+        # candidates: (file, expression) in order
+        $cands = @()
+        if ($null -ne $own -and [System.IO.Path]::GetExtension($own) -ieq '.TcPOU') { $cands += , @($own, $p.Substring($first.Length + 1)) }
+        $others = if (-not [string]::IsNullOrEmpty($PouFile)) { @($PouFile) } else { @($idx.pous) }
+        foreach ($f in $others) { if ($f -ne $own) { $cands += , @($f, $p) } }
+        $bestHidden = $null; $sawOutputOnly = $false
+        foreach ($c in $cands) {
+            $hits = Find-TcExpressionLine -Text (& $impl $c[0]) -Expression $c[1]
+            if (@($hits.unusable).Count -gt 0) { $sawOutputOnly = $true }
+            $vis = @($hits.usable | Where-Object { $_ -le $VisibleLines })
+            if ($vis.Count -gt 0) { $entry.file = $c[0]; $entry.kind = 'pou-line'; $entry.line = [int]$vis[0]; $entry.inView = $true; break }
+            if (@($hits.usable).Count -gt 0 -and $null -eq $bestHidden) { $bestHidden = @($c[0], [int]@($hits.usable)[0]) }
+        }
+        if (-not $entry.inView) {
+            $entry.reason = if ($null -ne $bestHidden) { "line-not-visible: $([System.IO.Path]::GetFileName($bestHidden[0])) writes it on implementation line $($bestHidden[1]), a freshly opened editor shows lines 1..$VisibleLines" }
+            elseif ($sawOutputOnly) { 'output-only: every POU line that writes it has it on the right of =>, which shows no inline value' }
+            elseif ($firstLevel) { "no-source-file: no .TcPOU / .TcGVL named $first below the PLC project" }
+            else { 'not-written-in-a-pou: no POU implementation writes this exact expression (a fixed index must match literally), and the GVL table shows it collapsed' }
+        }
+        [PSCustomObject]$entry
+    }
 }

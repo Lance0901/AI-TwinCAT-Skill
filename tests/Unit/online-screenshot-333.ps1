@@ -5,10 +5,13 @@
 #      SYMBOL_NOT_FOUND (single / several) - none of them opens a view or writes a file
 #   C  ONLINE_VIEW_FAILED, SCREENSHOT_FAILED (no window / capture error / blank: no file left)
 #   D  success shape, read-only: no write / login / state call is ever made
-#   F  #340 View=Watch: Watch image first, then the POU / GVL online views from the first path segment
+#   F  #340 View=Watch: Watch image first, then the POU / GVL online views that show the values
 #      (watchFallback); no POU / GVL image -> ONLINE_VIEW_FAILED with no file left
 #   G  #340 the IDE main window is resolved once per call; a window under 400 x 300 is never captured
 #   H  #340 -ModalScanTimeoutSec: 5 s first, retry budget 60 by default / as given; still incomplete -> nothing opened
+#   I  #340 which view shows a value (data.pathViews): GVL first level -> GVL table; array element / member -> the POU
+#      line that writes it with := (fixed index literally, not =>, not in a comment, within the visible lines);
+#      struct value / not found / line out of view -> pathsWithoutView; none -> ONLINE_VIEW_FAILED, no file
 #   powershell.exe -NoProfile -File tests/Unit/online-screenshot-333.ps1
 # Exit code = number of failed checks.
 $ErrorActionPreference = 'Stop'
@@ -26,7 +29,30 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 $plcDir = Join-Path $tmp 'Plc1'
 New-Item -ItemType Directory -Path (Join-Path $plcDir 'POUs'), (Join-Path $plcDir 'GVLs'), (Join-Path $plcDir '_Boot') | Out-Null
 $global:PlcFile = Join-Path $plcDir 'Plc1.plcproj'; Set-Content -LiteralPath $global:PlcFile -Value '<Project/>'
-foreach ($f in 'POUs\MAIN.TcPOU', 'POUs\FB_X.TcPOU', 'GVLs\GVL_Module.TcGVL', '_Boot\GVL_Boot.TcGVL') { Set-Content -LiteralPath (Join-Path $plcDir $f) -Value '<x/>' }
+foreach ($f in 'GVLs\GVL_Module.TcGVL', '_Boot\GVL_Boot.TcGVL') { Set-Content -LiteralPath (Join-Path $plcDir $f) -Value '<x/>' }
+function New-PouFile([string]$File, [string]$Name, [string[]]$Impl) {
+    # a .TcPOU as TwinCAT writes it: the implementation in TcPlcObject/POU/Implementation/ST (CDATA)
+    $x = "<?xml version=`"1.0`" encoding=`"utf-8`"?>`r`n<TcPlcObject Version=`"1.1.0.1`">`r`n  <POU Name=`"$Name`" Id=`"{00000000-0000-0000-0000-000000000001}`" SpecialFunc=`"None`">`r`n" +
+        "    <Declaration><![CDATA[PROGRAM $Name`r`nVAR`r`n  a : INT;`r`nEND_VAR]]></Declaration>`r`n    <Implementation>`r`n      <ST><![CDATA[" + ($Impl -join "`r`n") + "]]></ST>`r`n    </Implementation>`r`n  </POU>`r`n</TcPlcObject>"
+    [System.IO.File]::WriteAllText($File, $x, (New-Object System.Text.UTF8Encoding $true))
+}
+# MAIN: implementation lines as in the PR #355 Verify project (MAIN line 11 := GVL element, => outputs, struct), plus
+# a comment, a variable index and a line below the 30 lines a 1038 px high window shows
+$mainImpl = @(
+    '_UtcClock(UtcDateTime => GVL_Module.Out[1].t);'          # 1  output only
+    'fb.x := 1;'                                              # 2  MAIN.fb.x, relative to MAIN
+    '_Chamber('                                               # 3
+    '    HeartbeatIndex := GVL_Module.Arr[1].n,'              # 4  := -> inline value
+    '    Status => GVL_Module.Arr[2].n,'                      # 5  => -> none
+    '    Busy => GVL_Module.Out[1].t);'                       # 6
+    '(* GVL_Module.Cmt[1].n := 0; *)'                         # 7  comment
+    '// GVL_Module.Cmt[2].n := 0;'                            # 8  comment
+    'x := GVL_Module.Arr[i].n;'                               # 9  variable index
+)
+while ($mainImpl.Count -lt 39) { $mainImpl += ';' }
+$mainImpl += 'y := GVL_Module.Far[1].n;'                     # 40 below the visible lines
+New-PouFile (Join-Path $plcDir 'POUs\MAIN.TcPOU') 'MAIN' $mainImpl
+New-PouFile (Join-Path $plcDir 'POUs\FB_X.TcPOU') 'FB_X' @('gvl_module.other[3].N := 5;')
 $global:Calls = New-Object System.Collections.ArrayList
 $global:Cfg = @{}
 
@@ -58,7 +84,7 @@ function Reset-Cfg {
         connected = $true; dialog = $null; loggedIn = $true; loginErr = $null
         windows = @{ '12345' = @{ width = 2578; height = 1038; topLevel = $true } }; largest = 0
         read = { param($p)
-            $d = @($p | ForEach-Object { [PSCustomObject]@{ path = $_; value = 7; type = 'INT'; reconnected = $false } })
+            $d = @($p | ForEach-Object { [PSCustomObject]@{ path = $_; value = $(if ($global:Cfg.readValues -and $global:Cfg.readValues.ContainsKey($_)) { $global:Cfg.readValues[$_] } else { 7 }); type = 'INT'; reconnected = $false } })
             if (@($p).Count -eq 1) { [PSCustomObject]@{ success = $true; data = $d[0] } } else { [PSCustomObject]@{ success = $true; data = $d } } }
         open = { param($v, $f) [PSCustomObject]@{ opened = $true; command = $(if ($v -eq 'Watch') { 'PLC.PLCWatch1' } else { 'ItemOperations.OpenFile' }); error = $null } }
         capture = { param($path) [System.IO.File]::WriteAllBytes($path, [byte[]](1, 2, 3)); [PSCustomObject]@{ width = 800; height = 600; sampledColors = 6; blank = $false } }
@@ -125,7 +151,7 @@ Check 'B7 nothing opened' (-not ($global:Calls -match '^(open|capture)')) ($glob
 
 # --- C view / capture failures -----------------------------------------------------------------
 Reset-Cfg; $global:Cfg.open = { [PSCustomObject]@{ opened = $false; command = $null; error = 'ItemOperations.OpenFile : command not available' } }
-$c1pou = Out 'C1.TcPOU'; Set-Content -LiteralPath $c1pou -Value '<x/>'
+$c1dir = Out 'c1'; $null = New-Item -ItemType Directory -Path $c1dir; $c1pou = Join-Path $c1dir 'MAIN.TcPOU'; Set-Content -LiteralPath $c1pou -Value '<x/>'
 $r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'c1.png')
 Check 'C1 view not opened -> ONLINE_VIEW_FAILED + reason' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and $r.data.error -match 'not available') "$($r.error.code)"
 Check 'C1 no capture, no file' (-not ($global:Calls -match '^capture') -and -not (Test-Path (Out 'c1.png'))) ($global:Calls -join ',')
@@ -165,12 +191,12 @@ Check 'D3 Pou view: opened as Pou, watchIndex null' ($r.success -eq $true -and (
 
 # --- F #340 Watch fallback ---------------------------------------------------------------------
 Reset-Cfg
-$r = Get-TcOnlineScreenshot -Path 'MAIN.a', 'GVL_Module.Arr[1].n', 'MAIN.fb.x' -OutPath (Out 'f1.png')
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a', 'GVL_Module.bRun', 'GVL_Module.Arr[1].n' -OutPath (Out 'f1.png')
 Check 'F1 success, view Pou, watchFallback + reason' ($r.success -and $r.data.view -eq 'Pou' -and $r.data.watchFallback -eq $true -and $r.data.watchFallbackReason -match 'PLC.AddWatch') ($r | ConvertTo-Json -Compress -Depth 5)
 Check 'F1 Watch image kept as watchImagePath (f1-watch1.png), command PLC.PLCWatch1' ($r.data.watchImagePath -eq (Out 'f1-watch1.png') -and (Test-Path (Out 'f1-watch1.png')) -and $r.data.watchCommand -eq 'PLC.PLCWatch1') "$($r.data.watchImagePath)"
 $imgs = @($r.data.images)
-Check 'F1 one image per file in path order: MAIN -> OutPath, GVL_Module -> f1-2.png' ($imgs.Count -eq 2 -and [System.IO.Path]::GetFileName($imgs[0].file) -eq 'MAIN.TcPOU' -and $imgs[0].imagePath -eq (Out 'f1.png') -and (@($imgs[0].paths) -join ',') -eq 'MAIN.a,MAIN.fb.x' -and [System.IO.Path]::GetFileName($imgs[1].file) -eq 'GVL_Module.TcGVL' -and $imgs[1].imagePath -eq (Out 'f1-2.png') -and (Test-Path (Out 'f1-2.png'))) ($imgs | ConvertTo-Json -Compress -Depth 4)
-Check 'F1 imagePath = first image, nothing without a view' ($r.data.imagePath -eq (Out 'f1.png') -and @($r.data.pathsWithoutView).Count -eq 0 -and @($r.data.values).Count -eq 3) ''
+Check 'F1 one image per file in path order: MAIN -> OutPath, GVL_Module -> f1-2.png' ($imgs.Count -eq 2 -and [System.IO.Path]::GetFileName($imgs[0].file) -eq 'MAIN.TcPOU' -and $imgs[0].imagePath -eq (Out 'f1.png') -and (@($imgs[0].paths) -join ',') -eq 'MAIN.a,GVL_Module.Arr[1].n' -and [System.IO.Path]::GetFileName($imgs[1].file) -eq 'GVL_Module.TcGVL' -and $imgs[1].imagePath -eq (Out 'f1-2.png') -and (Test-Path (Out 'f1-2.png'))) ($imgs | ConvertTo-Json -Compress -Depth 4)
+Check 'F1 imagePath = first image, nothing without a view, variablesInView true' ($r.data.imagePath -eq (Out 'f1.png') -and @($r.data.pathsWithoutView).Count -eq 0 -and @($r.data.values).Count -eq 3 -and $r.data.variablesInView -eq $true) ''
 
 Reset-Cfg
 $r = Get-TcOnlineScreenshot -Path 'MAIN.a', 'Lib_Thing.x' -OutPath (Out 'f2.png')
@@ -179,7 +205,7 @@ Check 'F2 a path without a file -> success for the rest, listed in pathsWithoutV
 Reset-Cfg
 $r = Get-TcOnlineScreenshot -Path 'Lib_Thing.x', 'GVL_Boot.y' -OutPath (Out 'f3.png')
 Check 'F3 no POU / GVL file (a _Boot copy does not count) -> ONLINE_VIEW_FAILED, watchFallback, both paths listed' ($r.success -eq $false -and $r.error.code -eq 'ONLINE_VIEW_FAILED' -and $r.data.watchFallback -eq $true -and (@($r.data.pathsWithoutView) -join ',') -eq 'Lib_Thing.x,GVL_Boot.y') ($r | ConvertTo-Json -Compress -Depth 5)
-Check 'F3 no file left: neither the evidence image nor the Watch image' (-not (Test-Path (Out 'f3.png')) -and -not (Test-Path (Out 'f3-watch1.png'))) ''
+Check 'F3 no file left: neither the evidence image nor the Watch image, nothing opened' (-not (Test-Path (Out 'f3.png')) -and -not (Test-Path (Out 'f3-watch1.png')) -and -not ($global:Calls -match '^(open|capture)')) ($global:Calls -join ',')
 Check 'F3 no values read after a failed shot' ((@($global:Calls | Where-Object { $_ -eq 'read' })).Count -eq 1) ($global:Calls -join ',')
 
 Reset-Cfg; $global:Cfg.open = { param($v, $f) if ($v -eq 'Watch') { [PSCustomObject]@{ opened = $true; command = 'PLC.PLCWatch1'; error = $null } } else { [PSCustomObject]@{ opened = $false; command = 'ItemOperations.OpenFile'; error = 'cannot open' } } }
@@ -233,6 +259,46 @@ foreach ($bad in 0, 61) {
     try { $null = Get-TcOnlineScreenshot -Path 'MAIN.a' -ModalScanTimeoutSec $bad } catch { $threw = $true }
     Check "H3 -ModalScanTimeoutSec $bad refused" $threw ''
 }
+
+# --- I #340 which view shows a value ----------------------------------------------------------
+Check 'I0 visible lines: 1038 px -> 30, 1228 px -> 40, 300 px -> 0' ((& $mod { Get-TcVisibleImplementationLines -WindowHeight 1038 }) -eq 30 -and (& $mod { Get-TcVisibleImplementationLines -WindowHeight 1228 }) -eq 40 -and (& $mod { Get-TcVisibleImplementationLines -WindowHeight 300 }) -eq 0) ''
+function PV($r, [string]$p) { @($r.data.pathViews | Where-Object { $_.path -eq $p })[0] }
+
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Arr[1].n' -OutPath (Out 'i1.png')
+$v = PV $r 'GVL_Module.Arr[1].n'
+Check 'I1 array element of a GVL written with := on MAIN line 4 -> pou-line, MAIN image, variablesInView true' ($r.success -and $v.kind -eq 'pou-line' -and $v.line -eq 4 -and [System.IO.Path]::GetFileName($v.file) -eq 'MAIN.TcPOU' -and $v.inView -eq $true -and $r.data.variablesInView -eq $true -and $r.data.visibleImplementationLines -eq 30 -and ($global:Calls -contains 'open:Pou:MAIN.TcPOU') -and -not ($global:Calls -contains 'open:Pou:GVL_Module.TcGVL')) ($r.data | ConvertTo-Json -Compress -Depth 4)
+
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Arr[2].n', 'GVL_Module.Out[1].t' -OutPath (Out 'i2.png')
+Check 'I2 only on the right of => -> output-only, ONLINE_VIEW_FAILED, nothing opened, no file' ($r.success -eq $false -and $r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Arr[2].n').reason -match '^output-only' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-only' -and (@($r.data.pathsWithoutView) -join ',') -eq 'GVL_Module.Arr[2].n,GVL_Module.Out[1].t' -and -not ($global:Calls -match '^(open|capture)') -and -not (Test-Path (Out 'i2.png')) -and -not (Test-Path (Out 'i2-watch1.png'))) ($r | ConvertTo-Json -Compress -Depth 5)
+
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Cmt[1].n', 'GVL_Module.Cmt[2].n', 'GVL_Module.Arr[3].n', 'GVL_Module.Arr[1]' -OutPath (Out 'i3.png')
+Check 'I3 comment / [i] is not [3] / prefix of a longer path -> not-written-in-a-pou' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and @($r.data.pathViews | Where-Object { $_.reason -match '^not-written-in-a-pou' }).Count -eq 4) ($r.data.pathViews | ConvertTo-Json -Compress)
+
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Far[1].n' -OutPath (Out 'i4.png')
+Check 'I4 written on line 40, a 1038 px window shows 1..30 -> line-not-visible, ONLINE_VIEW_FAILED' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Far[1].n').reason -match '^line-not-visible: MAIN.TcPOU .*line 40.*1\.\.30') ($r.data.pathViews | ConvertTo-Json -Compress)
+Reset-Cfg; $global:Cfg.windows = @{ '12345' = @{ width = 2578; height = 1228; topLevel = $true } }
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Far[1].n' -OutPath (Out 'i4b.png')
+Check 'I4 the same line in a 1228 px window (lines 1..40) -> in view' ($r.success -and (PV $r 'GVL_Module.Far[1].n').line -eq 40 -and $r.data.visibleImplementationLines -eq 40) ($r.data.pathViews | ConvertTo-Json -Compress)
+
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Other[3].n', 'MAIN.fb.x' -OutPath (Out 'i5.png')
+Check 'I5 another POU (FB_X, case-insensitive) and MAIN.fb.x relative to MAIN (line 2)' ($r.success -and [System.IO.Path]::GetFileName((PV $r 'GVL_Module.Other[3].n').file) -eq 'FB_X.TcPOU' -and (PV $r 'GVL_Module.Other[3].n').line -eq 1 -and (PV $r 'MAIN.fb.x').line -eq 2 -and [System.IO.Path]::GetFileName((PV $r 'MAIN.fb.x').file) -eq 'MAIN.TcPOU' -and @($r.data.images).Count -eq 2) ($r.data.pathViews | ConvertTo-Json -Compress)
+
+Reset-Cfg; $global:Cfg.readValues = @{ 'GVL_Module.Arr[1]' = [PSCustomObject]@{ n = 0 }; 'MAIN.fb' = [PSCustomObject]@{ x = 1 } }
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.bRun', 'MAIN.fb' -OutPath (Out 'i6.png')
+Check 'I6 struct value -> not-a-scalar in pathsWithoutView; GVL first level -> gvl-top-level; variablesInView false' ($r.success -and (PV $r 'MAIN.fb').reason -match '^not-a-scalar' -and (PV $r 'GVL_Module.bRun').kind -eq 'gvl-top-level' -and (@($r.data.pathsWithoutView) -join ',') -eq 'MAIN.fb' -and $r.data.variablesInView -eq $false -and @($r.data.images).Count -eq 1) ($r.data | ConvertTo-Json -Compress -Depth 4)
+
+Reset-Cfg
+$mainFile = Join-Path $plcDir 'POUs\MAIN.TcPOU'
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Arr[1].n', 'MAIN.a' -View Pou -PouFile $mainFile -OutPath (Out 'i7.png')
+Check 'I7 View Pou: line 4 of -PouFile + its own declaration, one image' ($r.success -and (PV $r 'GVL_Module.Arr[1].n').line -eq 4 -and (PV $r 'MAIN.a').kind -eq 'pou-declaration' -and $r.data.variablesInView -eq $true -and @($r.data.images).Count -eq 1) ($r.data.pathViews | ConvertTo-Json -Compress)
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Other[3].n' -View Pou -PouFile $mainFile -OutPath (Out 'i8.png')
+Check 'I8 View Pou looks only at -PouFile (FB_X is not used) -> ONLINE_VIEW_FAILED, no file' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and -not ($global:Calls -match '^(open|capture)') -and -not (Test-Path (Out 'i8.png'))) ($r.data.pathViews | ConvertTo-Json -Compress)
 
 # --- E exports and source guard ----------------------------------------------------------------
 Check 'E1 cmdlet exported' ($null -ne (Get-Command -Module TwinCATAutomation -Name Get-TcOnlineScreenshot -ErrorAction SilentlyContinue)) ''

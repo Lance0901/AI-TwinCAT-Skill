@@ -21,26 +21,40 @@ function Get-TcOnlineScreenshot {
              400 x 300 px (data.window: hwnd, source, width, height); a smaller window is reason window-too-small.
         Success needs the PNG on disk, not blank, and the values read after it. A blank image is never reported as a screenshot.
 
+        Which view shows a value (#340, data.pathViews[] { path, file, kind, line, inView, reason }):
+          - a value that is a structure / FB / array never shows (collapsed row, no inline value): not-a-scalar
+          - a first-level variable of a GVL / POU (GVL_Module.bRun, MAIN.nCount): the declaration table of that file
+            (kind gvl-top-level | pou-declaration)
+          - anything deeper (GVL_Module.Arr[1].n, MAIN.fb.x): the GVL table shows it collapsed, so only a POU
+            implementation line that writes the exact expression counts (kind pou-line): case-insensitive, a fixed
+            index literally ([1] = [1], [i] never), not in a comment, not on the right of => (an output assignment
+            has no inline value, PR #355 Verify 2026-12-11). First the POU named by the first segment (path relative
+            to it), then every other .TcPOU below the .plcproj folder (sorted). The line must be within the lines a
+            freshly opened editor shows: floor((window height - 461) / 19), data.visibleImplementationLines
+            (measured 2026-12-11 TcXaeShell 4026.22, 2578 x 1038 window: line 1 at y 408, 53 px below the last line,
+            19 px per line; a file already open and scrolled keeps its own position). Else reason line-not-visible /
+            output-only / not-written-in-a-pou / no-source-file.
+        Paths without a view are in data.pathsWithoutView[]; no path with a view -> ONLINE_VIEW_FAILED (data.pathViews)
+        and no file is left. variablesInView = every path is in an image. View = Pou looks only at -PouFile.
+
         View = Watch (#340): the existing Watch window is photographed first (data.watchImagePath), but TcAuto cannot
         read or add its expressions (PLC.AddWatch takes only the editor selection, measured 2026-11-29 TcXaeShell
-        4026.22; typing into it would be GUI automation), so that image never proves a value. The evidence image is
-        the online view of the POU / GVL each variable is declared in, found from the first segment of the path below
-        the .plcproj folder (MAIN.x -> MAIN.TcPOU, GVL_Module.y -> GVL_Module.TcGVL): data.view = Pou,
-        data.watchFallback = true, data.watchFallbackReason, one image per file in data.images[] (imagePath = the
-        first), data.pathsWithoutView[] = paths with no file / no capture. No POU / GVL image at all ->
-        ONLINE_VIEW_FAILED and no file is left (the Watch image is removed too): an empty Watch image is not evidence.
+        4026.22; typing into it would be GUI automation), so that image never proves a value. The evidence images
+        are the online views above, one per file in data.images[] (imagePath = the first): data.view = Pou,
+        data.watchFallback = true, data.watchFallbackReason. When no path has a view the Watch window is not captured.
 
         data: imagePath, width, height, view (Pou: the evidence image is always a POU / GVL online view), requestedView,
         watchIndex, command (the DTE command that opened the view), images[] { file, paths, imagePath, width, height,
-        command }, watchFallback, watchFallbackReason, watchImagePath, watchCommand, watchError, pathsWithoutView[],
-        plcProjectPath, loggedIn (true), values[] { path, value, type, readAt (ISO 8601) } (same conversion as
-        Read-TcVariable: IEC literal for TIME/DATE, enum name in name), valuesReadAfterShot (true: read after the
-        image was saved, so a fast-changing variable can differ from the picture), foregroundTouched (always false), variablesInView (false: TcAuto cannot check which values the picture shows, see viewNote).
+        command }, watchFallback, watchFallbackReason, watchImagePath, watchCommand, watchError, pathViews[],
+        pathsWithoutView[], visibleImplementationLines, plcProjectPath, loggedIn (true), values[] { path, value, type,
+        readAt (ISO 8601) } (same conversion as Read-TcVariable: IEC literal for TIME/DATE, enum name in name),
+        valuesReadAfterShot (true: read after the image was saved, so a fast-changing variable can differ from the
+        picture), variablesInView, viewNote, window, foregroundTouched (always false).
     .PARAMETER Path
         Variable path(s) to show, e.g. "MAIN.fbCylinder.eState". Every path must be readable (ADS) before anything is opened.
     .PARAMETER View
-        Watch (default) or Pou. Pou opens the file -PouFile (its online values show when logged in). Watch photographs
-        Watch 1..4 (-WatchIndex) and then the online views of the POU / GVL that declare the variables (#340, see above).
+        Watch (default) or Pou. Pou captures the file -PouFile when it shows a value (see above). Watch photographs
+        Watch 1..4 (-WatchIndex) and then the online views of the POU / GVL that show the values (#340, see above).
     .PARAMETER WatchIndex
         Which Watch window, 1..4. Default 1.
     .PARAMETER PouFile
@@ -172,9 +186,24 @@ function Get-TcOnlineScreenshot {
 
         # 6.-7. open the view(s) and capture them without touching the foreground; #340: one main window for every image
         $window = Resolve-TcIdeCaptureWindow
+        if ([long]$window.hwnd -le 0) {
+            return New-TcResult -Success $false -ErrorCode 'SCREENSHOT_FAILED' -Hint (Get-TcErrorHint -Code 'SCREENSHOT_FAILED') `
+                -ErrorMessage "No usable IDE main window to capture ($($window.reason)); nothing was opened." `
+                -Data ([PSCustomObject]@{ reason = $window.reason; window = $window })
+        }
+        # #340: which file's online view shows the value of each path, and on which line (Resolve-TcOnlineEvidence)
+        $scalar = @{}
+        foreach ($e in $preEntries) {
+            if ($null -eq $e) { continue }
+            $v = $e.value
+            $scalar[[string]$e.path] = ($null -eq $v -or $v -is [string] -or $v -is [System.ValueType])
+        }
+        $visibleLines = Get-TcVisibleImplementationLines -WindowHeight ([int]$window.height)
+        $pathViews = @(Resolve-TcOnlineEvidence -PlcProjectFile $plcEntry.projectFile -Path $Path -Scalar $scalar -VisibleLines $visibleLines `
+                -PouFile $(if ($View -eq 'Pou') { $PouFile } else { $null }))
+        $pathsWithoutView = @($pathViews | Where-Object { -not $_.inView } | ForEach-Object { $_.path })
         $captures = @()
         $watchFallback = $false; $watchFallbackReason = $null; $watchImagePath = $null; $watchCommand = $null; $watchError = $null
-        $pathsWithoutView = @()
         $sideOut = {
             # a second image next to OutPath: <name>-<suffix>.png, never an existing file
             param([string]$Suffix)
@@ -183,38 +212,50 @@ function Get-TcOnlineScreenshot {
             if (Test-Path -LiteralPath $c) { $c = "$base-$Suffix-$([guid]::NewGuid().ToString('N').Substring(0, 8)).png" }
             $c
         }
-        if ($View -eq 'Pou') {
-            $s = Save-TcOnlineViewImage -View Pou -PouFile $PouFile -OutPath $OutPath -Window $window
-            if (-not $s.ok) { return $s.failure }
-            $captures += [PSCustomObject]@{ file = $PouFile; paths = @($Path); imagePath = $OutPath; width = $s.img.width; height = $s.img.height; command = $s.command }
+        $noView = {
+            # no picture shows a value: nothing is left on disk (#340)
+            param([string]$Why, $ViewFailures)
+            foreach ($c in $captures) { Remove-Item -LiteralPath $c.imagePath -Force -ErrorAction SilentlyContinue }
+            if ($null -ne $watchImagePath) { Remove-Item -LiteralPath $watchImagePath -Force -ErrorAction SilentlyContinue }
+            New-TcResult -Success $false -ErrorCode 'ONLINE_VIEW_FAILED' -Hint (Get-TcErrorHint -Code 'ONLINE_VIEW_FAILED') `
+                -ErrorMessage "No evidence image: $Why" `
+                -Data ([PSCustomObject]@{ view = $View; watchIndex = $(if ($View -eq 'Watch') { $WatchIndex } else { $null }); watchFallback = $watchFallback; watchFallbackReason = $watchFallbackReason
+                    pathViews = @($pathViews); pathsWithoutView = @($pathsWithoutView); visibleImplementationLines = $visibleLines; viewFailures = @($ViewFailures); watchError = $watchError; plcProjectFile = $plcEntry.projectFile })
         }
-        else {
+        if ($View -eq 'Watch') {
             # #340: the existing Watch window is photographed first (data.watchImagePath), but TcAuto cannot read or add
             # its expressions (PLC.AddWatch takes only the editor selection; DTE has no Watch API; typing into it is GUI
             # automation, not done), so it never proves the values. The evidence is the online view of the POU / GVL
-            # each variable is declared in (first segment of the path), like View=Pou.
+            # that shows each value (data.pathViews), like View=Pou.
             $watchFallback = $true
-            $watchFallbackReason = 'the Watch window contents cannot be read or set through DTE (PLC.AddWatch takes only the editor selection), so the online views of the POU / GVL that declare the variables were captured instead'
+            $watchFallbackReason = 'the Watch window contents cannot be read or set through DTE (PLC.AddWatch takes only the editor selection), so the online views of the POU / GVL that show the values were captured instead'
+        }
+        $shown = @($pathViews | Where-Object { $_.inView })
+        if ($shown.Count -eq 0) {
+            return (& $noView "none of the $($Path.Count) path(s) shows its value in a POU / GVL online view: $(($pathViews | ForEach-Object { "$($_.path) ($($_.reason))" }) -join '; ')." @())
+        }
+        if ($View -eq 'Watch') {
             $wOut = & $sideOut "watch$WatchIndex"
             $s = Save-TcOnlineViewImage -View Watch -WatchIndex $WatchIndex -OutPath $wOut -Window $window
             if ($s.ok) { $watchImagePath = $wOut; $watchCommand = $s.command } else { $watchError = $s.failure.error }
-            $src = Find-TcOnlineSourceFile -PlcProjectFile $plcEntry.projectFile -Path $Path
-            $pathsWithoutView = @($src.missing)
-            $viewFailures = @()
-            foreach ($g in $src.groups) {
-                $out = if ($captures.Count -eq 0) { $OutPath } else { & $sideOut ([string]($captures.Count + 1)) }
-                $s = Save-TcOnlineViewImage -View Pou -PouFile $g.file -OutPath $out -Window $window
-                if ($s.ok) { $captures += [PSCustomObject]@{ file = $g.file; paths = @($g.paths); imagePath = $out; width = $s.img.width; height = $s.img.height; command = $s.command } }
-                else { $viewFailures += [PSCustomObject]@{ file = $g.file; paths = @($g.paths); code = $s.failure.error.code; error = $s.failure.error.message }; $pathsWithoutView += @($g.paths) }
+        }
+        # one image per file, in the order of the paths
+        $files = @(); foreach ($pv in $shown) { if ($files -notcontains $pv.file) { $files += $pv.file } }
+        $viewFailures = @()
+        foreach ($f in $files) {
+            $fp = @($shown | Where-Object { $_.file -eq $f } | ForEach-Object { $_.path })
+            $out = if ($captures.Count -eq 0) { $OutPath } else { & $sideOut ([string]($captures.Count + 1)) }
+            $s = Save-TcOnlineViewImage -View Pou -PouFile $f -OutPath $out -Window $window
+            if ($s.ok) { $captures += [PSCustomObject]@{ file = $f; paths = $fp; imagePath = $out; width = $s.img.width; height = $s.img.height; command = $s.command } }
+            else {
+                $viewFailures += [PSCustomObject]@{ file = $f; paths = $fp; code = $s.failure.error.code; error = $s.failure.error.message }
+                foreach ($pv in $pathViews) { if ($fp -contains $pv.path) { $pv.inView = $false; $pv.reason = "capture-failed: $($s.failure.error.code)" } }
+                $pathsWithoutView += $fp
             }
-            if ($captures.Count -eq 0) {
-                # no picture shows a value: an empty Watch image is not evidence (#340), nothing is left on disk
-                if ($null -ne $watchImagePath) { Remove-Item -LiteralPath $watchImagePath -Force -ErrorAction SilentlyContinue }
-                $why = if (@($src.groups).Count -eq 0) { "no .TcPOU / .TcGVL named after the first segment of any path was found below the PLC project ($($plcEntry.projectFile))" } else { "no online view of $(@($src.groups).Count) POU / GVL file(s) could be captured: $(($viewFailures | ForEach-Object { "$([System.IO.Path]::GetFileName($_.file)) ($($_.code))" }) -join ', ')" }
-                return New-TcResult -Success $false -ErrorCode 'ONLINE_VIEW_FAILED' -Hint (Get-TcErrorHint -Code 'ONLINE_VIEW_FAILED') `
-                    -ErrorMessage "No evidence image: the Watch window cannot show the variables and $why." `
-                    -Data ([PSCustomObject]@{ view = 'Watch'; watchIndex = $WatchIndex; watchFallback = $true; watchFallbackReason = $watchFallbackReason; pathsWithoutView = @($pathsWithoutView); viewFailures = @($viewFailures); watchError = $watchError; plcProjectFile = $plcEntry.projectFile })
-            }
+        }
+        if ($captures.Count -eq 0) {
+            if ($View -eq 'Pou' -and $viewFailures.Count -eq 1) { return $s.failure }
+            return (& $noView "no online view of $($files.Count) POU / GVL file(s) could be captured: $(($viewFailures | ForEach-Object { "$([System.IO.Path]::GetFileName($_.file)) ($($_.code))" }) -join ', ')." $viewFailures)
         }
 
         # the values the picture is about: read right after the shot
@@ -233,28 +274,30 @@ function Get-TcOnlineScreenshot {
             })
         $first = $captures[0]
         New-TcResult -Success $true -Data ([PSCustomObject][ordered]@{
-                imagePath            = $first.imagePath
-                width                = $first.width
-                height               = $first.height
-                view                 = 'Pou'
-                requestedView        = $View
-                watchIndex           = $(if ($View -eq 'Watch') { $WatchIndex } else { $null })
-                command              = $first.command
-                images               = @($captures)
-                watchFallback        = $watchFallback
-                watchFallbackReason  = $watchFallbackReason
-                watchImagePath       = $watchImagePath
-                watchCommand         = $watchCommand
-                watchError           = $watchError
-                pathsWithoutView     = @($pathsWithoutView)
-                plcProjectPath       = $plcEntry.projectPath
-                loggedIn             = $true
-                values               = $values
-                valuesReadAfterShot  = $true
-                variablesInView      = $false
-                viewNote             = 'The POU / GVL online view shows the variables it declares (and the ones its code uses); a variable that is scrolled out of view or a member of a collapsed structure is only in data.values.'
-                window               = $window
-                foregroundTouched    = $false
+                imagePath                  = $first.imagePath
+                width                      = $first.width
+                height                     = $first.height
+                view                       = 'Pou'
+                requestedView              = $View
+                watchIndex                 = $(if ($View -eq 'Watch') { $WatchIndex } else { $null })
+                command                    = $first.command
+                images                     = @($captures)
+                watchFallback              = $watchFallback
+                watchFallbackReason        = $watchFallbackReason
+                watchImagePath             = $watchImagePath
+                watchCommand               = $watchCommand
+                watchError                 = $watchError
+                pathViews                  = @($pathViews)
+                pathsWithoutView           = @($pathsWithoutView)
+                visibleImplementationLines = $visibleLines
+                plcProjectPath             = $plcEntry.projectPath
+                loggedIn                   = $true
+                values                     = $values
+                valuesReadAfterShot        = $true
+                variablesInView            = ($pathsWithoutView.Count -eq 0)
+                viewNote                   = "variablesInView is true when every path is in an image (data.pathViews): a first-level GVL / POU variable in its declaration table, anything deeper only on a POU implementation line that writes it with := (not =>) within lines 1..$visibleLines of a freshly opened editor (window height $($window.height) px; a file that was already open and scrolled can show other lines)."
+                window                     = $window
+                foregroundTouched          = $false
             })
     }
     catch {

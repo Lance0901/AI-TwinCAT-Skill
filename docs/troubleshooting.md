@@ -1816,7 +1816,13 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### ONLINE_VIEW_FAILED
 
 - **現象(#333)**:Watch / POU online 視窗打不開,`data.error` 是 DTE 的原因。畫面沒拍,沒寫任何值。
-- **`View=Watch` 的情況(#340)**:Watch 視窗的內容 DTE 讀不到也加不進去(`PLC.AddWatch` 只吃編輯器目前的選取),所以拍完現有的 Watch(`data.watchImagePath`)後，會改拍每個變數所在 POU / GVL 的 online 畫面(用 Path 第一段在 `.plcproj` 目錄下找 `MAIN.TcPOU`、`GVL_Module.TcGVL`,略過 `_` 開頭的資料夾),回 `data.view = Pou`、`watchFallback = true`。一張 POU / GVL 圖都拍不到才回這個錯誤:`data.pathsWithoutView` 是找不到檔的 path,`data.viewFailures` 是打不開或拍不到的檔;Watch 圖也會刪掉，空的 Watch 圖不算證據。
+- **`View=Watch` 的情況(#340)**:Watch 視窗的內容 DTE 讀不到也加不進去(`PLC.AddWatch` 只吃編輯器目前的選取),所以拍完現有的 Watch(`data.watchImagePath`)後，會改拍能顯示值的 POU / GVL online 畫面，回 `data.view = Pou`、`watchFallback = true`。沒有任何 path 看得到值，或那些檔一張都拍不到，才回這個錯誤;Watch 圖也會刪掉，空的 Watch 圖不算證據。
+- **哪個畫面算看得到值(#340,`data.pathViews[]`)**:每個 path 回 `file`、`kind`、`line`、`inView`、`reason`,看不到的放進 `data.pathsWithoutView`,全部看得到 `variablesInView = true`。`View=Pou` 只看 `-PouFile`。
+  - GVL / POU 第一層的單一變數(`GVL_Module.bRun`、`MAIN.a`):拍那個檔，宣告表格裡有值(`gvl-top-level` / `pou-declaration`)。
+  - 陣列元素、結構成員(`GVL_Module.Chamber_Control[1].HeartbeatIndex`):GVL 表格裡是收合的，不算。改到 `.plcproj` 目錄下的 `.TcPOU` 實作區用文字找(先找 Path 第一段那個 POU,用相對路徑；再找其他 POU,依檔名排序):大小寫不分，固定索引要一字不差(`[1]` 對 `[1]`,`[i]` 不算),註解不算,`=>` 右邊不算(輸出參數沒有行內值，實測 2026-12-11 PR #355 Verify,MAIN 第 15–22 行)。找到的行是 `pou-line`。
+  - 值本身是 struct / FB / 陣列：行內和表格都不會有值,`not-a-scalar`。
+  - 可見行數 `data.visibleImplementationLines = floor((視窗高 − 461) / 19)`:實測 2026-12-11(G16,TcXaeShell 4026.22,視窗 2578x1038)實作第 1 行在 y = 408,最後一行下方留 53 px(捲軸、狀態列),縮放 100% 行距 19 px,所以 1038 px 高可見第 1–30 行。前提是檔案剛打開、停在第 1 行；檔案原本就開著且捲動過時不成立。行號超出範圍回 `line-not-visible`。
+  - 其他原因：`output-only`(只出現在 `=>` 右邊)、`not-written-in-a-pou`(沒有 POU 寫這個完整運算式)、`no-source-file`(找不到第一段的檔)。
 - **下一步**:`GetIdeModalDialog` 確認沒有 dialog;`View=Pou` 的 `PouFile` 要是這個 solution 的 `.TcPOU` 絕對路徑。回報 `data.error`,不要改用 GUI。
 
 ### SCREENSHOT_FAILED
