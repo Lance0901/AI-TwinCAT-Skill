@@ -73,7 +73,8 @@
         "WatchIndex": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Which Watch window, 1..4. Default 1.", "required": false, "default": 1 },
         "PouFile": { "type": "string", "description": "View=Pou only: absolute path of the .TcPOU file to open (its online values show when logged in).", "required": false },
         "OutPath": { "type": "string", "description": "PNG file to write: absolute, ends in .png, folder exists, file must not exist. Default %TEMP%\\TcAuto\\screenshots\\online-<yyyyMMdd-HHmmss>.png.", "required": false },
-        "PlcProjectPath": { "type": "string", "description": "PLC name, node path or project path; optional with one PLC project (several: PLC_PROJECT_AMBIGUOUS).", "required": false }
+        "PlcProjectPath": { "type": "string", "description": "PLC name, node path or project path; optional with one PLC project (several: PLC_PROJECT_AMBIGUOUS).", "required": false },
+        "ModalScanTimeoutSec": { "type": "integer", "minimum": 1, "maximum": 60, "description": "Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before anything is opened (#340, same as BuildProject / DisconnectIde ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing opened.", "required": false, "default": 60 }
       }
     },
     {

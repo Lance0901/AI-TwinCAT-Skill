@@ -7,6 +7,8 @@
 #   D  success shape, read-only: no write / login / state call is ever made
 #   F  #340 View=Watch: Watch image first, then the POU / GVL online views from the first path segment
 #      (watchFallback); no POU / GVL image -> ONLINE_VIEW_FAILED with no file left
+#   G  #340 the IDE main window is resolved once per call; a window under 400 x 300 is never captured
+#   H  #340 -ModalScanTimeoutSec: 5 s first, retry budget 60 by default / as given; still incomplete -> nothing opened
 #   powershell.exe -NoProfile -File tests/Unit/online-screenshot-333.ps1
 # Exit code = number of failed checks.
 $ErrorActionPreference = 'Stop'
@@ -35,7 +37,10 @@ $global:Cfg = @{}
     $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 12345 } }
     function script:Assert-TcConnection { if (-not $global:Cfg.connected) { throw 'Not connected to TwinCAT IDE. Call Connect-TcIde first.' } }
     function script:Get-TcSysManager { [PSCustomObject]@{ } }
-    function script:Find-TcIdeModalDialog { [CmdletBinding()] param() $null = $global:Calls.Add('scan'); $global:Cfg.dialog }
+    function script:Find-TcIdeModalDialogColdRetry { [CmdletBinding()] param([int]$RetryTimeoutSec = 15, [int]$ProcessId = 0) $null = $global:Calls.Add('scan'); $global:ScanBudget = $RetryTimeoutSec; $global:Cfg.dialog }
+    # window geometry: hwnd -> @{ width; height; topLevel } from $global:Cfg.windows; the process' largest window from $global:Cfg.largest
+    function script:Get-TcWindowGeometry { param([long]$Hwnd) $g = $global:Cfg.windows[[string]$Hwnd]; if ($null -eq $g) { return $null }; [PSCustomObject]$g }
+    function script:Get-TcProcessLargestWindow { param([int]$ProcessId) [long]$global:Cfg.largest }
     function script:Get-TcPlcProjectList { param($SysManager) , @([PSCustomObject]@{ name = 'Plc1'; nodePath = 'TIPC^Plc1'; projectPath = 'TIPC^Plc1^Plc1 Project'; adsPort = 851; projectFile = $global:PlcFile }) }
     function script:Resolve-TcPlcProjectPath { param($SysManager, [switch]$RequireSingle) 'TIPC^Plc1^Plc1 Project' }
     function script:Get-TcPlcLoginState { param($SysManager, $Plc) $null = $global:Calls.Add('loginstate'); [PSCustomObject]@{ plc = 'Plc1'; loggedIn = $global:Cfg.loggedIn; source = 'IsLoggedIn'; error = $global:Cfg.loginErr } }
@@ -51,6 +56,7 @@ function Reset-Cfg {
     $global:Calls.Clear()
     $global:Cfg = @{
         connected = $true; dialog = $null; loggedIn = $true; loginErr = $null
+        windows = @{ '12345' = @{ width = 2578; height = 1038; topLevel = $true } }; largest = 0
         read = { param($p)
             $d = @($p | ForEach-Object { [PSCustomObject]@{ path = $_; value = 7; type = 'INT'; reconnected = $false } })
             if (@($p).Count -eq 1) { [PSCustomObject]@{ success = $true; data = $d[0] } } else { [PSCustomObject]@{ success = $true; data = $d } } }
@@ -124,7 +130,7 @@ $r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (O
 Check 'C1 view not opened -> ONLINE_VIEW_FAILED + reason' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and $r.data.error -match 'not available') "$($r.error.code)"
 Check 'C1 no capture, no file' (-not ($global:Calls -match '^capture') -and -not (Test-Path (Out 'c1.png'))) ($global:Calls -join ',')
 
-Reset-Cfg; & $mod { $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 0 } }; $script:TcIdeProcessId = 99999999 }
+Reset-Cfg; & $mod { $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 0 } }; $script:TcIdeProcessId = 99999999; $script:TcIdeMainHwnd = 0 }
 $r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'c2.png')
 Check 'C2 no window handle -> SCREENSHOT_FAILED reason no-window' ($r.error.code -eq 'SCREENSHOT_FAILED' -and $r.data.reason -eq 'no-window') "$($r.error.code) $($r.data.reason)"
 & $mod { $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 12345 } }; $script:TcIdeProcessId = 4242 }
@@ -188,6 +194,45 @@ Reset-Cfg
 & $mod { Set-Item -Path function:script:Get-TcPlcProjectList -Value { param($SysManager) , @([PSCustomObject]@{ name = 'Plc1'; nodePath = 'TIPC^Plc1'; projectPath = 'TIPC^Plc1^Plc1 Project'; adsPort = 851; projectFile = $null }) } }
 $r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'f6.png')
 Check 'F6 .plcproj unknown -> ONLINE_VIEW_FAILED (fail closed), no file' ($r.success -eq $false -and $r.error.code -eq 'ONLINE_VIEW_FAILED' -and -not (Test-Path (Out 'f6.png')) -and -not (Test-Path (Out 'f6-watch1.png'))) "$($r.error.message)"
+
+# --- G #340 capture window ------------------------------------------------------------------
+& $mod { Set-Item -Path function:script:Get-TcPlcProjectList -Value { param($SysManager) , @([PSCustomObject]@{ name = 'Plc1'; nodePath = 'TIPC^Plc1'; projectPath = 'TIPC^Plc1^Plc1 Project'; adsPort = 851; projectFile = $global:PlcFile }) } }   # undo F6
+& $mod { $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 0 } }; $script:TcIdeMainHwnd = 0 }
+Reset-Cfg; $global:Cfg.windows = @{ '777' = @{ width = 199; height = 34; topLevel = $true }; '888' = @{ width = 2578; height = 1038; topLevel = $true } }; $global:Cfg.largest = 888
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'g1.png')
+Check 'G1 DTE HWnd 0 -> the largest top-level window of the IDE process, used for every image' ($r.success -and $r.data.window.hwnd -eq 888 -and $r.data.window.source -eq 'process-largest' -and (@($global:Calls | Where-Object { $_ -like 'capture:*' }) -join ',') -eq 'capture:888,capture:888') (($global:Calls -join ',') + ' ' + ($r | ConvertTo-Json -Compress -Depth 4))
+
+Reset-Cfg; $global:Cfg.windows = @{ '777' = @{ width = 199; height = 34; topLevel = $true } }; $global:Cfg.largest = 777
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'g2.png')
+Check 'G2 only a 199x34 window -> SCREENSHOT_FAILED window-too-small, nothing captured, no file' ($r.success -eq $false -and $r.error.code -eq 'SCREENSHOT_FAILED' -and $r.data.reason -eq 'window-too-small' -and $r.data.window.width -eq 199 -and -not ($global:Calls -match '^capture') -and -not (Test-Path (Out 'g2.png'))) ($r | ConvertTo-Json -Compress -Depth 5)
+
+& $mod { $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 777 } }; $script:TcIdeMainHwnd = 0 }
+Reset-Cfg; $global:Cfg.windows = @{ '777' = @{ width = 199; height = 34; topLevel = $true }; '888' = @{ width = 2578; height = 1038; topLevel = $true } }; $global:Cfg.largest = 888
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'g3.png')
+Check 'G3 a too small DTE window is skipped for the next candidate' ($r.success -and $r.data.window.hwnd -eq 888) ($r.data.window | ConvertTo-Json -Compress)
+
+& $mod { $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 555 } }; $script:TcIdeMainHwnd = 0 }
+Reset-Cfg; $global:Cfg.windows = @{ '555' = @{ width = 2578; height = 1038; topLevel = $false }; '888' = @{ width = 2000; height = 900; topLevel = $true } }; $global:Cfg.largest = 888
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'g4.png')
+Check 'G4 a child window from DTE is not captured' ($r.success -and $r.data.window.hwnd -eq 888) ($r.data.window | ConvertTo-Json -Compress)
+
+& $mod { $script:TcDte = [PSCustomObject]@{ MainWindow = [PSCustomObject]@{ HWnd = 12345 } }; $script:TcIdeProcessId = 4242 }
+Reset-Cfg
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'g5.png')
+Check 'G5 DTE main window is first: source dte, 2578x1038' ($r.success -and $r.data.window.source -eq 'dte' -and $r.data.window.width -eq 2578) ($r.data.window | ConvertTo-Json -Compress)
+
+# --- H #340 -ModalScanTimeoutSec -----------------------------------------------------------------
+Reset-Cfg; $r = Get-TcOnlineScreenshot -Path 'MAIN.a' -View Pou -PouFile $c1pou -OutPath (Out 'h1.png')
+Check 'H1 default retry budget 60' ($global:ScanBudget -eq 60) "budget=$global:ScanBudget"
+Reset-Cfg; $global:Cfg.dialog = @{ ScanIncomplete = $true; Reason = 'timeout'; ProcessId = 4242; TimeoutSec = 20; ElapsedMs = 20000; PrepareMs = 0; Message = 'scan timed out' }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -ModalScanTimeoutSec 20 -OutPath (Out 'h2.png')
+Check 'H2 -ModalScanTimeoutSec 20 passed on; incomplete -> MODAL_SCAN_INCOMPLETE, nothing opened' ($global:ScanBudget -eq 20 -and $r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and -not ($global:Calls -match '^(read|open|capture)')) ($global:Calls -join ',')
+Check 'H2 hint names 20 and suggests 60; data.modalScanBudgetSec 20' ([string]$r.error.hint -match '-ModalScanTimeoutSec 20' -and [string]$r.error.hint -match '-ModalScanTimeoutSec 60' -and $r.data.modalScanBudgetSec -eq 20) ([string]$r.error.hint)
+foreach ($bad in 0, 61) {
+    $threw = $false
+    try { $null = Get-TcOnlineScreenshot -Path 'MAIN.a' -ModalScanTimeoutSec $bad } catch { $threw = $true }
+    Check "H3 -ModalScanTimeoutSec $bad refused" $threw ''
+}
 
 # --- E exports and source guard ----------------------------------------------------------------
 Check 'E1 cmdlet exported' ($null -ne (Get-Command -Module TwinCATAutomation -Name Get-TcOnlineScreenshot -ErrorAction SilentlyContinue)) ''

@@ -165,6 +165,13 @@ actions:
         type: string
         description: "PLC name, node path or project path; optional with one PLC project (several: PLC_PROJECT_AMBIGUOUS)."
         required: false
+      ModalScanTimeoutSec:
+        type: integer
+        minimum: 1
+        maximum: 60
+        description: "Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before anything is opened (#340, same as BuildProject / DisconnectIde ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing opened."
+        required: false
+        default: 60
 
   - name: LintProject
     description: "Read-only and offline semantic lint of a TwinCAT PLC project ON DISK: reads the .plcproj, every file its <Compile> items list, the .tsproj and the .sln; needs no IDE, no ADS, writes nothing. Checks project integrity broken by editing files outside XAE (PROJECT-*), ST parsing (LINT-PARSE-*) and machine behaviour Build does not catch (SCAN-TEMPFB-001, PROJECT-TASK-001 / 002, SCAN-LOOP-001, SCAN-FOR-001, SCAN-ARR-001, SAFETY-ARR-001, SAFETY-DIV-001). Use it after changing .TcPOU / .plcproj / .tsproj files directly: LintProject -> only when it passes ResetSolution -> BuildProject; and after WritePouCode + BuildProject. PlcProjectPath = path of the .plcproj file; or SolutionPath with PlcProjectPath = the PLC name (several PLCs without a name: PLC_PROJECT_AMBIGUOUS, data.plcProjects). Scope=Object checks only ObjectPaths: run Scope=All before ResetSolution / BuildProject. passed=true does NOT mean the program is correct: read data.coverage and data.unresolved with it. requiresDisposition=true -> fix each data.unresolved[] or suppress it with a reason; list every data.newSuppressions[] and data.newOverrides[] to the user, no EnableConfig before that. Never delete Compile items, reuse GUIDs or weaken the lint profile to get a pass. data: verdict (pass / fail / incomplete), passed, diagnostics[], unresolved[], requiresDisposition, summary, coverage, profile, baseline, source, engine. Errors, each with error.hint: LINT_FAILED, LINT_PARSE_FAILED (BuildProject decides), LINT_INCOMPLETE, LINT_INPUT_INVALID, PLC_PROJECT_AMBIGUOUS, PLC_PROJECT_NOT_FOUND, LINT_PROFILE_INVALID, LINT_BASELINE_INVALID, LINT_ENGINE_ERROR, LINT_ENGINE_UNAVAILABLE. Details mcp-server/guide/change-code.md."

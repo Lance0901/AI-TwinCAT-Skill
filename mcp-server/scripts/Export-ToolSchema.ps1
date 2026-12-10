@@ -148,6 +148,8 @@ $timeoutOverrides = @{
     # #340: Quit runs the modal gate of BuildProject (5 s + up to 60 s prepare on a cold bridge, retry up to
     # ModalScanTimeoutSec 60 + 5 s prepare = 130 s), then Solution.Close and DTE.Quit (Invoke-TcComRetry 60 s each)
     'DisconnectIde'  = 300000
+    # #340: modal gate 5 s + up to 60 s prepare on a cold bridge + retry up to ModalScanTimeoutSec 60 + 5 s, then views, captures and two ADS reads
+    'CaptureOnlineView' = 240000
     'OpenProject'    = 180000
     'ResetSolution'  = 180000
     'PlcLogin'       = 300000
@@ -230,6 +232,7 @@ function Get-ToolAnnotations {
 # Parameter description overrides: "<ToolName>.<ParamName>" = text.
 $paramDescriptionOverrides = @{
     'CaptureOnlineView.Path'  = 'Array of PLC symbol paths to show and read, e.g. ["MAIN.fbCylinder.eState"]. Always an array. Every path must be readable (ADS) before anything is opened.'
+    'CaptureOnlineView.ModalScanTimeoutSec' = 'Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before anything is opened (#340, same as BuildProject / DisconnectIde ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing opened.'
     'CaptureOnlineView.PouFile' = 'View=Pou only: absolute path of the .TcPOU file to open (its online values show when logged in).'
     'CaptureOnlineView.OutPath' = 'PNG file to write: absolute, ends in .png, folder exists, file must not exist. Default %TEMP%\TcAuto\screenshots\online-<yyyyMMdd-HHmmss>.png.'
     'ReadVariable.Path'       = 'Array of PLC symbol paths, e.g. ["MAIN.nCounter"]. Always an array, also for a single variable.'
@@ -322,6 +325,7 @@ $schemaOverrides = @{
     'BuildProject.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
     'DeleteChild.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
     'DisconnectIde.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
+    'CaptureOnlineView.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
 }
 
 # Parameters that are required over MCP although the cmdlet does not declare them Mandatory.

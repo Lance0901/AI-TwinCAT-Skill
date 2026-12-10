@@ -333,7 +333,7 @@ Session 或上下文被壓縮後,重新讀這份 SKILL.md 的本段再繼續。
 | `Get-TcIdeModalDialog` | `GetIdeModalDialog` (composite) | `[-ProcessId <int>] [-TimeoutSec <int>]` |
 | `Get-TcIoTree` | `GetIoTree` | - |
 | `Get-TcLibraries` | `GetLibraries` | `[-Repository] [-Filter <string>] [-PlcProjectPath <string>]` |
-| `Get-TcOnlineScreenshot` | `CaptureOnlineView` | `-Path <string[]> [-View <string>] [-WatchIndex <int>] [-PouFile <string>] [-OutPath <string>] [-PlcProjectPath <string>]` |
+| `Get-TcOnlineScreenshot` | `CaptureOnlineView` | `-Path <string[]> [-View <string>] [-WatchIndex <int>] [-PouFile <string>] [-OutPath <string>] [-PlcProjectPath <string>] [-ModalScanTimeoutSec <int>]` |
 | `Get-TcPackageInfo` | `GetPackageInfo` | `[-PackageId <string[]>] [-NoAvailable] [-TimeoutSec <int>]` |
 | `Get-TcPlcState` | `GetPlcState` | - |
 | `Get-TcPouCode` | `GetPouCode` | `-PouName <string> [-PouPath <string>]` |

@@ -16,6 +16,9 @@ function Get-TcOnlineScreenshot {
           5. a variable is not readable                       SYMBOL_NOT_FOUND (data.failed[] path / code; nothing opened, no image)
           6. the view could not be opened                     ONLINE_VIEW_FAILED
           7. no window / the capture failed or is blank       SCREENSHOT_FAILED (no file is left behind)
+             #340: the IDE main window is resolved once per call (DTE.MainWindow.HWnd, the window remembered at
+             connect, else the largest unowned top-level window of the IDE process) and must be at least
+             400 x 300 px (data.window: hwnd, source, width, height); a smaller window is reason window-too-small.
         Success needs the PNG on disk, not blank, and the values read after it. A blank image is never reported as a screenshot.
 
         View = Watch (#340): the existing Watch window is photographed first (data.watchImagePath), but TcAuto cannot
@@ -45,6 +48,10 @@ function Get-TcOnlineScreenshot {
     .PARAMETER OutPath
         PNG file to write; absolute, ends in .png, folder exists, file does not exist. Default:
         %TEMP%\TcAuto\screenshots\online-<yyyyMMdd-HHmmss>.png (folder is created).
+    .PARAMETER ModalScanTimeoutSec
+        Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before anything is opened (#340,
+        same as Build-TcProject / Disconnect-TcIde). The first scan has 5 s; only when it runs out of time is the IDE
+        scanned once more with this budget. Still incomplete -> MODAL_SCAN_INCOMPLETE (data.modalScanBudgetSec).
     .PARAMETER PlcProjectPath
         PLC name, node path or project path; optional with one PLC project (several: PLC_PROJECT_AMBIGUOUS).
     .EXAMPLE
@@ -70,7 +77,12 @@ function Get-TcOnlineScreenshot {
         [string]$OutPath,
 
         [Parameter()]
-        [string]$PlcProjectPath
+        [string]$PlcProjectPath,
+
+        # #340: upper bound of the retry of the modal-dialog scan before anything is opened (1..60, default 60, as Build-TcProject #352)
+        [Parameter()]
+        [ValidateRange(1, 60)]
+        [int]$ModalScanTimeoutSec = 60
     )
 
     $Path = @($Path | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -102,10 +114,13 @@ function Get-TcOnlineScreenshot {
     if ($null -eq $sm) { return New-TcNoSysManagerResult }
 
     try {
-        # 2. modal dialog: unknown is never "no dialog" (#42)
-        $dialog = Find-TcIdeModalDialog
+        # 2. modal dialog: unknown is never "no dialog" (#42); #340: 5 s, then once more up to -ModalScanTimeoutSec
+        $dialog = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $ModalScanTimeoutSec
         if ($null -ne $dialog) {
-            if (Test-TcModalScanIncomplete $dialog) { return New-TcModalScanIncompleteResult -Scan $dialog -Operation 'Get-TcOnlineScreenshot' }
+            if (Test-TcModalScanIncomplete $dialog) {
+                $hs = ([string]$script:TcHintFragments['MODAL_SCAN_INCOMPLETE_CAPTURE']) -replace '<sec>', [string]$ModalScanTimeoutSec
+                return New-TcModalScanIncompleteResult -Scan $dialog -Operation 'Get-TcOnlineScreenshot' -HintSuffix $hs -Data ([PSCustomObject]@{ modalScanBudgetSec = $ModalScanTimeoutSec })
+            }
             return New-TcModalDialogResult -Dialog $dialog -Operation 'Get-TcOnlineScreenshot'
         }
 
@@ -155,7 +170,8 @@ function Get-TcOnlineScreenshot {
                 -Data ([PSCustomObject]@{ failed = $failed })
         }
 
-        # 6.-7. open the view(s) and capture them without touching the foreground
+        # 6.-7. open the view(s) and capture them without touching the foreground; #340: one main window for every image
+        $window = Resolve-TcIdeCaptureWindow
         $captures = @()
         $watchFallback = $false; $watchFallbackReason = $null; $watchImagePath = $null; $watchCommand = $null; $watchError = $null
         $pathsWithoutView = @()
@@ -168,7 +184,7 @@ function Get-TcOnlineScreenshot {
             $c
         }
         if ($View -eq 'Pou') {
-            $s = Save-TcOnlineViewImage -View Pou -PouFile $PouFile -OutPath $OutPath
+            $s = Save-TcOnlineViewImage -View Pou -PouFile $PouFile -OutPath $OutPath -Window $window
             if (-not $s.ok) { return $s.failure }
             $captures += [PSCustomObject]@{ file = $PouFile; paths = @($Path); imagePath = $OutPath; width = $s.img.width; height = $s.img.height; command = $s.command }
         }
@@ -180,14 +196,14 @@ function Get-TcOnlineScreenshot {
             $watchFallback = $true
             $watchFallbackReason = 'the Watch window contents cannot be read or set through DTE (PLC.AddWatch takes only the editor selection), so the online views of the POU / GVL that declare the variables were captured instead'
             $wOut = & $sideOut "watch$WatchIndex"
-            $s = Save-TcOnlineViewImage -View Watch -WatchIndex $WatchIndex -OutPath $wOut
+            $s = Save-TcOnlineViewImage -View Watch -WatchIndex $WatchIndex -OutPath $wOut -Window $window
             if ($s.ok) { $watchImagePath = $wOut; $watchCommand = $s.command } else { $watchError = $s.failure.error }
             $src = Find-TcOnlineSourceFile -PlcProjectFile $plcEntry.projectFile -Path $Path
             $pathsWithoutView = @($src.missing)
             $viewFailures = @()
             foreach ($g in $src.groups) {
                 $out = if ($captures.Count -eq 0) { $OutPath } else { & $sideOut ([string]($captures.Count + 1)) }
-                $s = Save-TcOnlineViewImage -View Pou -PouFile $g.file -OutPath $out
+                $s = Save-TcOnlineViewImage -View Pou -PouFile $g.file -OutPath $out -Window $window
                 if ($s.ok) { $captures += [PSCustomObject]@{ file = $g.file; paths = @($g.paths); imagePath = $out; width = $s.img.width; height = $s.img.height; command = $s.command } }
                 else { $viewFailures += [PSCustomObject]@{ file = $g.file; paths = @($g.paths); code = $s.failure.error.code; error = $s.failure.error.message }; $pathsWithoutView += @($g.paths) }
             }
@@ -237,6 +253,7 @@ function Get-TcOnlineScreenshot {
                 valuesReadAfterShot  = $true
                 variablesInView      = $false
                 viewNote             = 'The POU / GVL online view shows the variables it declares (and the ones its code uses); a variable that is scrolled out of view or a member of a collapsed structure is only in data.values.'
+                window               = $window
                 foregroundTouched    = $false
             })
     }

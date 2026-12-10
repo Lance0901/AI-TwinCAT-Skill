@@ -14,7 +14,7 @@ function Initialize-TcWindowCapture {
     #>
     [CmdletBinding()]
     param()
-    if ($null -ne ([System.Management.Automation.PSTypeName]'TcAutomation.WindowCapture').Type) { return }
+    if ($null -ne ([System.Management.Automation.PSTypeName]'TcAutomation.WindowCapture2').Type) { return }
     Add-Type -AssemblyName System.Drawing -ErrorAction Stop
     Add-Type -ReferencedAssemblies 'System.Drawing' -TypeDefinition @'
 using System;
@@ -22,12 +22,43 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 namespace TcAutomation {
-    public static class WindowCapture {
+    // #340: renamed from WindowCapture (new members; a module reload in the same process keeps the old type)
+    public static class WindowCapture2 {
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
         [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
         [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
         public static bool Exists(long hwnd) { return IsWindow(new IntPtr(hwnd)); }
+        delegate bool EnumProc(IntPtr h, IntPtr l);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+        // "left,top,width,height" of a window, or "" when it is not a window
+        public static string Rect(long hwnd) {
+            IntPtr h = new IntPtr(hwnd); RECT r;
+            if (!IsWindow(h) || !GetWindowRect(h, out r)) return "";
+            return r.Left + "," + r.Top + "," + (r.Right - r.Left) + "," + (r.Bottom - r.Top);
+        }
+        // true: a top-level window (GetAncestor GA_ROOT = itself) without an owner (GW_OWNER = 4)
+        public static bool IsUnownedTopLevel(long hwnd) {
+            IntPtr h = new IntPtr(hwnd);
+            return IsWindow(h) && GetAncestor(h, 2) == h && GetWindow(h, 4) == IntPtr.Zero;
+        }
+        // the largest visible unowned top-level window of a process (0 = none); read only, nothing is activated
+        public static long LargestTopLevel(int pid) {
+            long best = 0; long bestArea = 0;
+            EnumWindows(delegate (IntPtr h, IntPtr l) {
+                uint wp; GetWindowThreadProcessId(h, out wp);
+                if (wp != (uint)pid || !IsWindowVisible(h) || GetWindow(h, 4) != IntPtr.Zero) return true;
+                RECT r; if (!GetWindowRect(h, out r)) return true;
+                long a = (long)(r.Right - r.Left) * (long)(r.Bottom - r.Top);
+                if (a > bestArea) { bestArea = a; best = h.ToInt64(); }
+                return true;
+            }, IntPtr.Zero);
+            return best;
+        }
         // Returns "width,height,distinctSampledColors" or throws. Never activates the window.
         public static string Save(long hwnd, string path) {
             IntPtr h = new IntPtr(hwnd);
@@ -70,7 +101,7 @@ function Save-TcWindowImage {
         [Parameter(Mandatory)][string]$Path
     )
     Initialize-TcWindowCapture
-    $parts = ([TcAutomation.WindowCapture]::Save($Hwnd, $Path)).Split(',')
+    $parts = ([TcAutomation.WindowCapture2]::Save($Hwnd, $Path)).Split(',')
     $colors = [int]$parts[2]
     # fewer than 3 distinct colours in a 40 x 40 sample grid of an IDE window = nothing was painted
     [PSCustomObject]@{ width = [int]$parts[0]; height = [int]$parts[1]; sampledColors = $colors; blank = ($colors -lt 3) }
@@ -150,13 +181,17 @@ function Save-TcOnlineViewImage {
         File to open (View = Pou): a .TcPOU or .TcGVL.
     .PARAMETER OutPath
         PNG file to write.
+    .PARAMETER Window
+        Resolve-TcIdeCaptureWindow result (hwnd 0 / reason -> SCREENSHOT_FAILED without a capture).
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][ValidateSet('Watch', 'Pou')][string]$View,
         [int]$WatchIndex = 1,
         [string]$PouFile,
-        [Parameter(Mandatory)][string]$OutPath
+        [Parameter(Mandatory)][string]$OutPath,
+        # Resolve-TcIdeCaptureWindow result: one main window for every image of a call (#340)
+        [object]$Window
     )
     $fail = { param($r) [PSCustomObject]@{ ok = $false; command = $null; img = $null; failure = $r } }
     $opened = Open-TcOnlineView -Dte $script:TcDte -View $View -WatchIndex $WatchIndex -PouFile $PouFile
@@ -165,18 +200,13 @@ function Save-TcOnlineViewImage {
                     -ErrorMessage "The $View view could not be opened: $($opened.error)" `
                     -Data ([PSCustomObject]@{ view = $View; watchIndex = $WatchIndex; pouFile = $PouFile; error = $opened.error })))
     }
-    $hwnd = 0L
-    try { $hwnd = [long](Invoke-TcComRetry -OperationName 'MainWindow.HWnd' -ScriptBlock { $script:TcDte.MainWindow.HWnd }) } catch {
-        if ($_.Exception.Message -match 'IDE_MODAL_DIALOG|IDE_TIMEOUT|IDE_CRASHED|IDE_BUSY') { throw }
-        $hwnd = 0L
-    }
-    if ($hwnd -le 0 -and $null -ne $script:TcIdeProcessId) {
-        try { $hwnd = [long](Get-Process -Id ([int]$script:TcIdeProcessId) -ErrorAction Stop).MainWindowHandle } catch { $hwnd = 0L }
-    }
-    if ($hwnd -le 0) {
+    if ($null -eq $Window -or [long]$Window.hwnd -le 0) {
+        $why = if ($null -ne $Window -and $Window.reason) { [string]$Window.reason } else { 'no-window' }
+        $msg = if ($why -eq 'window-too-small') { "No screenshot: the IDE window found ($($Window.source), hwnd $($Window.candidate)) is only $($Window.width)x$($Window.height) px, not the IDE main window." } else { 'No screenshot: the IDE main window has no handle (DTE.MainWindow.HWnd = 0 and no top-level window of the IDE process).' }
         return (& $fail (New-TcResult -Success $false -ErrorCode 'SCREENSHOT_FAILED' -Hint (Get-TcErrorHint -Code 'SCREENSHOT_FAILED') `
-                    -ErrorMessage 'No screenshot: the IDE main window has no handle (DTE.MainWindow.HWnd = 0).' -Data ([PSCustomObject]@{ reason = 'no-window'; command = $opened.command })))
+                    -ErrorMessage $msg -Data ([PSCustomObject]@{ reason = $why; window = $Window; command = $opened.command })))
     }
+    $hwnd = [long]$Window.hwnd
     $img = $null
     try { $img = Save-TcWindowImage -Hwnd $hwnd -Path $OutPath }
     catch {
@@ -240,4 +270,79 @@ function Find-TcOnlineSourceFile {
         groups  = @($groups.Keys | ForEach-Object { [PSCustomObject]@{ file = $_; paths = @($groups[$_]) } })
         missing = $missing
     }
+}
+
+function Resolve-TcIdeCaptureWindow {
+    <#
+    .SYNOPSIS
+        #340: the IDE main window to capture, resolved once per Get-TcOnlineScreenshot call. Returns
+        @{ hwnd; source; width; height; candidate; reason } - hwnd 0 with reason no-window | window-too-small.
+    .DESCRIPTION
+        PR #355 on UmRT_Default (2026-12-11): the Watch image was 199x34 px and showed only the IDE icon and the
+        first two menu entries, the POU images of the same call were 2578x1038. A capture of the whole main
+        window cannot be that small, so another window of the IDE process was captured; the old code fell back
+        to Process.MainWindowHandle (a visible top-level window of the process, not necessarily the largest)
+        when DTE.MainWindow.HWnd was 0, which the module already knows happens for a freshly launched IDE.
+        Order now: DTE.MainWindow.HWnd, the main window remembered at connect ($script:TcIdeMainHwnd), the
+        largest visible unowned top-level window of the IDE process. Each candidate must be an unowned top-level
+        window of at least 400 x 300 px; a smaller one is never captured (reason window-too-small).
+    #>
+    [CmdletBinding()]
+    param()
+    $minW = 400; $minH = 300
+    $cands = @()
+    try {
+        $h = [long](Invoke-TcComRetry -OperationName 'MainWindow.HWnd' -ScriptBlock { $script:TcDte.MainWindow.HWnd })
+        if ($h -gt 0) { $cands += [PSCustomObject]@{ hwnd = $h; source = 'dte' } }
+    }
+    catch { if ($_.Exception.Message -match 'IDE_MODAL_DIALOG|IDE_TIMEOUT|IDE_CRASHED|IDE_BUSY') { throw } }
+    if ($null -ne $script:TcIdeMainHwnd) {
+        try { $h = [long]$script:TcIdeMainHwnd } catch { $h = 0L }
+        if ($h -gt 0) { $cands += [PSCustomObject]@{ hwnd = $h; source = 'connect' } }
+    }
+    if ($null -ne $script:TcIdeProcessId) {
+        $h = 0L
+        try { $h = Get-TcProcessLargestWindow -ProcessId ([int]$script:TcIdeProcessId) } catch { $h = 0L }
+        if ($h -gt 0) { $cands += [PSCustomObject]@{ hwnd = $h; source = 'process-largest' } }
+    }
+    $small = $null
+    foreach ($c in $cands) {
+        $g = Get-TcWindowGeometry -Hwnd $c.hwnd
+        if ($null -eq $g -or -not $g.topLevel) { continue }
+        if ($g.width -ge $minW -and $g.height -ge $minH) {
+            return [PSCustomObject]@{ hwnd = [long]$c.hwnd; source = $c.source; width = $g.width; height = $g.height; candidate = [long]$c.hwnd; reason = $null }
+        }
+        if ($null -eq $small) { $small = [PSCustomObject]@{ hwnd = 0L; source = $c.source; width = $g.width; height = $g.height; candidate = [long]$c.hwnd; reason = 'window-too-small' } }
+    }
+    if ($null -ne $small) { return $small }
+    [PSCustomObject]@{ hwnd = 0L; source = $null; width = $null; height = $null; candidate = $null; reason = 'no-window' }
+}
+
+function Get-TcWindowGeometry {
+    <#
+    .SYNOPSIS
+        @{ width; height; topLevel } of a window ($null when it is not a window). Isolated for unit tests.
+    .PARAMETER Hwnd
+        Window handle.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][long]$Hwnd)
+    Initialize-TcWindowCapture
+    $r = [TcAutomation.WindowCapture2]::Rect($Hwnd)
+    if ([string]::IsNullOrEmpty($r)) { return $null }
+    $p = $r.Split(',')
+    [PSCustomObject]@{ width = [int]$p[2]; height = [int]$p[3]; topLevel = [TcAutomation.WindowCapture2]::IsUnownedTopLevel($Hwnd) }
+}
+
+function Get-TcProcessLargestWindow {
+    <#
+    .SYNOPSIS
+        The largest visible unowned top-level window of a process (0 = none). Read only. Isolated for unit tests.
+    .PARAMETER ProcessId
+        Process id.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][int]$ProcessId)
+    Initialize-TcWindowCapture
+    [long][TcAutomation.WindowCapture2]::LargestTopLevel($ProcessId)
 }

@@ -132,6 +132,8 @@ $script:TcHintFragments = @{
     'MODAL_SCAN_INCOMPLETE_QUIT'    = 'Disconnect-TcIde 的其他做法：不加 -Quit 只釋放 COM 參考(IDE 繼續開著);本 session 啟動的 IDE(data.ownedBySession = true)可用 Disconnect-TcIde -Quit -Kill 結束。'
     # #340: Disconnect-TcIde -Quit (-ModalScanTimeoutSec, the retry of the scan before Solution.Close / DTE.Quit); <sec> is replaced by the caller
     'MODAL_SCAN_INCOMPLETE_QUIT_BUDGET' = '關 IDE 前第二次掃描的上限是 -ModalScanTimeoutSec <sec>(1..60,預設 60),什麼都沒關。data.modalScan.reason = timeout 而 Get-TcIdeModalDialog -TimeoutSec 60 確認沒有 dialog 時:<sec> 小於 60 就加 -ModalScanTimeoutSec 60 重跑 Disconnect-TcIde -Quit;已經是 60 就是 IDE 正忙，等它忙完再重跑。'
+    # #340: Get-TcOnlineScreenshot (-ModalScanTimeoutSec, the retry of the scan before anything is opened); <sec> is replaced by the caller
+    'MODAL_SCAN_INCOMPLETE_CAPTURE' = '截圖前第二次掃描的上限是 -ModalScanTimeoutSec <sec>(1..60,預設 60),什麼都沒開、沒拍。data.modalScan.reason = timeout 而 Get-TcIdeModalDialog -TimeoutSec 60 確認沒有 dialog 時:<sec> 小於 60 就加 -ModalScanTimeoutSec 60 重跑 Get-TcOnlineScreenshot;已經是 60 就是 IDE 正忙，等它忙完再重跑。'
     # #321: Export-TcTreeItem / Remove-TcTreeItem (-ModalScanTimeoutSec); <cmd> and <sec> are replaced by the caller
     'MODAL_SCAN_INCOMPLETE_TREEITEM'     = '這次的掃描上限是 -ModalScanTimeoutSec <sec>:data.modalScan.reason = timeout 而重掃確認沒有 dialog 時，用同樣參數加 -ModalScanTimeoutSec 60(上限)重跑 <cmd>;reason 是 prepare-timeout / error 時調高沒有用;reason = no-budget 是這次呼叫的時間上限用完了(前面的步驟太慢),什麼都沒做，重掃確認沒有 dialog 後直接重跑 <cmd>。'
     # #352: Build-TcProject (-ModalScanTimeoutSec, the retry of the pre-build scan); <sec> is replaced by the caller
