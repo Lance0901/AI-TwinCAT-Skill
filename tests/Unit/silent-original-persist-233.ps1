@@ -43,7 +43,7 @@ function New-Instance([int]$IdePid) {
         param($p)
         $script:Unit233Pid = $p
         function script:Find-TcIdeModalDialog { [CmdletBinding()] param([int]$ProcessId = 0, [int]$TimeoutSec = 5, [int]$PrepareTimeoutSec = 0) $null }
-        function script:Find-TcIdeModalDialogColdRetry { [CmdletBinding()] param() $script:TcLastModalScanRetried = $false; $null }
+        function script:Find-TcIdeModalDialogColdRetry { [CmdletBinding()] param([int]$RetryTimeoutSec = 15, [int]$ProcessId = 0) $script:TcLastModalScanRetried = $false; $null }
         # a throwing ScriptProperty getter of a mock reads as $null: failures are injected here by OperationName
         $script:Unit233ComRetry = ${function:Invoke-TcComRetry}
         function script:Invoke-TcComRetry {
