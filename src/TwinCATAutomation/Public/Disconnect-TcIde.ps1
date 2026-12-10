@@ -25,6 +25,8 @@ function Disconnect-TcIde {
              A dialog scan that did not complete (#42) is treated the same way, as unknown:
              nothing attempted, connection kept, code MODAL_SCAN_INCOMPLETE (data.modalScan);
              with -Kill the kill path is taken.
+             #340: the scan is the one of Build-TcProject (#352): 5 s first, and when that ran out of
+             time one more scan of up to -ModalScanTimeoutSec (default 60; was a single fixed 5 s scan).
           2. Solution.Close($false) + DTE.Quit(). When the quit does not succeed the result
              is success = false, code IDE_QUIT_FAILED (data.solutionClosed / quit / quitError /
              ideProcessId / selectedBy, data.disconnected = true); the COM references are
@@ -61,6 +63,14 @@ function Disconnect-TcIde {
         earlier -Quit already failed), kill the IDE process. Refused with IDE_NOT_OWNED
         unless this session launched that IDE (data.ownedBySession). -Kill without -Quit
         is INVALID_PARAMS.
+    .PARAMETER ModalScanTimeoutSec
+        Only with -Quit: upper bound in seconds (1..60, default 60) of the second modal-dialog scan
+        before Solution.Close / DTE.Quit (#340, same name and default as Build-TcProject, #352). The
+        first scan has 5 s; only when it runs out of time is the IDE scanned once more with this
+        budget. A visible XAE after a PLC session needed 9.7 s for one scan (2026-12-10, G16,
+        TcXaeShell 4026.22, UmRT_Default), so the fixed 5 s returned MODAL_SCAN_INCOMPLETE on every
+        -Quit. The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE,
+        nothing closed (data.modalScanBudgetSec).
     .PARAMETER ForgetPendingLaunch
         Only forget the launch records of IDEs this session launched whose process id could not
         be confirmed (Connect-TcIde IDE_LAUNCH_PENDING with data.probe 'pid-unconfirmed'), also
@@ -93,7 +103,12 @@ function Disconnect-TcIde {
 
         [switch]$Kill,
 
-        [switch]$ForgetPendingLaunch
+        [switch]$ForgetPendingLaunch,
+
+        # #340: upper bound of the retry of the modal-dialog scan before -Quit (1..60, default 60, as Build-TcProject #352)
+        [Parameter()]
+        [ValidateRange(1, 60)]
+        [int]$ModalScanTimeoutSec = 60
     )
 
     $script:TcLaunchRecordWarning = $null   # #73: set by a failed read / write of launched-ides.json during this call
@@ -197,7 +212,7 @@ function Disconnect-TcIde {
         if ($Kill -and $ideProcessId -gt 0) {
             # A previous -Quit failed (state kept) or the COM link is gone: kill what we still know.
             $quitResult = @{ solutionClosed = $false; quit = $false; error = 'not connected (COM references already released); quit not attempted'; reason = $null }
-            $dialog = Find-TcIdeModalDialog
+            $dialog = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $ModalScanTimeoutSec   # #340
             $wantKill = $true
         }
         else {
@@ -209,8 +224,8 @@ function Disconnect-TcIde {
     elseif ($Quit) {
         $quitResult = @{ solutionClosed = $false; quit = $false; error = $null; reason = $null }
         # A modal dialog blocks Solution.Close / DTE.Quit forever: check first, do not spend
-        # 2 x 60 s in Invoke-TcComRetry.
-        $dialog = Find-TcIdeModalDialog
+        # 2 x 60 s in Invoke-TcComRetry. #340: 5 s, then once more up to -ModalScanTimeoutSec (as Build-TcProject, #352)
+        $dialog = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $ModalScanTimeoutSec
         if (Test-TcModalScanIncomplete $dialog) {
             # #42: unknown whether a dialog blocks Solution.Close / DTE.Quit - never read as "no dialog".
             # -Kill: the kill path (as for a dialog); otherwise nothing is attempted, connection kept.
@@ -219,8 +234,10 @@ function Disconnect-TcIde {
             else {
                 $data = New-QuitData -QuitResult $quitResult -Dialog $dialog -Disconnected $false
                 $data.message = 'NOT disconnected; IDE NOT quit: the modal-dialog scan did not complete, Solution.Close / DTE.Quit not attempted. The connection is kept.'
+                $data | Add-Member -NotePropertyName 'modalScanBudgetSec' -NotePropertyValue $ModalScanTimeoutSec -Force   # #340
+                $hs = (([string]$script:TcHintFragments['MODAL_SCAN_INCOMPLETE_QUIT_BUDGET']) -replace '<sec>', [string]$ModalScanTimeoutSec) + ([string]$script:TcHintFragments['MODAL_SCAN_INCOMPLETE_QUIT'])
                 return New-TcModalScanIncompleteResult -Scan $dialog -Operation 'Disconnect-TcIde -Quit (Solution.Close / DTE.Quit; connection kept)' -Data $data `
-                    -HintSuffix ([string]$script:TcHintFragments['MODAL_SCAN_INCOMPLETE_QUIT'])
+                    -HintSuffix $hs
             }
         }
         elseif ($null -ne $dialog) {
