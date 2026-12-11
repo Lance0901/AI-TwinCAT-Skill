@@ -1,0 +1,13 @@
+﻿
+ProcessId Name                  CreationDate           cmd                                                                                                                                         
+--------- ----                  ------------           ---                                                                                                                                         
+     6056 TcMcGst.exe           11/26/2026 12:51:39 PM                                                                                                                                             
+    66680 TcSystemServiceUm.exe 12/10/2026 6:00:20 PM  "C:\Program Files (x86)\Beckhoff\TwinCAT\3.1\Runtimes\bin\TcSystemServiceUm.exe"  -t bin -i 199.7.42.250.1.1 -n UmRT_AI2 -c .\3.1           
+   105320 TcMcGst.exe           12/10/2026 6:32:34 PM  "C:\Program Files (x86)\Beckhoff\TwinCAT\3.1\Components\Mc\Nci\TcMcGst.exe" -umRuntime=ux:C:\Users\aka09\AppData\Local\Temp\tcsyssrv_66680.a
+    13784 TcSystemServiceUm.exe 12/10/2026 8:43:34 PM  "C:\Program Files (x86)\Beckhoff\TwinCAT\3.1\Runtimes\bin\TcSystemServiceUm.exe" -t bin -i 199.6.42.250.1.1 -n UmRT_AI1 -c .\3.1            
+    53444 TcMcGst.exe           12/10/2026 9:34:06 PM  "C:\Program Files (x86)\Beckhoff\TwinCAT\3.1\Components\Mc\Nci\TcMcGst.exe" -umRuntime=ux:C:\Users\aka09\AppData\Local\Temp\tcsyssrv_13784.a
+    76240 TcSystemServiceUm.exe 12/10/2026 11:33:58 PM "C:\Program Files (x86)\Beckhoff\TwinCAT\3.1\Runtimes\bin\TcSystemServiceUm.exe"  -t bin -i 199.5.42.250.1.1 -n UmRT_Default -c .\3.1       
+    96556 TcMcGst.exe           12/11/2026 11:05:07 AM "C:\Program Files (x86)\Beckhoff\TwinCAT\3.1\Components\Mc\Nci\TcMcGst.exe" -umRuntime=ux:C:\Users\aka09\AppData\Local\Temp\tcsyssrv_76240.a
+
+
+
