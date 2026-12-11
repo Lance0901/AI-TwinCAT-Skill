@@ -1,0 +1,11 @@
+DisconnectIde seq8 Quit=true (IDE 82772) 2026-12-11T03:17:19.793Z -> 03:17:27.364Z (~7.6 s)
+quit=true, modalScanRetried=false, modalScanBudgetSec 5, ownedBySession=true
+monitoringOptRestore: restored=true, sha256Match=true, value 255
+  sha256BeforeRestore 42EA2D209C5614EF801245825477E92C2F680F8AFEF7D9DB83E0E719546A504B (.opt as rewritten by IDE on exit)
+  restoredSha256      47D3199187F5E52DA70031536854869686EB4707C32F0EB2C9B701DF6563920A
+Own recompute (sha-step3.txt): 47D3199187F5E52DA70031536854869686EB4707C32F0EB2C9B701DF6563920A, 18690 bytes
+After: Get-Process TcXaeShell,devenv -> none
+GetSystemState seq9 199.5.42.250.1.1 -> Config (no Activate this round, SetSystemState not needed)
+ReloadRuntime f2699ddffc81 -> d1b266847521 (commit d1b266847521567aa5c56abe00a691d55ca15301), changed=true
+  retired.buildRequiredKeys: c:\t\t339v\scientech-polar2\scientech-polar2.sln (in memory only, buildRequiredPersisted=[])
+TcSystemServiceUm / TcMcGst PIDs before == after (76240/96556, 13784/53444, 66680/105320, 6056)
