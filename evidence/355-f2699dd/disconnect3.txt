@@ -1,0 +1,10 @@
+DisconnectIde seq12 Quit=true (IDE 60200) ~10 s, finished before 11:05:04 (+08)
+quit=true, modalScanRetried=false, modalScan budget 5 s
+monitoringOptRestore: restored=true, sha256Match=true
+  sha256BeforeRestore 42EA2D209C5614EF801245825477E92C2F680F8AFEF7D9DB83E0E719546A504B (.opt as rewritten by IDE on exit)
+  restoredSha256      47D3199187F5E52DA70031536854869686EB4707C32F0EB2C9B701DF6563920A
+Own recompute (sha-step3.txt) 2026-12-11T11:05:04+08:00: 47D3199187F5E52DA70031536854869686EB4707C32F0EB2C9B701DF6563920A, 18690 bytes
+After: Get-Process TcXaeShell,devenv -> none
+
+SetSystemState seq13 Default Run -> Config (6518 ms); GetSystemState seq14 -> Config
+ReloadRuntime back to d1b266847521 (commit d1b266847521567aa5c56abe00a691d55ca15301), changed=true
