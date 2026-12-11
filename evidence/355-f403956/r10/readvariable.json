@@ -1,0 +1,1 @@
+{"at":"2026-12-11T04:28:55Z","data":[{"path":"PRG_InlineProbe.aN[1]","value":12345,"type":"DINT"},{"path":"PRG_InlineProbe.sShort","value":"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123","type":"STRING(80)"}],"partial":false}
