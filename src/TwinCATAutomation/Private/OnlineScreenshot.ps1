@@ -486,13 +486,15 @@ function Find-TcExpressionLine {
     <#
     .SYNOPSIS
         Lines (1-based, in the implementation) where an expression is written so that the online editor shows its value inline.
-        Returns @{ usable = int[]; unusable = int[] }.
+        Returns @{ usable = int[]; unusable = int[]; hits = @{ line; output; prefix }[] }.
     .DESCRIPTION
         Text match, case-insensitive (ST identifiers), the index exactly as written ([1] matches [1]; [i] never matches [1]),
         not inside a longer path (MAIN.a does not match MAIN.ab or MAIN.a.b) and not in a comment. An occurrence on the right
-        of an output assignment (=>) is returned in unusable: the editor shows a scalar there (PR #355 Verify r3 2026-12-11,
-        MAIN line 1, STRING) cut after MonitoringStringLength characters, so Resolve-TcOnlineEvidence counts it only when that
-        length is known and the value is not longer. A struct / FB value never shows inline; the caller checks that with the type of the value.
+        of an output assignment (=>) is returned in unusable (hits[].output = $true): the editor shows a scalar there (PR #355
+        Verify r3 2026-12-11, MAIN line 1, STRING) cut after MonitoringStringLength characters, so Resolve-TcOnlineEvidence
+        counts it only when that length is known and the value is not longer. hits[].prefix = the line up to the end of the
+        expression (comments blanked, same columns), for the horizontal position (Measure-TcInlineBoxRightEdge).
+        A struct / FB value never shows inline; the caller checks that with the type of the value.
     .PARAMETER Text
         Implementation text.
     .PARAMETER Expression
@@ -500,8 +502,8 @@ function Find-TcExpressionLine {
     #>
     [CmdletBinding()]
     param([string]$Text, [string]$Expression)
-    $usable = @(); $unusable = @()
-    if ([string]::IsNullOrEmpty($Text) -or [string]::IsNullOrEmpty($Expression)) { return [PSCustomObject]@{ usable = $usable; unusable = $unusable } }
+    $usable = @(); $unusable = @(); $all = @()
+    if ([string]::IsNullOrEmpty($Text) -or [string]::IsNullOrEmpty($Expression)) { return [PSCustomObject]@{ usable = $usable; unusable = $unusable; hits = $all } }
     # comments become spaces (line breaks kept, so line numbers stay)
     $clean = [regex]::Replace($Text, '(?s)\(\*.*?\*\)', { param($m) [regex]::Replace($m.Value, '[^\r\n]', ' ') })
     $clean = [regex]::Replace($clean, '//[^\r\n]*', { param($m) ' ' * $m.Value.Length })
@@ -512,10 +514,12 @@ function Find-TcExpressionLine {
             $before = $lines[$i].Substring(0, $m.Index)
             $argStart = [Math]::Max([Math]::Max($before.LastIndexOf(','), $before.LastIndexOf('(')), $before.LastIndexOf(';'))
             $arg = if ($argStart -ge 0) { $before.Substring($argStart + 1) } else { $before }
-            if ($arg -match '=>') { $unusable += ($i + 1) } else { $usable += ($i + 1) }
+            $isOut = ($arg -match '=>')
+            if ($isOut) { $unusable += ($i + 1) } else { $usable += ($i + 1) }
+            $all += [PSCustomObject]@{ line = ($i + 1); output = $isOut; prefix = $lines[$i].Substring(0, $m.Index + $m.Length) }
         }
     }
-    [PSCustomObject]@{ usable = @($usable | Select-Object -Unique); unusable = @($unusable | Select-Object -Unique) }
+    [PSCustomObject]@{ usable = @($usable | Select-Object -Unique); unusable = @($unusable | Select-Object -Unique); hits = $all }
 }
 
 function ConvertTo-TcInlineValueText {
@@ -539,6 +543,50 @@ function ConvertTo-TcInlineValueText {
     $null
 }
 
+# #340 geometry of the PLC text editor in a captured IDE window, to decide without reading pixels whether an inline value
+# is inside the picture. Estimated from PR #355 Verify r8 (2026-12-11, G16, TcXaeShell 4026.22, 2578 x 1038 window, editor
+# zoom 100 %, MonitoringStringLength 255, r8\pou-probe.png). TO BE MEASURED on the real machine with MonitoringStringLength 80
+# (PR #355 Verify, next round): every value below is an estimate from one picture.
+#   - implementation text starts at x 127 (window pixels); code font 8.8 px per character (_Probe(sShort: 13 characters, x 127..242)
+#   - a STRING inline box is MonitoringStringLength characters wide whatever the value (r8: a 30-character value in a
+#     2070 px box at 255 = 8.1 px per character, + 10 px frame); numbers had a 96 px box. An identifier whose type TcAuto
+#     does not know is counted as a STRING box (wider = safer).
+#   - 60 px at the right edge are not usable (vertical scroll bar, window frame)
+#   - the declaration table Value column showed 5 characters ('ABCD...: a quote and 4 characters, 12345 whole)
+$script:TcEditorTextLeftPx = 127
+$script:TcEditorCharPx = 8.8
+$script:TcInlineStringBoxCharPx = 8.1
+$script:TcInlineBoxFramePx = 10
+$script:TcEditorRightMarginPx = 60
+$script:TcDeclarationValueMaxChars = 5
+# the editor's default when TcAuto did not set MonitoringStringLength (IECTextEditor.plugin.dll 3.5.21.30, PR #355 Verify r3)
+$script:TcMonitoringStringLengthEditorDefault = 10
+# ST words that are not variables (no inline box)
+$script:TcStKeywords = @('IF', 'THEN', 'ELSE', 'ELSIF', 'END_IF', 'CASE', 'OF', 'END_CASE', 'FOR', 'TO', 'BY', 'DO', 'END_FOR', 'WHILE',
+    'END_WHILE', 'REPEAT', 'UNTIL', 'END_REPEAT', 'AND', 'OR', 'XOR', 'NOT', 'MOD', 'TRUE', 'FALSE', 'RETURN', 'EXIT', 'CONTINUE', 'AND_THEN', 'OR_ELSE', 'THIS', 'SUPER')
+
+function Measure-TcInlineBoxRightEdge {
+    <#
+    .SYNOPSIS
+        #340: estimated x (window pixels) of the right edge of the inline value box of the last expression in -Prefix (the
+        line up to the end of that expression). Every variable reference in the prefix is counted with a STRING box of
+        -MonitoringLength characters (a call target such as fb( and typed literals such as T#1s get none), tabs are 4 columns.
+        Over-estimates on purpose: a box that might be cut by the window edge does not count.
+    #>
+    param([string]$Prefix, [int]$MonitoringLength)
+    $expanded = $Prefix.Replace("`t", '    ')
+    $boxPx = $script:TcInlineStringBoxCharPx * [Math]::Max($MonitoringLength, 1) + $script:TcInlineBoxFramePx
+    $boxes = 0
+    $re = [regex]'(?<![\w#])[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*|\s*\[[^\]]*\])*'
+    foreach ($m in $re.Matches($expanded)) {
+        $after = $expanded.Substring($m.Index + $m.Length)
+        if ($after -match '^\s*\(' -or $after -match '^#') { continue }
+        if ($script:TcStKeywords -contains $m.Value.ToUpperInvariant()) { continue }
+        $boxes++
+    }
+    [Math]::Ceiling($script:TcEditorTextLeftPx + $script:TcEditorCharPx * $expanded.Length + $boxPx * $boxes)
+}
+
 function Resolve-TcOnlineEvidence {
     <#
     .SYNOPSIS
@@ -546,14 +594,19 @@ function Resolve-TcOnlineEvidence {
         @{ path; file; kind (gvl-top-level | pou-declaration | pou-line | pou-output-line | $null); line; inView; reason }.
     .DESCRIPTION
         A value that is a structure / FB / array (not a scalar) never shows in a view (collapsed row, no inline value): reason not-a-scalar.
-        A first-level variable of a GVL / POU (exactly two segments, no index) shows in the declaration table of that file.
+        A first-level variable of a GVL / POU (exactly two segments, no index) shows in the declaration table of that file,
+        but its Value column is narrow (PR #355 Verify r8: a 30-character STRING showed as 'ABCD...): it counts only when the
+        text shown (quotes of a STRING included) has at most $script:TcDeclarationValueMaxChars characters; else the
+        implementation lines are searched as for a deeper path and, without one, reason declaration-value-cut.
         Anything deeper (array element, structure member) is collapsed in the GVL table, so it counts only where a POU
         implementation writes the expression (Find-TcExpressionLine) on a line the freshly opened editor shows
         (Get-TcVisibleImplementationLines): first the POU named by the first segment (with the path relative to it), then
         every other .TcPOU of the project (sorted by path) with the full path. -PouFile restricts the search to that file.
-        Without such a := line, a visible line with the expression on the right of => counts (kind pou-output-line, with
-        valueLength / monitoringStringLength) only when -MonitoringLength is known and -OutputText of the path is not longer;
-        else reason output-not-adjusted / output-truncated / output-not-comparable / output-line-not-visible.
+        An inline value counts only when it is whole: not longer than MonitoringStringLength (-MonitoringLength, else the
+        editor default 10 for a := line; a => line needs the known length) and its box inside the window
+        (Measure-TcInlineBoxRightEdge <= -WindowWidth - 60). := line -> kind pou-line, else reason line-value-cut /
+        line-off-screen; => line -> kind pou-output-line (valueLength, monitoringStringLength), else output-not-adjusted /
+        output-truncated / output-not-comparable / output-off-screen / output-line-not-visible.
     .PARAMETER PlcProjectFile
         .plcproj of the PLC.
     .PARAMETER Path
@@ -565,20 +618,25 @@ function Resolve-TcOnlineEvidence {
     .PARAMETER PouFile
         View = Pou: only this file.
     .PARAMETER OutputText
-        #340: hashtable path -> the text the editor shows for the value ($null = not comparable, e.g. REAL / LREAL, which
-        the editor rounds to MonitoringFloatPrecision digits). Used only for a value on the right of => (kind pou-output-line).
+        #340: hashtable path -> the text the editor shows for the value (ConvertTo-TcInlineValueText; $null = not comparable,
+        e.g. REAL / LREAL, which the editor rounds to MonitoringFloatPrecision digits). A path without an entry is not checked for length.
     .PARAMETER MonitoringLength
-        #340: MonitoringStringLength of the IDE (0 = not known: TcAuto did not set it for this IDE). An inline value on the
-        right of => counts only when OutputText of the path has at most this many characters.
+        #340: MonitoringStringLength of the IDE (0 = not known: TcAuto did not set it for this IDE).
     .PARAMETER MonitoringReason
         Why MonitoringLength is 0 (goes into reason output-not-adjusted).
+    .PARAMETER QuotedText
+        #340: hashtable path -> $true for a STRING / WSTRING value (the declaration table shows it in quotes).
+    .PARAMETER WindowWidth
+        Width of the captured window in pixels (0 = no horizontal check).
     #>
     [CmdletBinding()]
     param([string]$PlcProjectFile, [string[]]$Path, [hashtable]$Scalar, [int]$VisibleLines, [string]$PouFile,
-        [hashtable]$OutputText = @{}, [int]$MonitoringLength = 0, [string]$MonitoringReason = '')
+        [hashtable]$OutputText = @{}, [int]$MonitoringLength = 0, [string]$MonitoringReason = '', [hashtable]$QuotedText = @{}, [int]$WindowWidth = 0)
     $idx = Get-TcPlcSourceIndex -PlcProjectFile $PlcProjectFile
     $implCache = @{}
     $impl = { param($f) if (-not $implCache.ContainsKey($f)) { $implCache[$f] = Get-TcPouImplementationText -File $f }; $implCache[$f] }
+    $lineLimit = if ($MonitoringLength -gt 0) { $MonitoringLength } else { $script:TcMonitoringStringLengthEditorDefault }
+    $usableRight = $WindowWidth - $script:TcEditorRightMarginPx
     foreach ($p in $Path) {
         $p = [string]$p
         $first = ($p.Split('.')[0] -replace '\[.*$', '').Trim()
@@ -588,57 +646,82 @@ function Resolve-TcOnlineEvidence {
             $entry.reason = 'not-a-scalar: a structure / FB / array value has no inline value and is collapsed in the declaration table'
             [PSCustomObject]$entry; continue
         }
+        $hasText = $OutputText.ContainsKey($p)
+        $text = if ($hasText) { $OutputText[$p] } else { $null }
         $own = $idx.byName[$first.ToUpperInvariant()]
         if (-not [string]::IsNullOrEmpty($PouFile)) {
             $own = if ([System.IO.Path]::GetFileNameWithoutExtension($PouFile) -ieq $first) { $PouFile } else { $null }
         }
+        $declReason = $null
         if ($firstLevel -and $null -ne $own) {
-            $entry.file = $own; $entry.kind = $(if ([System.IO.Path]::GetExtension($own) -ieq '.TcGVL') { 'gvl-top-level' } else { 'pou-declaration' }); $entry.inView = $true
-            [PSCustomObject]$entry; continue
+            $declKind = $(if ([System.IO.Path]::GetExtension($own) -ieq '.TcGVL') { 'gvl-top-level' } else { 'pou-declaration' })
+            # #340 PR #355 Verify r8: the Value column shows about 5 characters; a STRING is shown with its quotes
+            $shown = if ($null -eq $text) { $null } elseif ($QuotedText.ContainsKey($p)) { "'$text'" } else { [string]$text }
+            if (-not $hasText -or ($null -ne $shown -and $shown.Length -le $script:TcDeclarationValueMaxChars)) {
+                $entry.file = $own; $entry.kind = $declKind; $entry.inView = $true
+                if ($null -ne $shown) { $entry['valueLength'] = $shown.Length }
+                [PSCustomObject]$entry; continue
+            }
+            $declReason = if ($null -eq $shown) { "declaration-value-cut: the $declKind Value column of $([System.IO.Path]::GetFileName($own)) shows about $($script:TcDeclarationValueMaxChars) characters and this value cannot be compared with the value read (REAL / LREAL / enumeration)" }
+            else { "declaration-value-cut: the value is shown as $($shown.Length) characters, the $declKind Value column of $([System.IO.Path]::GetFileName($own)) shows about $($script:TcDeclarationValueMaxChars)" }
         }
         # candidates: (file, expression) in order
         $cands = @()
         if ($null -ne $own -and [System.IO.Path]::GetExtension($own) -ieq '.TcPOU') { $cands += , @($own, $p.Substring($first.Length + 1)) }
         $others = if (-not [string]::IsNullOrEmpty($PouFile)) { @($PouFile) } else { @($idx.pous) }
         foreach ($f in $others) { if ($f -ne $own) { $cands += , @($f, $p) } }
-        $bestHidden = $null; $sawOutputOnly = $false; $outputHit = $null; $outputHidden = $null
+        $bestHidden = $null; $outputHidden = $null; $lineReason = $null; $outputReason = $null; $outputOk = $null
         foreach ($c in $cands) {
             $hits = Find-TcExpressionLine -Text (& $impl $c[0]) -Expression $c[1]
-            if (@($hits.unusable).Count -gt 0) {
-                $sawOutputOnly = $true
-                $ovis = @($hits.unusable | Where-Object { $_ -le $VisibleLines })
-                if ($ovis.Count -gt 0 -and $null -eq $outputHit) { $outputHit = @($c[0], [int]$ovis[0]) }
-                elseif ($null -eq $outputHidden) { $outputHidden = @($c[0], [int]@($hits.unusable)[0]) }
+            foreach ($h in @($hits.hits)) {
+                $fname = [System.IO.Path]::GetFileName($c[0])
+                if ($h.line -gt $VisibleLines) {
+                    if ($h.output) { if ($null -eq $outputHidden) { $outputHidden = @($fname, $h.line) } }
+                    elseif ($null -eq $bestHidden) { $bestHidden = @($fname, $h.line) }
+                    continue
+                }
+                if (-not $h.output) {
+                    # := line: the inline value is cut after MonitoringStringLength characters too (editor default 10 when unknown)
+                    $why = $null
+                    if ($null -ne $text -and ([string]$text).Length -gt $lineLimit) {
+                        $why = "line-value-cut: $fname line $($h.line) writes it, but the value has $(([string]$text).Length) characters and the editor shows the first $lineLimit (MonitoringStringLength$(if ($MonitoringLength -le 0) { ', editor default; TcAuto did not set it for this IDE' }))"
+                    }
+                    elseif ($WindowWidth -gt 0) {
+                        $edge = Measure-TcInlineBoxRightEdge -Prefix $h.prefix -MonitoringLength $lineLimit
+                        if ($edge -gt $usableRight) { $why = "line-off-screen: $fname line $($h.line) writes it, but its inline value box ends at about x $edge, the window shows up to $usableRight (estimate, PR #355: to be measured)" }
+                    }
+                    if ($null -eq $why) { $entry.file = $c[0]; $entry.kind = 'pou-line'; $entry.line = [int]$h.line; $entry.inView = $true; break }
+                    if ($null -eq $lineReason) { $lineReason = $why }
+                    continue
+                }
+                # => line (#340): whole only when TcAuto knows MonitoringStringLength of this IDE and the value is not longer
+                if ($null -ne $outputOk) { continue }
+                $where = "$fname line $($h.line) has it on the right of =>"
+                $why = $null
+                if ($MonitoringLength -le 0) { $why = "output-not-adjusted: $where, where the editor cuts the inline value after MonitoringStringLength characters, and TcAuto does not know that length for this IDE ($MonitoringReason)" }
+                elseif ($null -eq $text) { $why = "output-not-comparable: $where, but the editor rounds this type (REAL / LREAL: MonitoringFloatPrecision) or shows a name (enumeration), so the inline value cannot be the value read" }
+                elseif (([string]$text).Length -gt $MonitoringLength) { $why = "output-truncated: $where; the value has $(([string]$text).Length) characters, the editor shows the first $MonitoringLength (MonitoringStringLength)" }
+                elseif ($WindowWidth -gt 0) {
+                    $edge = Measure-TcInlineBoxRightEdge -Prefix $h.prefix -MonitoringLength $MonitoringLength
+                    if ($edge -gt $usableRight) { $why = "output-off-screen: $where, but its inline value box ends at about x $edge, the window shows up to $usableRight (a STRING box is MonitoringStringLength characters wide; estimate, PR #355: to be measured)" }
+                }
+                if ($null -eq $why) { $outputOk = @($c[0], [int]$h.line, ([string]$text).Length) }
+                elseif ($null -eq $outputReason) { $outputReason = $why }
             }
-            $vis = @($hits.usable | Where-Object { $_ -le $VisibleLines })
-            if ($vis.Count -gt 0) { $entry.file = $c[0]; $entry.kind = 'pou-line'; $entry.line = [int]$vis[0]; $entry.inView = $true; break }
-            if (@($hits.usable).Count -gt 0 -and $null -eq $bestHidden) { $bestHidden = @($c[0], [int]@($hits.usable)[0]) }
+            if ($entry.inView) { break }
         }
-        # #340: no := line in view, but a => line is: the inline value there is the whole value only when TcAuto knows the
-        # MonitoringStringLength of this IDE and the value is not longer (deterministic, no pixels are read)
-        $outputReason = $null
-        if (-not $entry.inView -and $null -ne $outputHit) {
-            $where = "$([System.IO.Path]::GetFileName($outputHit[0])) line $($outputHit[1]) has it on the right of =>"
-            $hasText = $OutputText.ContainsKey($p)
-            $text = if ($hasText) { $OutputText[$p] } else { $null }
-            if ($MonitoringLength -le 0) {
-                $outputReason = "output-not-adjusted: $where, where the editor cuts the inline value after MonitoringStringLength characters, and TcAuto does not know that length for this IDE ($MonitoringReason)"
-            }
-            elseif ($null -eq $text) {
-                $outputReason = "output-not-comparable: $where, but the editor rounds this type (REAL / LREAL: MonitoringFloatPrecision), so the inline value cannot be the value read"
-            }
-            elseif (([string]$text).Length -gt $MonitoringLength) {
-                $outputReason = "output-truncated: $where; the value has $(([string]$text).Length) characters, the editor shows the first $MonitoringLength (MonitoringStringLength)"
-            }
-            else {
-                $entry.file = $outputHit[0]; $entry.kind = 'pou-output-line'; $entry.line = [int]$outputHit[1]; $entry.inView = $true
-                $entry['valueLength'] = ([string]$text).Length; $entry['monitoringStringLength'] = $MonitoringLength
-            }
+        if (-not $entry.inView -and $null -ne $outputOk) {
+            $entry.file = $outputOk[0]; $entry.kind = 'pou-output-line'; $entry.line = $outputOk[1]; $entry.inView = $true
+            $entry['valueLength'] = $outputOk[2]; $entry['monitoringStringLength'] = $MonitoringLength
         }
         if (-not $entry.inView) {
-            $entry.reason = if ($null -ne $bestHidden) { "line-not-visible: $([System.IO.Path]::GetFileName($bestHidden[0])) writes it on implementation line $($bestHidden[1]), a freshly opened editor shows lines 1..$VisibleLines" }
+            $other = if ($null -ne $lineReason) { $lineReason }
+            elseif ($null -ne $bestHidden) { "line-not-visible: $($bestHidden[0]) writes it on implementation line $($bestHidden[1]), a freshly opened editor shows lines 1..$VisibleLines" }
             elseif ($null -ne $outputReason) { $outputReason }
-            elseif ($sawOutputOnly) { "output-line-not-visible: $([System.IO.Path]::GetFileName($outputHidden[0])) has it on the right of => on implementation line $($outputHidden[1]), a freshly opened editor shows lines 1..$VisibleLines" }
+            elseif ($null -ne $outputHidden) { "output-line-not-visible: $($outputHidden[0]) has it on the right of => on implementation line $($outputHidden[1]), a freshly opened editor shows lines 1..$VisibleLines" }
+            else { $null }
+            $entry.reason = if ($null -ne $declReason) { if ($null -ne $other) { "$declReason; implementation: $other" } else { "$declReason; no implementation line writes it" } }
+            elseif ($null -ne $other) { $other }
             elseif ($firstLevel) { "no-source-file: no .TcPOU / .TcGVL named $first below the PLC project" }
             else { 'not-written-in-a-pou: no POU implementation writes this exact expression (a fixed index must match literally), and the GVL table shows it collapsed' }
         }

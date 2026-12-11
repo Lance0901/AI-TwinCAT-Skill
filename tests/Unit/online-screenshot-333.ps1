@@ -19,6 +19,10 @@
 #   L  #340 a scalar on the right of => counts only when TcAuto set MonitoringStringLength for the connected IDE and the
 #      value (before and after the shot) is not longer and did not change; else output-not-adjusted / output-truncated /
 #      output-not-comparable / output-changed-across-shot, and with no other path ONLINE_VIEW_FAILED, no file
+#   N  #340 PR #355 Verify r8: the declaration table counts only short values (declaration-value-cut, then the := / =>
+#      lines of the POU), a := value longer than MonitoringStringLength (line-value-cut), an inline box past the right edge
+#      of the window (output-off-screen, Measure-TcInlineBoxRightEdge), the same checks after the shot; no ADS
+#      connection is NOT_CONNECTED, not SYMBOL_NOT_FOUND
 #   powershell.exe -NoProfile -File tests/Unit/online-screenshot-333.ps1
 # Exit code = number of failed checks.
 $ErrorActionPreference = 'Stop'
@@ -60,6 +64,8 @@ while ($mainImpl.Count -lt 39) { $mainImpl += ';' }
 $mainImpl += 'y := GVL_Module.Far[1].n;'                     # 40 below the visible lines
 New-PouFile (Join-Path $plcDir 'POUs\MAIN.TcPOU') 'MAIN' $mainImpl
 New-PouFile (Join-Path $plcDir 'POUs\FB_X.TcPOU') 'FB_X' @('gvl_module.other[3].N := 5;')
+# #340 r8 probe: first-level variables of a PROGRAM written on => / := lines
+New-PouFile (Join-Path $plcDir 'POUs\PRG_P.TcPOU') 'PRG_P' @('_P(sOut => s);', 't := sIn;', '_P(sOut => aS[1]);')
 $global:Calls = New-Object System.Collections.ArrayList
 $global:Cfg = @{}
 
@@ -383,10 +389,10 @@ Check 'K8 pixel hash ignores the alpha byte' ([TcAutomation.WindowCapture4]::Pix
 function Set-Monitoring($State) { & $mod { param($s) $script:TcMonitoringOptState = $s } $State }
 $utc = '20261210185923846'   # 17 characters, STRING(20) of PR #355 Verify r3 (MAIN line 1)
 Reset-Cfg; $global:Cfg.readValues = @{ 'GVL_Module.Out[1].t' = $utc }
-Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 255; adjusted = $true; value = 255; reason = $null })
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 80; adjusted = $true; value = 80; reason = $null })
 $r = Get-TcOnlineScreenshot -Path 'GVL_Module.Out[1].t' -OutPath (Out 'l1.png')
 $v = PV $r 'GVL_Module.Out[1].t'
-Check 'L1 TcAuto set 255 for this IDE, 17-character STRING on the right of => on MAIN line 1 -> pou-output-line, image, variablesInView' ($r.success -and $v.kind -eq 'pou-output-line' -and $v.line -eq 1 -and $v.inView -and $v.valueLength -eq 17 -and $v.monitoringStringLength -eq 255 -and $r.data.variablesInView -and $r.data.monitoringStringLength.known -and $r.data.monitoringStringLength.effectiveLength -eq 255 -and (Test-Path (Out 'l1.png')) -and ($global:Calls -contains 'open:Pou:MAIN.TcPOU')) ($r.data | ConvertTo-Json -Compress -Depth 4)
+Check 'L1 TcAuto set 80 for this IDE, 17-character STRING on the right of => on MAIN line 1 -> pou-output-line, image, variablesInView' ($r.success -and $v.kind -eq 'pou-output-line' -and $v.line -eq 1 -and $v.inView -and $v.valueLength -eq 17 -and $v.monitoringStringLength -eq 80 -and $r.data.variablesInView -and $r.data.monitoringStringLength.known -and $r.data.monitoringStringLength.effectiveLength -eq 80 -and (Test-Path (Out 'l1.png')) -and ($global:Calls -contains 'open:Pou:MAIN.TcPOU')) ($r.data | ConvertTo-Json -Compress -Depth 4)
 
 Reset-Cfg; $global:Cfg.readValues = @{ 'GVL_Module.Out[1].t' = $utc }
 Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 10; adjusted = $false; value = $null; reason = 'other-ide-running: TcXaeShell 777' })
@@ -394,12 +400,12 @@ $r = Get-TcOnlineScreenshot -Path 'GVL_Module.Out[1].t' -OutPath (Out 'l2.png')
 Check 'L2 known length 10, value 17 characters -> output-truncated (17 / 10), ONLINE_VIEW_FAILED, nothing opened, no file' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-truncated: MAIN.TcPOU line 1 .*17 characters.*first 10' -and -not ($global:Calls -match '^(open|capture)') -and -not (Test-Path (Out 'l2.png'))) ($r | ConvertTo-Json -Compress -Depth 5)
 
 Reset-Cfg; $global:Cfg.readValues = @{ 'GVL_Module.Out[1].t' = '2026' }
-Set-Monitoring ([PSCustomObject]@{ ideProcessId = 5555; effectiveLength = 255; adjusted = $true; value = 255; reason = $null })
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 5555; effectiveLength = 80; adjusted = $true; value = 80; reason = $null })
 $r = Get-TcOnlineScreenshot -Path 'GVL_Module.Out[1].t' -OutPath (Out 'l3.png')
-Check 'L3 the 255 belongs to another IDE pid (5555, connected 4242) -> output-not-adjusted naming both pids, even for a short value' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-not-adjusted: .*IDE pid 5555, not to the connected IDE 4242' -and -not (Test-Path (Out 'l3.png'))) ((PV $r 'GVL_Module.Out[1].t') | ConvertTo-Json -Compress)
+Check 'L3 the 80 belongs to another IDE pid (5555, connected 4242) -> output-not-adjusted naming both pids, even for a short value' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-not-adjusted: .*IDE pid 5555, not to the connected IDE 4242' -and -not (Test-Path (Out 'l3.png'))) ((PV $r 'GVL_Module.Out[1].t') | ConvertTo-Json -Compress)
 
 Reset-Cfg; $global:Cfg.readValues = @{ 'GVL_Module.Out[1].t' = [double]1.5 }
-Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 255; adjusted = $true; value = 255; reason = $null })
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 80; adjusted = $true; value = 80; reason = $null })
 $r = Get-TcOnlineScreenshot -Path 'GVL_Module.Out[1].t' -OutPath (Out 'l4.png')
 Check 'L4 REAL on the right of => -> output-not-comparable (rounded on screen), no file' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-not-comparable' -and -not (Test-Path (Out 'l4.png'))) ((PV $r 'GVL_Module.Out[1].t') | ConvertTo-Json -Compress)
 
@@ -418,6 +424,61 @@ Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 10; ad
 $r = Get-TcOnlineScreenshot -Path 'GVL_Module.Arr[1].n', 'GVL_Module.Out[1].t' -OutPath (Out 'l6.png')
 Check 'L6 one := path in view, the => path truncated -> success, the => path in pathsWithoutView, variablesInView false' ($r.success -and (PV $r 'GVL_Module.Arr[1].n').kind -eq 'pou-line' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-truncated' -and (@($r.data.pathsWithoutView) -join ',') -eq 'GVL_Module.Out[1].t' -and $r.data.variablesInView -eq $false) ($r.data.pathViews | ConvertTo-Json -Compress)
 Set-Monitoring $null
+
+# --- N #340 PR #355 Verify r8 ------------------------------------------------------------------
+function Set-Read([hashtable]$Values, [hashtable]$Types = @{}, [hashtable]$After = $null) {
+    $global:ReadN = 0; $global:RV = @{ v = $Values; t = $Types; a = $After }
+    $global:Cfg.read = { param($p)
+        $global:ReadN++
+        $src = if ($global:ReadN -gt 1 -and $null -ne $global:RV.a) { $global:RV.a } else { $global:RV.v }
+        $d = @($p | ForEach-Object { [PSCustomObject]@{ path = $_; value = $(if ($src.ContainsKey($_)) { $src[$_] } else { 7 }); type = $(if ($global:RV.t.ContainsKey($_)) { $global:RV.t[$_] } else { 'INT' }); reconnected = $false } })
+        if (@($p).Count -eq 1) { [PSCustomObject]@{ success = $true; data = $d[0] } } else { [PSCustomObject]@{ success = $true; data = $d } } }
+}
+$s30 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123'
+Reset-Cfg; Set-Read @{ 'GVL_Module.sName' = $s30; 'GVL_Module.bRun' = $true; 'GVL_Module.n5' = 12345 } @{ 'GVL_Module.sName' = 'STRING(80)'; 'GVL_Module.bRun' = 'BOOL'; 'GVL_Module.n5' = 'DINT' }
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.sName', 'GVL_Module.bRun', 'GVL_Module.n5' -OutPath (Out 'n1.png')
+Check 'N1 GVL table: a 30-character STRING -> declaration-value-cut (32 shown, column ~5); TRUE and 12345 still gvl-top-level' ($r.success -and (PV $r 'GVL_Module.sName').reason -match '^declaration-value-cut: the value is shown as 32 characters.*about 5; no implementation line writes it' -and (PV $r 'GVL_Module.bRun').kind -eq 'gvl-top-level' -and (PV $r 'GVL_Module.n5').kind -eq 'gvl-top-level' -and (@($r.data.pathsWithoutView) -join ',') -eq 'GVL_Module.sName') ($r.data.pathViews | ConvertTo-Json -Compress)
+
+Reset-Cfg; Set-Read @{ 'PRG_P.s' = $s30 } @{ 'PRG_P.s' = 'STRING(80)' }
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 80; adjusted = $true; value = 80; reason = $null })
+$r = Get-TcOnlineScreenshot -Path 'PRG_P.s' -OutPath (Out 'n2.png')
+$v = PV $r 'PRG_P.s'
+Check 'N2 first-level STRING too long for the declaration table, written on the right of => on line 1, length 80 known -> pou-output-line' ($r.success -and $v.kind -eq 'pou-output-line' -and $v.line -eq 1 -and $v.valueLength -eq 30 -and [System.IO.Path]::GetFileName($v.file) -eq 'PRG_P.TcPOU') ($v | ConvertTo-Json -Compress)
+
+Set-Monitoring $null
+$r = Get-TcOnlineScreenshot -Path 'PRG_P.s' -OutPath (Out 'n3.png')
+Check 'N3 same, TcAuto did not set the length -> declaration-value-cut; implementation: output-not-adjusted, ONLINE_VIEW_FAILED, no file' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'PRG_P.s').reason -match '^declaration-value-cut: .*; implementation: output-not-adjusted: PRG_P.TcPOU line 1' -and -not (Test-Path (Out 'n3.png'))) ((PV $r 'PRG_P.s') | ConvertTo-Json -Compress)
+
+Reset-Cfg; Set-Read @{ 'PRG_P.t' = $s30 } @{ 'PRG_P.t' = 'STRING(80)' }
+$r = Get-TcOnlineScreenshot -Path 'PRG_P.t' -OutPath (Out 'n4.png')
+Check 'N4 := line, 30 characters, length not set (editor default 10) -> line-value-cut' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'PRG_P.t').reason -match 'line-value-cut: PRG_P.TcPOU line 2 .*30 characters.*first 10') ((PV $r 'PRG_P.t') | ConvertTo-Json -Compress)
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 80; adjusted = $true; value = 80; reason = $null })
+$r = Get-TcOnlineScreenshot -Path 'PRG_P.t' -OutPath (Out 'n4b.png')
+Check 'N4 the same with 80 -> pou-line 2' ($r.success -and (PV $r 'PRG_P.t').kind -eq 'pou-line' -and (PV $r 'PRG_P.t').line -eq 2) ((PV $r 'PRG_P.t') | ConvertTo-Json -Compress)
+
+Reset-Cfg; Set-Read @{ 'PRG_P.aS[1]' = 'abc' } @{ 'PRG_P.aS[1]' = 'STRING(300)' }
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 255; adjusted = $true; value = 255; reason = $null })
+$r = Get-TcOnlineScreenshot -Path 'PRG_P.aS[1]' -OutPath (Out 'n5.png')
+Check 'N5 length 255: two STRING boxes of ~2075 px push the box right of => past a 2578 px window -> output-off-screen, no file' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'PRG_P.aS[1]').reason -match '^output-off-screen: PRG_P.TcPOU line 3 .*x 4\d{3}, the window shows up to 2518' -and -not (Test-Path (Out 'n5.png'))) ((PV $r 'PRG_P.aS[1]') | ConvertTo-Json -Compress)
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 80; adjusted = $true; value = 80; reason = $null })
+$r = Get-TcOnlineScreenshot -Path 'PRG_P.aS[1]' -OutPath (Out 'n5b.png')
+Check 'N5 the same at 80 -> pou-output-line 3' ($r.success -and (PV $r 'PRG_P.aS[1]').kind -eq 'pou-output-line' -and (PV $r 'PRG_P.aS[1]').line -eq 3) ((PV $r 'PRG_P.aS[1]') | ConvertTo-Json -Compress)
+$e = & $mod { Measure-TcInlineBoxRightEdge -Prefix '_Probe(sOut => aS[1]' -MonitoringLength 80 }
+$e2 = & $mod { Measure-TcInlineBoxRightEdge -Prefix "`tIF bRun THEN fb(x => T#1s" -MonitoringLength 10 }
+Check 'N6 estimate: _Probe(sOut => aS[1] at 80 = 127 + 8.8 x 20 + 2 x 658 = 1619; a tab is 4 columns, IF / THEN / a call / T#1s get no box' ($e -eq 1619 -and $e2 -eq [Math]::Ceiling(127 + 8.8 * 29 + 2 * 91)) "e=$e e2=$e2"
+
+Reset-Cfg; Set-Read @{ 'GVL_Module.sName' = 'ab' } @{ 'GVL_Module.sName' = 'STRING(80)' } @{ 'GVL_Module.sName' = $s30 }
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.sName' -OutPath (Out 'n7.png')
+Check 'N7 short before the shot (4 shown), 30 characters after it -> declaration-value-cut after the shot, ONLINE_VIEW_FAILED, image removed' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.sName').reason -match '^declaration-value-cut: the value read after the shot' -and -not (Test-Path (Out 'n7.png'))) ((PV $r 'GVL_Module.sName') | ConvertTo-Json -Compress)
+Set-Monitoring $null
+
+Reset-Cfg; $global:Cfg.read = { param($p) [PSCustomObject]@{ success = $false; error = [PSCustomObject]@{ code = 'NOT_CONNECTED'; message = 'not connected'; hint = 'h' } } }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a' -OutPath (Out 'n8.png')
+Check 'N8 no ADS connection -> NOT_CONNECTED with the ConnectAds hint (was SYMBOL_NOT_FOUND), nothing opened' ($r.error.code -eq 'NOT_CONNECTED' -and [string]$r.error.hint -match 'Connect-TcAds' -and @($r.data.failed).Count -eq 1 -and -not ($global:Calls -match '^(open|capture)')) ($r | ConvertTo-Json -Compress -Depth 4)
+Reset-Cfg; $global:Cfg.read = { param($p) [PSCustomObject]@{ success = $false; data = @(
+    [PSCustomObject]@{ path = 'MAIN.a'; error = 'nc'; code = 'NOT_CONNECTED' }, [PSCustomObject]@{ path = 'MAIN.nope'; error = 'no'; code = 'SYMBOL_NOT_FOUND' }) } }
+$r = Get-TcOnlineScreenshot -Path 'MAIN.a', 'MAIN.nope' -OutPath (Out 'n8b.png')
+Check 'N8 mixed NOT_CONNECTED / SYMBOL_NOT_FOUND -> SYMBOL_NOT_FOUND, both in data.failed' ($r.error.code -eq 'SYMBOL_NOT_FOUND' -and @($r.data.failed).Count -eq 2) ($r | ConvertTo-Json -Compress -Depth 4)
 
 $t = { param($e) & $mod { param($x) ConvertTo-TcInlineValueText -Entry $x } $e }
 Check 'L7 inline text: BOOL -> TRUE, DINT -> invariant digits, STRING as is, enum / LREAL / error -> not comparable' (

@@ -18,9 +18,10 @@
 # the real file is never touched (no adjustment, reason options-file-unavailable).
 
 $script:TcMonitoringOptKey = '{E364D5B6-081C-495e-B183-7B798ACF5144}'
-# 255: the longest STRING the IEC string functions handle (CONCAT / LEFT / ... work on STRING(255)); STRING without a
-# length is STRING(80). The inline field is as wide as the value shown, so short values do not get wider.
-$script:TcMonitoringStringLengthTarget = 255
+# 80 = STRING without a length. Not 255: a STRING inline box is MonitoringStringLength characters wide whatever the value
+# (PR #355 Verify r8 2026-12-11: at 255 a 30-character value sat in a 2070 px box, and the box on the right of => was pushed
+# past the right edge of a 2578 px window). At 80 a line fb(sOut => x) ends at about x 1620 (estimate, to be measured).
+$script:TcMonitoringStringLengthTarget = 80
 $script:TcMonitoringStringLengthDefault = 10
 $script:TcMonitoringIdeProcessNames = @('TcXaeShell', 'TcXaeShell64', 'devenv')
 # What applies to the IDE this module is connected to: $null, or

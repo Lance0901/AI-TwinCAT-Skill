@@ -183,8 +183,8 @@ function Connect-TcIde {
         data.launchSec    seconds from starting a new IDE until its DTE answered (only when selectedBy = 'launched')
         data.monitoringStringLength  #340: { adjusted, value, previousValue, effectiveLength, optionsFile, originalSha256,
                           backupFile, reason }. Before it launches an IDE while no other TcXaeShell / devenv runs, the
-                          PLC options file gets MonitoringStringLength 255 (inline values on the right of => then show
-                          whole in CaptureOnlineView); Disconnect-TcIde -Quit restores the original. An attached IDE is
+                          PLC options file gets MonitoringStringLength 80 (inline values on the right of => then show up
+                          to 80 characters in CaptureOnlineView); Disconnect-TcIde -Quit restores the original. An attached IDE is
                           never changed (adjusted false, not-launched-by-tcauto). docs/troubleshooting.md "MonitoringStringLength".
         data.monitoringOptRecovery   #340: a change left by an IDE that no longer runs, restored (or not) at the start of this call
         data.ownedBySession  this session (or an earlier module instance / bridge, launched-ides.json) launched the IDE

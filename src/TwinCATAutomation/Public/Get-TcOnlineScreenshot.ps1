@@ -13,7 +13,8 @@ function Get-TcOnlineScreenshot {
           2. modal dialog open / scan unfinished              IDE_MODAL_DIALOG / MODAL_SCAN_INCOMPLETE
           3. PLC project unknown / ambiguous                  PLC_PROJECT_NOT_FOUND / PLC_PROJECT_AMBIGUOUS
           4. PLC not logged in (or login state unreadable)    PLC_NOT_LOGGED_IN (data.loggedIn false | null). Never logs in.
-          5. a variable is not readable                       SYMBOL_NOT_FOUND (data.failed[] path / code; nothing opened, no image)
+          5. a variable is not readable                       SYMBOL_NOT_FOUND (data.failed[] path / code; nothing opened, no image);
+                                                              every failure NOT_CONNECTED (no ConnectAds) -> NOT_CONNECTED
           6. the view could not be opened                     ONLINE_VIEW_FAILED
           7. no window / the capture failed or is blank       SCREENSHOT_FAILED (no file is left behind)
              #340: the IDE main window is resolved once per call (DTE.MainWindow.HWnd, the window remembered at
@@ -35,10 +36,16 @@ function Get-TcOnlineScreenshot {
         Which view shows a value (#340, data.pathViews[] { path, file, kind, line, inView, reason }):
           - a value that is a structure / FB / array never shows (collapsed row, no inline value): not-a-scalar
           - a first-level variable of a GVL / POU (GVL_Module.bRun, MAIN.nCount): the declaration table of that file
-            (kind gvl-top-level | pou-declaration)
+            (kind gvl-top-level | pou-declaration, valueLength) only when the shown text (a STRING with its quotes) has
+            at most 5 characters before and after the shot: the Value column of a default layout is about 58 px wide and
+            shows 'ABCD... (PR #355 Verify r8 2026-12-11, 100 % scaling; a column the user widened is not known).
+            Longer, or REAL / LREAL / enumeration: declaration-value-cut, then the := / => lines below are searched
+            (relative path in the POU itself).
           - anything deeper (GVL_Module.Arr[1].n, MAIN.fb.x): the GVL table shows it collapsed, so only a POU
             implementation line that writes the exact expression counts (kind pou-line): case-insensitive, a fixed
-            index literally ([1] = [1], [i] never), not in a comment, with :=. First the POU named by the first
+            index literally ([1] = [1], [i] never), not in a comment, with :=, the value not longer than
+            MonitoringStringLength (unknown: the editor default 10; else line-value-cut) and its box inside the window
+            (else line-off-screen, estimate below). First the POU named by the first
             segment (path relative to it), then every other .TcPOU below the .plcproj folder (sorted). The line must be
             within the lines a freshly opened editor shows: floor((window height - 461) / 19), data.visibleImplementationLines
             (measured 2026-12-11 TcXaeShell 4026.22, 2578 x 1038 window: line 1 at y 408, 53 px below the last line,
@@ -49,7 +56,12 @@ function Get-TcOnlineScreenshot {
             length for the connected IDE (Connect-TcIde launched it and raised it, data.monitoringStringLength) and the
             value read before and after the shot is the same and not longer. Else output-not-adjusted /
             output-truncated / output-not-comparable (REAL / LREAL, enumeration) / output-changed-across-shot /
-            output-line-not-visible. No pixels are read for this.
+            output-off-screen / output-line-not-visible. No pixels are read for this.
+          - horizontal estimate (PR #355 Verify r8 2026-12-11, 100 % scaling; to be measured again at 80): a STRING
+            inline box is MonitoringStringLength characters wide whatever the value (8.1 px x N + 10), code is 8.8 px
+            per character from x 127. Right edge of the box = 127 + 8.8 x characters up to the end of the expression +
+            one STRING box per variable before it (a call target, keyword or typed literal gets none); past window
+            width - 60 -> line-off-screen / output-off-screen. At 80, fb(sOut => x) ends near x 1620.
           Else reason line-not-visible / not-written-in-a-pou / no-source-file.
         Paths without a view are in data.pathsWithoutView[]; no path with a view -> ONLINE_VIEW_FAILED (data.pathViews)
         and no file is left. variablesInView = every path is in an image. View = Pou looks only at -PouFile.
@@ -198,6 +210,12 @@ function Get-TcOnlineScreenshot {
         }
         if ($failed.Count -gt 0) {
             $list = ($failed | ForEach-Object { "$($_.path) ($($_.code))" }) -join ', '
+            # #340 (PR #355 Verify r8; the same since #333): no ADS connection is not a missing symbol
+            if (@($failed | Where-Object { $_.code -ne 'NOT_CONNECTED' }).Count -eq 0) {
+                return New-TcResult -Success $false -ErrorCode 'NOT_CONNECTED' -Hint (Get-TcErrorHint -Code 'NOT_CONNECTED') `
+                    -ErrorMessage "No screenshot: no ADS connection to read the $($Path.Count) variable(s) ($list); nothing was opened." `
+                    -Data ([PSCustomObject]@{ failed = $failed })
+            }
             return New-TcResult -Success $false -ErrorCode 'SYMBOL_NOT_FOUND' -Hint (Get-TcErrorHint -Code 'SYMBOL_NOT_FOUND') `
                 -ErrorMessage "No screenshot: $($failed.Count) of $($Path.Count) variables could not be read: $list." `
                 -Data ([PSCustomObject]@{ failed = $failed })
@@ -221,11 +239,17 @@ function Get-TcOnlineScreenshot {
         # #340: a value on the right of => is in the picture only when the editor shows it whole: TcAuto knows the
         # MonitoringStringLength of this IDE (it raised it when it launched the IDE, Connect-TcIde) and the value is not longer
         $monitoring = Get-TcMonitoringEffectiveLength
-        $outputText = @{}
-        foreach ($e in $preEntries) { if ($null -ne $e) { $outputText[[string]$e.path] = ConvertTo-TcInlineValueText -Entry $e } }
+        $outputText = @{}; $quotedText = @{}
+        foreach ($e in $preEntries) {
+            if ($null -eq $e) { continue }
+            $outputText[[string]$e.path] = ConvertTo-TcInlineValueText -Entry $e
+            if ($e.value -is [string] -and [string]$e.type -match '^\s*W?STRING') { $quotedText[[string]$e.path] = $true }
+        }
+        # #340: the declaration table counts only short values, inline values only when whole and inside the window
         $pathViews = @(Resolve-TcOnlineEvidence -PlcProjectFile $plcEntry.projectFile -Path $Path -Scalar $scalar -VisibleLines $visibleLines `
-                -PouFile $(if ($View -eq 'Pou') { $PouFile } else { $null }) -OutputText $outputText `
-                -MonitoringLength $(if ($monitoring.known) { [int]$monitoring.effectiveLength } else { 0 }) -MonitoringReason ([string]$monitoring.reason))
+                -PouFile $(if ($View -eq 'Pou') { $PouFile } else { $null }) -OutputText $outputText -QuotedText $quotedText `
+                -MonitoringLength $(if ($monitoring.known) { [int]$monitoring.effectiveLength } else { 0 }) -MonitoringReason ([string]$monitoring.reason) `
+                -WindowWidth ([int]$window.width))
         $pathsWithoutView = @($pathViews | Where-Object { -not $_.inView } | ForEach-Object { $_.path })
         $captures = @()
         $watchImage = $null
@@ -339,10 +363,29 @@ function Get-TcOnlineScreenshot {
         # #340: a value on the right of => counts only when it is the same before and after the shot and still not longer than
         # MonitoringStringLength (the picture taken in between then shows exactly the value read)
         $postByPath = @{}; foreach ($e in $postEntries) { if ($null -ne $e) { $postByPath[[string]$e.path] = $e } }
+        # #340 PR #355 Verify r8: also a declaration-table / := value must still be short enough after the shot
+        $lineLimit = if ($monitoring.known) { [int]$monitoring.effectiveLength } else { [int]$script:TcMonitoringStringLengthEditorDefault }
         foreach ($pv in $pathViews) {
-            if ($pv.kind -ne 'pou-output-line' -or -not $pv.inView) { continue }
-            $vo = @($values | Where-Object { $_.path -eq $pv.path }) | Select-Object -First 1
+            if (-not $pv.inView) { continue }
             $postText = if ($postByPath.ContainsKey($pv.path)) { ConvertTo-TcInlineValueText -Entry $postByPath[$pv.path] } else { $null }
+            if ($pv.kind -in 'pou-declaration', 'gvl-top-level') {
+                if ($null -eq $postText) { continue }
+                $postShown = if ($postByPath[$pv.path].value -is [string] -and [string]$postByPath[$pv.path].type -match '^\s*W?STRING') { "'$postText'" } else { [string]$postText }
+                if ($postShown.Length -gt $script:TcDeclarationValueMaxChars) {
+                    $pv.inView = $false; $pv.reason = "declaration-value-cut: the value read after the shot is shown as $($postShown.Length) characters, the $($pv.kind) Value column of $([System.IO.Path]::GetFileName($pv.file)) shows about $($script:TcDeclarationValueMaxChars)"
+                    if ($pathsWithoutView -notcontains $pv.path) { $pathsWithoutView += $pv.path }
+                }
+                continue
+            }
+            if ($pv.kind -eq 'pou-line') {
+                if ($null -ne $postText -and ([string]$postText).Length -gt $lineLimit) {
+                    $pv.inView = $false; $pv.reason = "line-value-cut: the value read after the shot has $(([string]$postText).Length) characters, the editor shows the first $lineLimit (MonitoringStringLength)"
+                    if ($pathsWithoutView -notcontains $pv.path) { $pathsWithoutView += $pv.path }
+                }
+                continue
+            }
+            if ($pv.kind -ne 'pou-output-line') { continue }
+            $vo = @($values | Where-Object { $_.path -eq $pv.path }) | Select-Object -First 1
             $why = $null
             if ($null -eq $vo -or -not $vo.unchangedAcrossShot) { $why = "output-changed-across-shot: the value read before and after the shot differs, so the inline value on the right of => in $([System.IO.Path]::GetFileName($pv.file)) line $($pv.line) cannot be matched to it" }
             elseif ($null -eq $postText -or ([string]$postText).Length -gt [int]$monitoring.effectiveLength) { $why = "output-truncated: the value read after the shot has $(([string]$postText).Length) characters, the editor shows the first $($monitoring.effectiveLength) (MonitoringStringLength)" }

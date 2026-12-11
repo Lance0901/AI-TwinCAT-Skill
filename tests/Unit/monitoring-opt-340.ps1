@@ -1,7 +1,7 @@
 # Unit: #340 MonitoringStringLength of the PLC text editor (Private/MonitoringOpt.ps1, Connect-TcIde / Disconnect-TcIde).
 # No IDE / runtime needed; the options file is a temporary copy (TCAUTO_PLC_OPTIONS_FILE), the real
 # %LOCALAPPDATA%\Beckhoff\TwinCAT\PlcEngineering\Options\TwinCAT PLC ControlUser.opt is never read or written.
-#   M1  empty Values of {E364D5B6-...}: entry MonitoringStringLength = 255 added, other keys kept, backup + record written
+#   M1  empty Values of {E364D5B6-...}: entry MonitoringStringLength = 80 added, other keys kept, backup + record written
 #   M2  an existing MonitoringStringLength 40 is changed in place (one entry)
 #   M3  already 300 -> not adjusted (already-large-enough), effectiveLength 300, file unchanged, no record
 #   M4  another TcXaeShell / devenv runs -> not adjusted (other-ide-running), file unchanged, no record
@@ -105,9 +105,9 @@ try {
     $p = & $mod { Invoke-TcMonitoringOptPatch }
     $rec = & $mod { Read-TcMonitoringOptRecord }
     $xml = [System.IO.File]::ReadAllText($opt)
-    Check 'M1 empty Values -> adjusted to 255, previousValue null, originalSha256 of the file before' ($p.adjusted -and $p.value -eq 255 -and $null -eq $p.previousValue -and $p.effectiveLength -eq 255 -and $p.originalSha256 -eq $before -and (Read-Len) -eq 255) (J $p)
+    Check 'M1 empty Values -> adjusted to 80, previousValue null, originalSha256 of the file before' ($p.adjusted -and $p.value -eq 80 -and $null -eq $p.previousValue -and $p.effectiveLength -eq 80 -and $p.originalSha256 -eq $before -and (Read-Len) -eq 80) (J $p)
     Check 'M1 other key kept, exactly one MonitoringStringLength, BOM kept' (([regex]::Matches($xml, 'MonitoringStringLength')).Count -eq 1 -and $xml -match 'DisconnectInactivityDurationOverride' -and ([System.IO.File]::ReadAllBytes($opt))[0] -eq 0xEF) ''
-    Check 'M1 backup = original bytes, record names this process and the hashes' ((Sha (Backup-File)) -eq $before -and $rec.originalSha256 -eq $before -and $rec.patchedSha256 -eq (Sha $opt) -and [int]$rec.ownerProcessId -eq $PID -and [int]$rec.ideProcessId -eq 0 -and [int]$rec.value -eq 255) (J $rec)
+    Check 'M1 backup = original bytes, record names this process and the hashes' ((Sha (Backup-File)) -eq $before -and $rec.originalSha256 -eq $before -and $rec.patchedSha256 -eq (Sha $opt) -and [int]$rec.ownerProcessId -eq $PID -and [int]$rec.ideProcessId -eq 0 -and [int]$rec.value -eq 80) (J $rec)
     & $mod { Set-TcMonitoringOptIde -ProcessId 4242 -StartTime ([DateTime]'2026-12-11T10:00:00') }
     $rec = & $mod { Read-TcMonitoringOptRecord }
     Check 'M1 Set-TcMonitoringOptIde binds the record to the launched IDE pid' ([int]$rec.ideProcessId -eq 4242 -and -not [string]::IsNullOrEmpty([string]$rec.ideStartTime)) (J $rec)
@@ -117,7 +117,7 @@ try {
     Write-Opt (New-OptText '<Entry><Key><Single Type="string">MonitoringStringLength</Single></Key><Value><Single Type="int">40</Single></Value></Entry><Entry><Key><Single Type="string">MonitoringFloatPrecision</Single></Key><Value><Single Type="int">5</Single></Value></Entry>'); Clear-State
     $p = & $mod { Invoke-TcMonitoringOptPatch }
     $xml = [System.IO.File]::ReadAllText($opt)
-    Check 'M2 existing 40 -> changed in place to 255 (one entry), MonitoringFloatPrecision kept' ($p.adjusted -and $p.previousValue -eq 40 -and (Read-Len) -eq 255 -and ([regex]::Matches($xml, 'MonitoringStringLength')).Count -eq 1 -and $xml -match 'MonitoringFloatPrecision</Single></Key><Value><Single Type="int">5<') (J $p)
+    Check 'M2 existing 40 -> changed in place to 80 (one entry), MonitoringFloatPrecision kept' ($p.adjusted -and $p.previousValue -eq 40 -and (Read-Len) -eq 80 -and ([regex]::Matches($xml, 'MonitoringStringLength')).Count -eq 1 -and $xml -match 'MonitoringFloatPrecision</Single></Key><Value><Single Type="int">5<') (J $p)
     $null = & $mod { Restore-TcMonitoringOpt }
 
     Write-Opt (New-OptText '<Entry><Key><Single Type="string">MonitoringStringLength</Single></Key><Value><Single Type="int">300</Single></Value></Entry>'); Clear-State
@@ -152,14 +152,14 @@ try {
     # --- R restore -------------------------------------------------------------------------------
     Write-Opt (New-OptText ''); Clear-State; $before = Sha $opt
     $null = & $mod { Invoke-TcMonitoringOptPatch }
-    Write-Opt ((New-OptText '<Entry><Key><Single Type="string">MonitoringStringLength</Single></Key><Value><Single Type="int">255</Single></Value></Entry>') + "`r`n")   # the IDE wrote the file on exit
+    Write-Opt ((New-OptText '<Entry><Key><Single Type="string">MonitoringStringLength</Single></Key><Value><Single Type="int">80</Single></Value></Entry>') + "`r`n")   # the IDE wrote the file on exit
     $res = & $mod { Restore-TcMonitoringOpt }
     Check 'R1 after the IDE rewrote the file: original back, SHA256 matches, before-restore hash reported, record + backup removed' ($res.restored -and $res.sha256Match -and $res.restoredSha256 -eq $before -and (Sha $opt) -eq $before -and $res.sha256BeforeRestore -ne $before -and -not (Test-Path (Record-File)) -and -not (Test-Path (Backup-File))) (J $res)
 
     $null = & $mod { Invoke-TcMonitoringOptPatch }
     [System.IO.File]::WriteAllBytes((Backup-File), [byte[]](1, 2, 3))
     $res = & $mod { Restore-TcMonitoringOpt } 3>$null
-    Check 'R2 damaged backup -> restored false, error names the backup, record kept, options file not overwritten' ((-not $res.restored) -and $res.error -match 'does not have the SHA256' -and (Test-Path (Record-File)) -and (Read-Len) -eq 255) (J $res)
+    Check 'R2 damaged backup -> restored false, error names the backup, record kept, options file not overwritten' ((-not $res.restored) -and $res.error -match 'does not have the SHA256' -and (Test-Path (Record-File)) -and (Read-Len) -eq 80) (J $res)
     [System.IO.File]::WriteAllBytes((Backup-File), $origBytes)
     Write-Opt (New-OptText ''); $res = & $mod { Restore-TcMonitoringOpt }
     Clear-State
@@ -170,7 +170,7 @@ try {
     & $mod { Set-TcMonitoringOptIde -ProcessId 4242 -StartTime $null }
     $global:M.running = @{ '4242' = $true }
     $s = & $mod { Resume-TcMonitoringOptResidual }
-    Check 'S1 the IDE of the record still runs -> pending, nothing restored' ($s.action -eq 'pending' -and $s.ideProcessId -eq 4242 -and (Read-Len) -eq 255 -and (Test-Path (Record-File))) (J $s)
+    Check 'S1 the IDE of the record still runs -> pending, nothing restored' ($s.action -eq 'pending' -and $s.ideProcessId -eq 4242 -and (Read-Len) -eq 80 -and (Test-Path (Record-File))) (J $s)
     $global:M.running = @{ '4242' = $false }
     $s = & $mod { Resume-TcMonitoringOptResidual }
     Check 'S1 the IDE no longer runs (killed / closed with its last client) -> restored, SHA256 matches' ($s.action -eq 'restored' -and $s.restore.sha256Match -and (Sha $opt) -eq $before -and -not (Test-Path (Record-File))) (J $s)
@@ -215,12 +215,12 @@ try {
         Set-OwnedIde
         $r = Disconnect-TcIde -Quit 3>$null
         $mr = $r.data.monitoringOptRestore
-        Check 'D2 the IDE still runs after the wait -> not restored, pending, message says NOT restored, record kept' ($r.success -and (-not $mr.restored) -and $mr.pending -and [string]$r.data.message -match 'MonitoringStringLength NOT restored' -and (Test-Path (Record-File)) -and (Read-Len) -eq 255) (J $r.data)
+        Check 'D2 the IDE still runs after the wait -> not restored, pending, message says NOT restored, record kept' ($r.success -and (-not $mr.restored) -and $mr.pending -and [string]$r.data.message -match 'MonitoringStringLength NOT restored' -and (Test-Path (Record-File)) -and (Read-Len) -eq 80) (J $r.data)
 
         Set-OwnedIde
         $r = Disconnect-TcIde
         $mr = $r.data.monitoringOptRestore
-        Check 'D3 without -Quit -> nothing restored, data.monitoringOptRestore.pending, value 255' ($r.success -and $mr.pending -and [int]$mr.value -eq 255 -and (Read-Len) -eq 255) (J $r.data)
+        Check 'D3 without -Quit -> nothing restored, data.monitoringOptRestore.pending, value 80' ($r.success -and $mr.pending -and [int]$mr.value -eq 80 -and (Read-Len) -eq 80) (J $r.data)
         $global:M.running = @{ '4242' = $false }
         $null = & $mod { Resume-TcMonitoringOptResidual }
         Check 'D3 the next Connect-TcIde check after that IDE exited restores it' ((Sha $opt) -eq $before) ''
