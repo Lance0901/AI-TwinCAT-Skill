@@ -25,6 +25,8 @@
 #      connection is NOT_CONNECTED, not SYMBOL_NOT_FOUND
 #   P  #340 PR #355 Verify r10: a formal parameter name of a call (_P(s => s), fb(sIn := sIn)) is not the variable;
 #      fallbackFrom records the declaration-value-cut when a line is used instead; VALUE_NOT_IN_VIEW has its own hint
+#   Q  #340 PR #355 Verify r11: declaration table limits (STRING 7 shown characters with the quotes, anything else 6),
+#      before and after the shot; estimatedValueRightPx on line entries
 #   powershell.exe -NoProfile -File tests/Unit/online-screenshot-333.ps1
 # Exit code = number of failed checks.
 $ErrorActionPreference = 'Stop'
@@ -440,7 +442,7 @@ function Set-Read([hashtable]$Values, [hashtable]$Types = @{}, [hashtable]$After
 $s30 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123'
 Reset-Cfg; Set-Read @{ 'GVL_Module.sName' = $s30; 'GVL_Module.bRun' = $true; 'GVL_Module.n5' = 12345 } @{ 'GVL_Module.sName' = 'STRING(80)'; 'GVL_Module.bRun' = 'BOOL'; 'GVL_Module.n5' = 'DINT' }
 $r = Get-TcOnlineScreenshot -Path 'GVL_Module.sName', 'GVL_Module.bRun', 'GVL_Module.n5' -OutPath (Out 'n1.png')
-Check 'N1 GVL table: a 30-character STRING -> declaration-value-cut (32 shown, column ~5); TRUE and 12345 still gvl-top-level' ($r.success -and (PV $r 'GVL_Module.sName').reason -match '^declaration-value-cut: the value is shown as 32 characters.*about 5; no implementation line writes it' -and (PV $r 'GVL_Module.bRun').kind -eq 'gvl-top-level' -and (PV $r 'GVL_Module.n5').kind -eq 'gvl-top-level' -and (@($r.data.pathsWithoutView) -join ',') -eq 'GVL_Module.sName') ($r.data.pathViews | ConvertTo-Json -Compress)
+Check 'N1 GVL table: a 30-character STRING -> declaration-value-cut (32 shown, 7 with the quotes); TRUE and 12345 still gvl-top-level' ($r.success -and (PV $r 'GVL_Module.sName').reason -match '^declaration-value-cut: the value is shown as 32 characters.*shows 7 with the quotes; no implementation line writes it' -and (PV $r 'GVL_Module.bRun').kind -eq 'gvl-top-level' -and (PV $r 'GVL_Module.n5').kind -eq 'gvl-top-level' -and (@($r.data.pathsWithoutView) -join ',') -eq 'GVL_Module.sName') ($r.data.pathViews | ConvertTo-Json -Compress)
 
 Reset-Cfg; Set-Read @{ 'PRG_P.s' = $s30 } @{ 'PRG_P.s' = 'STRING(80)' }
 Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 80; adjusted = $true; value = 80; reason = $null })
@@ -505,6 +507,23 @@ Check 'P3 a short value in the declaration table has no fallbackFrom' ($r.succes
 Reset-Cfg; Set-Read @{ 'PRG_P.aS[1]' = ('x' * 90) } @{ 'PRG_P.aS[1]' = 'STRING(300)' }
 $r = Get-TcOnlineScreenshot -Path 'PRG_P.aS[1]' -OutPath (Out 'p4.png')
 Check 'P4 output-truncated -> VALUE_NOT_IN_VIEW, the hint names the pathViews reasons, not DTE' ($r.error.code -eq 'VALUE_NOT_IN_VIEW' -and [string]$r.error.hint -match 'output-truncated' -and [string]$r.error.hint -notmatch 'DTE' -and (PV $r 'PRG_P.aS[1]').reason -match '^output-truncated') ($r.error | ConvertTo-Json -Compress)
+Set-Monitoring $null
+
+# --- Q #340 PR #355 Verify r11 ----------------------------------------------------------------
+Reset-Cfg; Set-Read @{ 'GVL_Module.sD' = 'ABCDE'; 'GVL_Module.sE' = 'ABCDEF'; 'GVL_Module.n6' = 123456; 'GVL_Module.n7' = 1234567; 'GVL_Module.nNeg' = -12345 } @{ 'GVL_Module.sD' = 'STRING(20)'; 'GVL_Module.sE' = 'STRING(20)'; 'GVL_Module.n6' = 'DINT'; 'GVL_Module.n7' = 'DINT'; 'GVL_Module.nNeg' = 'DINT' }
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.sD', 'GVL_Module.sE', 'GVL_Module.n6', 'GVL_Module.n7', 'GVL_Module.nNeg' -OutPath (Out 'q1.png')
+Check 'Q1 declaration table: ''ABCDE'' (7 shown) and 123456 / -12345 (6) are whole; ''ABCDEF'' (8) and 1234567 (7) are declaration-value-cut' ($r.success -and (PV $r 'GVL_Module.sD').kind -eq 'gvl-top-level' -and (PV $r 'GVL_Module.sD').valueLength -eq 7 -and (PV $r 'GVL_Module.n6').kind -eq 'gvl-top-level' -and (PV $r 'GVL_Module.nNeg').kind -eq 'gvl-top-level' -and (PV $r 'GVL_Module.sE').reason -match '^declaration-value-cut: the value is shown as 8 characters.*shows 7 with the quotes' -and (PV $r 'GVL_Module.n7').reason -match '^declaration-value-cut: the value is shown as 7 characters.*shows 6;' -and (@($r.data.pathsWithoutView) -join ',') -eq 'GVL_Module.sE,GVL_Module.n7') ($r.data.pathViews | ConvertTo-Json -Compress)
+
+Reset-Cfg; Set-Read @{ 'GVL_Module.sD' = 'ABCDE'; 'GVL_Module.n6' = 123456 } @{ 'GVL_Module.sD' = 'STRING(20)'; 'GVL_Module.n6' = 'DINT' } @{ 'GVL_Module.sD' = 'ABCDEF'; 'GVL_Module.n6' = 1234567 }
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.sD', 'GVL_Module.n6' -OutPath (Out 'q2.png')
+Check 'Q2 after the shot one character more (''ABCDEF'', 1234567) -> declaration-value-cut after the shot, VALUE_NOT_IN_VIEW' ($r.error.code -eq 'VALUE_NOT_IN_VIEW' -and (PV $r 'GVL_Module.sD').reason -match '^declaration-value-cut: the value read after the shot is shown as 8 characters.*shows 7' -and (PV $r 'GVL_Module.n6').reason -match '^declaration-value-cut: the value read after the shot is shown as 7 characters.*shows 6' -and -not (Test-Path (Out 'q2.png'))) ($r.data.pathViews | ConvertTo-Json -Compress)
+
+Reset-Cfg; Set-Read @{ 'PRG_P.aS[1]' = 'abc'; 'PRG_P.t' = $s30 } @{ 'PRG_P.aS[1]' = 'STRING(300)'; 'PRG_P.t' = 'STRING(80)' }
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 80; adjusted = $true; value = 80; reason = $null })
+$r = Get-TcOnlineScreenshot -Path 'PRG_P.aS[1]', 'PRG_P.t' -OutPath (Out 'q3.png')
+$eOut = & $mod { Measure-TcInlineBoxRightEdge -Prefix '_P(sOut => aS[1]' -MonitoringLength 80 }
+$eLine = & $mod { Measure-TcInlineBoxRightEdge -Prefix 't' -MonitoringLength 80 }
+Check 'Q3 estimatedValueRightPx on a pou-output-line and a pou-line entry = Measure-TcInlineBoxRightEdge of that line' ($r.success -and (PV $r 'PRG_P.aS[1]').estimatedValueRightPx -eq $eOut -and (PV $r 'PRG_P.t').estimatedValueRightPx -eq $eLine -and $eOut -gt 0) ("eOut=$eOut eLine=$eLine " + (($r.data.pathViews | ForEach-Object { "$($_.path)=$($_.estimatedValueRightPx)" }) -join ' '))
 Set-Monitoring $null
 
 $t = { param($e) & $mod { param($x) ConvertTo-TcInlineValueText -Entry $x } $e }

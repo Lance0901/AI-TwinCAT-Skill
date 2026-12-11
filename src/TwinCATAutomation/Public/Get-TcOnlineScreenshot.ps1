@@ -37,9 +37,10 @@ function Get-TcOnlineScreenshot {
         Which view shows a value (#340, data.pathViews[] { path, file, kind, line, inView, reason }):
           - a value that is a structure / FB / array never shows (collapsed row, no inline value): not-a-scalar
           - a first-level variable of a GVL / POU (GVL_Module.bRun, MAIN.nCount): the declaration table of that file
-            (kind gvl-top-level | pou-declaration, valueLength) only when the shown text (a STRING with its quotes) has
-            at most 5 characters before and after the shot: the Value column of a default layout is about 58 px wide and
-            shows 'ABCD... (PR #355 Verify r8 2026-12-11, 100 % scaling; a column the user widened is not known).
+            (kind gvl-top-level | pou-declaration, valueLength) only when the shown text has at most 7 characters for a
+            STRING (quotes included: 'ABCDE' whole, 'ABCDEF' cut) or 6 for anything else (123456 whole, 1234567 cut)
+            before and after the shot: the Value column of a default layout is about 58 px wide (PR #355 Verify r11
+            2026-12-11, 100 % scaling; counted, the font is proportional; a column the user widened is not known).
             Longer, or REAL / LREAL / enumeration: declaration-value-cut, then the := / => lines below are searched
             (relative path in the POU itself); a line found then carries fallbackFrom = that reason.
           - anything deeper (GVL_Module.Arr[1].n, MAIN.fb.x): the GVL table shows it collapsed, so only a POU
@@ -64,7 +65,8 @@ function Get-TcOnlineScreenshot {
             2070 px at 255), code is 9.0 px per character from x 524 (Solution Explorer docked on the left). Right edge
             of the box = 524 + 9.0 x characters up to the end of the expression + one STRING box per variable before
             it (a call target, keyword or typed literal gets none); past window width - 60 -> line-off-screen /
-            output-off-screen. r10 line 1 _Probe(sShort => sShort at 80: estimate 2078, measured 2075.
+            output-off-screen. r10 line 1 _Probe(sShort => sShort at 80: estimate 2078, measured 2075. A line entry
+            carries estimatedValueRightPx (that estimate), to compare with the picture.
           Else reason line-not-visible / not-written-in-a-pou / no-source-file.
         Paths without a view are in data.pathsWithoutView[]; no path with a view -> VALUE_NOT_IN_VIEW (data.pathViews)
         and no file is left. variablesInView = every path is in an image. View = Pou looks only at -PouFile.
@@ -374,8 +376,9 @@ function Get-TcOnlineScreenshot {
             if ($pv.kind -in 'pou-declaration', 'gvl-top-level') {
                 if ($null -eq $postText) { continue }
                 $postShown = if ($postByPath[$pv.path].value -is [string] -and [string]$postByPath[$pv.path].type -match '^\s*W?STRING') { "'$postText'" } else { [string]$postText }
-                if ($postShown.Length -gt $script:TcDeclarationValueMaxChars) {
-                    $pv.inView = $false; $pv.reason = "declaration-value-cut: the value read after the shot is shown as $($postShown.Length) characters, the $($pv.kind) Value column of $([System.IO.Path]::GetFileName($pv.file)) shows about $($script:TcDeclarationValueMaxChars)"
+                $postMax = if ($postShown.StartsWith("'")) { $script:TcDeclarationStringMaxChars } else { $script:TcDeclarationNumberMaxChars }
+                if ($postShown.Length -gt $postMax) {
+                    $pv.inView = $false; $pv.reason = "declaration-value-cut: the value read after the shot is shown as $($postShown.Length) characters, the $($pv.kind) Value column of $([System.IO.Path]::GetFileName($pv.file)) shows $postMax"
                     if ($pathsWithoutView -notcontains $pv.path) { $pathsWithoutView += $pv.path }
                 }
                 continue

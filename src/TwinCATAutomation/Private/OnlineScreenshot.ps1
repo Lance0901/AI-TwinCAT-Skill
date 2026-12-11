@@ -562,14 +562,20 @@ function ConvertTo-TcInlineValueText {
 #     does not know is counted as a STRING box (wider = safer).
 #     Check, r10 line 1 _Probe(sShort => sShort at 80: estimate 524 + 9.0 x 23 + 2 x 673.4 = 2078, measured 2075.
 #   - 60 px at the right edge are not usable (r10: editor pane ends at window width - 18, declaration scroll bar 21 px)
-#   - the declaration table Value column showed 5 characters ('ABCD...: a quote and 4 characters, 12345 whole; r8 and
-#     r10, column about 60 px). Not measured exactly yet (r10: the probe variables were below the visible rows).
+#     r11 (Solution Explorer collapsed, text at x 127): aS[1] box right edge 1667, the same formula from x 127 gives 1672.
+#   - the declaration table Value column (x 1870..1928, about 58 px, the default layout; its width is kept in the
+#     solution's .suo and TcAuto does not know when the user changed it) shows a STRING whole up to 7 characters with
+#     its quotes ('ABCDE' whole, 'ABCDEF' shown as 'ABCD...) and a number up to 6 digits (123456 whole, 1234567 shown as
+#     1234...): counted, not derived from the column width, because the table font is proportional (PR #355 Verify r11,
+#     PRG_DeclWidth sA..sE 'AB'..'ABCDEF', PRG_DeclWidthN 12345..1234567). Wide letters (W, M) may need fewer.
+#     Any other value (TRUE / FALSE, a negative number) uses the number limit.
 $script:TcEditorTextLeftPx = 524
 $script:TcEditorCharPx = 9.0
 $script:TcInlineStringBoxCharPx = 7.983
 $script:TcInlineBoxFramePx = 35
 $script:TcEditorRightMarginPx = 60
-$script:TcDeclarationValueMaxChars = 5
+$script:TcDeclarationStringMaxChars = 7
+$script:TcDeclarationNumberMaxChars = 6
 # the editor's default when TcAuto did not set MonitoringStringLength (IECTextEditor.plugin.dll 3.5.21.30, PR #355 Verify r3)
 $script:TcMonitoringStringLengthEditorDefault = 10
 # ST words that are not variables (no inline box)
@@ -607,7 +613,7 @@ function Resolve-TcOnlineEvidence {
         A value that is a structure / FB / array (not a scalar) never shows in a view (collapsed row, no inline value): reason not-a-scalar.
         A first-level variable of a GVL / POU (exactly two segments, no index) shows in the declaration table of that file,
         but its Value column is narrow (PR #355 Verify r8: a 30-character STRING showed as 'ABCD...): it counts only when the
-        text shown (quotes of a STRING included) has at most $script:TcDeclarationValueMaxChars characters; else the
+        text shown has at most 7 characters for a STRING (quotes included) or 6 for anything else; else the
         implementation lines are searched as for a deeper path and, without one, reason declaration-value-cut.
         Anything deeper (array element, structure member) is collapsed in the GVL table, so it counts only where a POU
         implementation writes the expression (Find-TcExpressionLine) on a line the freshly opened editor shows
@@ -619,7 +625,8 @@ function Resolve-TcOnlineEvidence {
         line-off-screen; => line -> kind pou-output-line (valueLength, monitoringStringLength), else output-not-adjusted /
         output-truncated / output-not-comparable / output-off-screen / output-line-not-visible.
         A first-level variable found on a line instead of its declaration table carries fallbackFrom = the
-        declaration-value-cut reason (PR #355 Verify r10: the report showed only pou-line).
+        declaration-value-cut reason (PR #355 Verify r10: the report showed only pou-line). A line entry carries
+        estimatedValueRightPx (window x of the right edge of its inline box, Measure-TcInlineBoxRightEdge) when -WindowWidth is given.
     .PARAMETER PlcProjectFile
         .plcproj of the PLC.
     .PARAMETER Path
@@ -668,15 +675,17 @@ function Resolve-TcOnlineEvidence {
         $declReason = $null
         if ($firstLevel -and $null -ne $own) {
             $declKind = $(if ([System.IO.Path]::GetExtension($own) -ieq '.TcGVL') { 'gvl-top-level' } else { 'pou-declaration' })
-            # #340 PR #355 Verify r8: the Value column shows about 5 characters; a STRING is shown with its quotes
-            $shown = if ($null -eq $text) { $null } elseif ($QuotedText.ContainsKey($p)) { "'$text'" } else { [string]$text }
-            if (-not $hasText -or ($null -ne $shown -and $shown.Length -le $script:TcDeclarationValueMaxChars)) {
+            # #340 PR #355 Verify r11: the Value column shows a STRING (quotes included) up to 7 characters, a number up to 6
+            $quoted = $QuotedText.ContainsKey($p)
+            $declMax = if ($quoted) { $script:TcDeclarationStringMaxChars } else { $script:TcDeclarationNumberMaxChars }
+            $shown = if ($null -eq $text) { $null } elseif ($quoted) { "'$text'" } else { [string]$text }
+            if (-not $hasText -or ($null -ne $shown -and $shown.Length -le $declMax)) {
                 $entry.file = $own; $entry.kind = $declKind; $entry.inView = $true
                 if ($null -ne $shown) { $entry['valueLength'] = $shown.Length }
                 [PSCustomObject]$entry; continue
             }
-            $declReason = if ($null -eq $shown) { "declaration-value-cut: the $declKind Value column of $([System.IO.Path]::GetFileName($own)) shows about $($script:TcDeclarationValueMaxChars) characters and this value cannot be compared with the value read (REAL / LREAL / enumeration)" }
-            else { "declaration-value-cut: the value is shown as $($shown.Length) characters, the $declKind Value column of $([System.IO.Path]::GetFileName($own)) shows about $($script:TcDeclarationValueMaxChars)" }
+            $declReason = if ($null -eq $shown) { "declaration-value-cut: the $declKind Value column of $([System.IO.Path]::GetFileName($own)) shows about $declMax characters and this value cannot be compared with the value read (REAL / LREAL / enumeration)" }
+            else { "declaration-value-cut: the value is shown as $($shown.Length) characters, the $declKind Value column of $([System.IO.Path]::GetFileName($own)) shows $declMax$(if ($quoted) { ' with the quotes' })" }
         }
         # candidates: (file, expression) in order
         $cands = @()
@@ -703,7 +712,12 @@ function Resolve-TcOnlineEvidence {
                         $edge = Measure-TcInlineBoxRightEdge -Prefix $h.prefix -MonitoringLength $lineLimit
                         if ($edge -gt $usableRight) { $why = "line-off-screen: $fname line $($h.line) writes it, but its inline value box ends at about x $edge, the window shows up to $usableRight (estimate, PR #355: to be measured)" }
                     }
-                    if ($null -eq $why) { $entry.file = $c[0]; $entry.kind = 'pou-line'; $entry.line = [int]$h.line; $entry.inView = $true; if ($null -ne $declReason) { $entry['fallbackFrom'] = $declReason }; break }
+                    if ($null -eq $why) {
+                        $entry.file = $c[0]; $entry.kind = 'pou-line'; $entry.line = [int]$h.line; $entry.inView = $true
+                        if ($WindowWidth -gt 0) { $entry['estimatedValueRightPx'] = [int]$edge }
+                        if ($null -ne $declReason) { $entry['fallbackFrom'] = $declReason }
+                        break
+                    }
                     if ($null -eq $lineReason) { $lineReason = $why }
                     continue
                 }
@@ -718,7 +732,7 @@ function Resolve-TcOnlineEvidence {
                     $edge = Measure-TcInlineBoxRightEdge -Prefix $h.prefix -MonitoringLength $MonitoringLength
                     if ($edge -gt $usableRight) { $why = "output-off-screen: $where, but its inline value box ends at about x $edge, the window shows up to $usableRight (a STRING box is MonitoringStringLength characters wide; estimate, PR #355: to be measured)" }
                 }
-                if ($null -eq $why) { $outputOk = @($c[0], [int]$h.line, ([string]$text).Length) }
+                if ($null -eq $why) { $outputOk = @($c[0], [int]$h.line, ([string]$text).Length, $(if ($WindowWidth -gt 0) { [int]$edge } else { $null })) }
                 elseif ($null -eq $outputReason) { $outputReason = $why }
             }
             if ($entry.inView) { break }
@@ -726,6 +740,7 @@ function Resolve-TcOnlineEvidence {
         if (-not $entry.inView -and $null -ne $outputOk) {
             $entry.file = $outputOk[0]; $entry.kind = 'pou-output-line'; $entry.line = $outputOk[1]; $entry.inView = $true
             $entry['valueLength'] = $outputOk[2]; $entry['monitoringStringLength'] = $MonitoringLength
+            if ($null -ne $outputOk[3]) { $entry['estimatedValueRightPx'] = $outputOk[3] }
             if ($null -ne $declReason) { $entry['fallbackFrom'] = $declReason }
         }
         if (-not $entry.inView) {
