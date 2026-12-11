@@ -1,0 +1,1 @@
+﻿第七輪開跑：線 UmRT_Default（199.5.42.250.1.1）、資料夾 C:\T\t339v、PR #355 head f2699dd（tcAuto runtime 已換 f2699ddffc81，ReloadRuntime 讀回）、IDE PID 82772（tcAuto 自己開、可見、ownedBySession=true）。ConnectIde 回 monitoringStringLength adjusted=true、value=255。接著加探針 POU。
