@@ -127,7 +127,7 @@ describe('tools.json (generated catalog)', () => {
     assert.equal(t.cmdlet, 'Get-TcOnlineScreenshot');
     assert.deepEqual(t.annotations, { readOnlyHint: true });
     assert.deepEqual(t.inputSchema.required, ['Path']);
-    for (const w of ['PLC_NOT_LOGGED_IN', 'SYMBOL_NOT_FOUND', 'IDE_MODAL_DIALOG', 'SCREENSHOT_FAILED', 'ONLINE_VIEW_FAILED', 'never writes']) {
+    for (const w of ['PLC_NOT_LOGGED_IN', 'SYMBOL_NOT_FOUND', 'IDE_MODAL_DIALOG', 'SCREENSHOT_FAILED', 'ONLINE_VIEW_FAILED', 'VALUE_NOT_IN_VIEW', 'never writes']) {
       assert.ok(t.description.toLowerCase().includes(w.toLowerCase()), `CaptureOnlineView description lacks ${w}`);
     }
     assert.equal(validateParams(t, { Path: ['MAIN.nCounter'] }).ok, true);
@@ -135,6 +135,10 @@ describe('tools.json (generated catalog)', () => {
     assert.equal(validateParams(t, { Path: ['MAIN.nCounter'], WatchIndex: 5 }).ok, false, 'WatchIndex 1..4');
     assert.equal(validateParams(t, { Path: ['MAIN.nCounter'], View: 'Other' }).ok, false, 'View is Watch | Pou');
     assert.equal(validateParams(t, {}).ok, false, 'Path is required');
+    // #340: View=Watch falls back to the POU / GVL online views and says so
+    for (const w of ['watchFallback', 'pathsWithoutView', 'watchImagePath']) {
+      assert.ok(t.description.includes(w), `CaptureOnlineView description lacks ${w}`);
+    }
   });
 
   // #252: LintProject only reads project files on disk (no IDE / ADS): read-only, nothing required

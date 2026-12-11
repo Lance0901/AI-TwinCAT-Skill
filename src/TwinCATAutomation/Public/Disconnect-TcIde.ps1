@@ -25,6 +25,8 @@ function Disconnect-TcIde {
              A dialog scan that did not complete (#42) is treated the same way, as unknown:
              nothing attempted, connection kept, code MODAL_SCAN_INCOMPLETE (data.modalScan);
              with -Kill the kill path is taken.
+             #340: the scan is the one of Build-TcProject (#352): 5 s first, and when that ran out of
+             time one more scan of up to -ModalScanTimeoutSec (default 60; was a single fixed 5 s scan).
           2. Solution.Close($false) + DTE.Quit(). When the quit does not succeed the result
              is success = false, code IDE_QUIT_FAILED (data.solutionClosed / quit / quitError /
              ideProcessId / selectedBy, data.disconnected = true); the COM references are
@@ -61,6 +63,14 @@ function Disconnect-TcIde {
         earlier -Quit already failed), kill the IDE process. Refused with IDE_NOT_OWNED
         unless this session launched that IDE (data.ownedBySession). -Kill without -Quit
         is INVALID_PARAMS.
+    .PARAMETER ModalScanTimeoutSec
+        Only with -Quit: upper bound in seconds (1..60, default 60) of the second modal-dialog scan
+        before Solution.Close / DTE.Quit (#340, same name and default as Build-TcProject, #352). The
+        first scan has 5 s; only when it runs out of time is the IDE scanned once more with this
+        budget. A visible XAE after a PLC session needed 9.7 s for one scan (2026-12-10, G16,
+        TcXaeShell 4026.22, UmRT_Default), so the fixed 5 s returned MODAL_SCAN_INCOMPLETE on every
+        -Quit. The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE,
+        nothing closed (data.modalScanBudgetSec).
     .PARAMETER ForgetPendingLaunch
         Only forget the launch records of IDEs this session launched whose process id could not
         be confirmed (Connect-TcIde IDE_LAUNCH_PENDING with data.probe 'pid-unconfirmed'), also
@@ -77,8 +87,14 @@ function Disconnect-TcIde {
         data.message, and with -Quit: data.solutionClosed, data.quit, data.quitError,
         data.ideProcessId, data.selectedBy, data.ownedBySession, data.disconnected,
         data.dialog (when a modal was seen), data.killed / data.alreadyExited (kill path),
-        data.reason ('not connected' when there was nothing to quit), data.launchRecordWarning
+        data.reason ('not connected' when there was nothing to quit), data.modalScanRetried / data.modalScanBudgetSec
+        (#340, whenever the modal-dialog scan ran: the 5 s scan was repeated with -ModalScanTimeoutSec), data.launchRecordWarning
         (launched-ides.json could not be read / written).
+        data.monitoringOptRestore (#340, only for an IDE Connect-TcIde launched and raised MonitoringStringLength for):
+        after a quit / kill the original PLC options file is written back once the process exited (up to 30 s):
+        restored, sha256Match, originalSha256, restoredSha256, sha256BeforeRestore, error (the message then says
+        "MonitoringStringLength NOT restored"); without -Quit: pending (the next Connect-TcIde restores it after the
+        IDE exited). docs/troubleshooting.md "MonitoringStringLength".
         Always (#233): data.silentModeRestored (the SilentMode value written back - false is the normal original, NOT a failure; $null = nothing
         written: quit / killed / nothing to restore), data.silentModeReadBack (the value the IDE reported afterwards, #336) and
         data.silentModeRestoreOk (a value was written and the readback equals it), data.silentModeOriginalUnknown (true = the
@@ -93,7 +109,12 @@ function Disconnect-TcIde {
 
         [switch]$Kill,
 
-        [switch]$ForgetPendingLaunch
+        [switch]$ForgetPendingLaunch,
+
+        # #340: upper bound of the retry of the modal-dialog scan before -Quit (1..60, default 60, as Build-TcProject #352)
+        [Parameter()]
+        [ValidateRange(1, 60)]
+        [int]$ModalScanTimeoutSec = 60
     )
 
     $script:TcLaunchRecordWarning = $null   # #73: set by a failed read / write of launched-ides.json during this call
@@ -155,6 +176,11 @@ function Disconnect-TcIde {
             disconnected   = $Disconnected
         }
         if ($null -ne $QuitResult.reason) { $d | Add-Member -NotePropertyName 'reason' -NotePropertyValue $QuitResult.reason }
+        if ($modalScanned) {
+            # #340: as Build-TcProject / Connect-TcIde (#230): whether the 5 s scan ran out of time and was repeated with -ModalScanTimeoutSec
+            $d | Add-Member -NotePropertyName 'modalScanRetried' -NotePropertyValue ([bool]$script:TcLastModalScanRetried) -Force
+            $d | Add-Member -NotePropertyName 'modalScanBudgetSec' -NotePropertyValue $(if ($script:TcLastModalScanRetried) { $ModalScanTimeoutSec } else { 5 }) -Force
+        }
         Add-SilentRestoreData $d
         if (Test-TcModalScanIncomplete $Dialog) {
             # #42: the scan did not complete - reported as unknown, not as a dialog
@@ -193,11 +219,13 @@ function Disconnect-TcIde {
     $quitResult = $null
     $dialog = $null
     $wantKill = $false
+    $modalScanned = $false
     if ($Quit -and ($null -eq $script:TcDte -or -not $script:TcIdeConnected)) {
         if ($Kill -and $ideProcessId -gt 0) {
             # A previous -Quit failed (state kept) or the COM link is gone: kill what we still know.
             $quitResult = @{ solutionClosed = $false; quit = $false; error = 'not connected (COM references already released); quit not attempted'; reason = $null }
-            $dialog = Find-TcIdeModalDialog
+            $dialog = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $ModalScanTimeoutSec   # #340
+            $modalScanned = $true
             $wantKill = $true
         }
         else {
@@ -209,8 +237,9 @@ function Disconnect-TcIde {
     elseif ($Quit) {
         $quitResult = @{ solutionClosed = $false; quit = $false; error = $null; reason = $null }
         # A modal dialog blocks Solution.Close / DTE.Quit forever: check first, do not spend
-        # 2 x 60 s in Invoke-TcComRetry.
-        $dialog = Find-TcIdeModalDialog
+        # 2 x 60 s in Invoke-TcComRetry. #340: 5 s, then once more up to -ModalScanTimeoutSec (as Build-TcProject, #352)
+        $dialog = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $ModalScanTimeoutSec
+        $modalScanned = $true
         if (Test-TcModalScanIncomplete $dialog) {
             # #42: unknown whether a dialog blocks Solution.Close / DTE.Quit - never read as "no dialog".
             # -Kill: the kill path (as for a dialog); otherwise nothing is attempted, connection kept.
@@ -219,8 +248,10 @@ function Disconnect-TcIde {
             else {
                 $data = New-QuitData -QuitResult $quitResult -Dialog $dialog -Disconnected $false
                 $data.message = 'NOT disconnected; IDE NOT quit: the modal-dialog scan did not complete, Solution.Close / DTE.Quit not attempted. The connection is kept.'
+                $data | Add-Member -NotePropertyName 'modalScanBudgetSec' -NotePropertyValue $ModalScanTimeoutSec -Force   # #340
+                $hs = (([string]$script:TcHintFragments['MODAL_SCAN_INCOMPLETE_QUIT_BUDGET']) -replace '<sec>', [string]$ModalScanTimeoutSec) + ([string]$script:TcHintFragments['MODAL_SCAN_INCOMPLETE_QUIT'])
                 return New-TcModalScanIncompleteResult -Scan $dialog -Operation 'Disconnect-TcIde -Quit (Solution.Close / DTE.Quit; connection kept)' -Data $data `
-                    -HintSuffix ([string]$script:TcHintFragments['MODAL_SCAN_INCOMPLETE_QUIT'])
+                    -HintSuffix $hs
             }
         }
         elseif ($null -ne $dialog) {
@@ -325,6 +356,30 @@ function Disconnect-TcIde {
     # (IDE_ATTACH_CONSENT_REQUIRED). The early returns above keep the connection and the consent.
     if ($ideProcessId -gt 0) { Remove-TcIdeAttachConsent -ProcessId $ideProcessId }
 
+    # #340: Connect-TcIde raised MonitoringStringLength in the PLC options file for an IDE it launched. The IDE writes
+    # that file again when it exits, so the original is put back only after the process is gone (waits up to
+    # $script:TcMonitoringOptExitWaitSec s); a failure is reported in data.monitoringOptRestore and the message.
+    function Add-MonitoringOptRestore([object]$D, [bool]$IdeGone) {
+        $res = $null
+        if ($IdeGone) {
+            try { $res = Complete-TcMonitoringOptRestore -ProcessId $ideProcessId }
+            catch { $res = [PSCustomObject]@{ restored = $false; sha256Match = $false; error = $_.Exception.Message } }
+        }
+        else {
+            $rec = $null; try { $rec = Read-TcMonitoringOptRecord } catch { $rec = $null }
+            if ($null -ne $rec -and $ideProcessId -gt 0 -and [int]$rec.ideProcessId -eq $ideProcessId) {
+                $res = [PSCustomObject]@{ restored = $false; pending = $true; value = $rec.value; optionsFile = [string]$rec.optionsFile
+                    error = $null; note = "IDE pid $ideProcessId keeps running with MonitoringStringLength $($rec.value); the next Connect-TcIde after it exited puts the original options file back" }
+            }
+        }
+        if ($null -eq $res) { return }
+        $D | Add-Member -NotePropertyName 'monitoringOptRestore' -NotePropertyValue $res -Force
+        if ($IdeGone -and -not $res.restored -and $null -ne $D.PSObject.Properties['message']) {
+            $D.message = "$($D.message) MonitoringStringLength NOT restored: $($res.error)"
+        }
+    }
+    $script:TcMonitoringOptState = $null
+
     # Forget the IDE identity. Not done on the failure paths, so a following
     # `Disconnect-TcIde -Quit -Kill` still knows which process to kill.
     function Clear-IdeIdentity {
@@ -339,6 +394,7 @@ function Disconnect-TcIde {
         $plain = [PSCustomObject]@{ message = $(if ($null -ne $silentRestoreError) { "Disconnected from TwinCAT IDE; $silentRestoreError." } else { 'Disconnected from TwinCAT IDE.' }) }
         Add-SilentRestoreData $plain
         if ($null -ne $handedToUser) { $plain | Add-Member -NotePropertyName 'hiddenIdeHandedToUser' -NotePropertyValue $handedToUser }
+        Add-MonitoringOptRestore $plain $false
         return New-TcResult -Success $true -Data $plain
     }
 
@@ -353,6 +409,7 @@ function Disconnect-TcIde {
         if ($ideProcessId -gt 0) { $null = Remove-TcLaunchRecord -ProcessId $ideProcessId }
         Clear-IdeIdentity
         $data.message = 'Disconnected and IDE quit.'
+        Add-MonitoringOptRestore $data $true
         return New-TcResult -Success $true -Data (Add-LaunchRecordWarning $data)
     }
 
@@ -386,6 +443,7 @@ function Disconnect-TcIde {
         Clear-IdeIdentity
         $data | Add-Member -NotePropertyName 'alreadyExited' -NotePropertyValue $true
         $data.message = "Disconnected; IDE pid $ideProcessId had already exited, nothing to kill."
+        Add-MonitoringOptRestore $data $true
         return New-TcResult -Success $true -Data (Add-LaunchRecordWarning $data)
     }
     $procName = [string]$proc.ProcessName
@@ -422,5 +480,6 @@ function Disconnect-TcIde {
     Clear-IdeIdentity
     $data.killed = $true
     $data.message = "Disconnected; IDE could not be quit and was killed (pid $ideProcessId)."
+    Add-MonitoringOptRestore $data $true
     New-TcResult -Success $true -Data (Add-LaunchRecordWarning $data)
 }

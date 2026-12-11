@@ -86,7 +86,7 @@ Generated from the module (`scripts/Update-GeneratedDocs.ps1`); the table is the
 | `Connect-TcIde` | `ConnectIde` | `[-ProgId <string>] [-SolutionPath <string>] [-NoLaunch] [-LaunchIfBlocked] [-TakeOverOrphan] [-ProcessId <int>] [-Hidden]` |
 | `Connect-TcNcAxisToPlc` | `LinkNcAxis` | `-Axis <string> -PlcVariable <string> [-PlcProjectPath <string>] [-DryRun <bool>]` |
 | `Disconnect-TcAds` | `DisconnectAds` | - |
-| `Disconnect-TcIde` | `DisconnectIde` | `[-Quit] [-Kill] [-ForgetPendingLaunch]` |
+| `Disconnect-TcIde` | `DisconnectIde` | `[-Quit] [-Kill] [-ForgetPendingLaunch] [-ModalScanTimeoutSec <int>]` |
 | `Enable-TcConfig` | `EnableConfig` | `[-Force] [-NoLogin] [-TimeoutSec <int>] [-NoPlatformFix] [-Platform <string>] [-PlcProjectPath <string[]>] [-ActivateTimeoutSec <int>]` |
 | `Enter-TcPlcOnline` | `PlcLogin` | `[-PlcProjectPath <string>] [-LoginMode <string>] [-SilentFlag] [-TimeoutSec <int>]` |
 | `Exit-TcPlcOnline` | `PlcLogout` | `[-PlcProjectPath <string>]` |
@@ -101,7 +101,7 @@ Generated from the module (`scripts/Update-GeneratedDocs.ps1`); the table is the
 | `Get-TcIdeModalDialog` | `GetIdeModalDialog` (composite) | `[-ProcessId <int>] [-TimeoutSec <int>]` |
 | `Get-TcIoTree` | `GetIoTree` | - |
 | `Get-TcLibraries` | `GetLibraries` | `[-Repository] [-Filter <string>] [-PlcProjectPath <string>]` |
-| `Get-TcOnlineScreenshot` | `CaptureOnlineView` | `-Path <string[]> [-View <string>] [-WatchIndex <int>] [-PouFile <string>] [-OutPath <string>] [-PlcProjectPath <string>]` |
+| `Get-TcOnlineScreenshot` | `CaptureOnlineView` | `-Path <string[]> [-View <string>] [-WatchIndex <int>] [-PouFile <string>] [-OutPath <string>] [-PlcProjectPath <string>] [-ModalScanTimeoutSec <int>]` |
 | `Get-TcPackageInfo` | `GetPackageInfo` | `[-PackageId <string[]>] [-NoAvailable] [-TimeoutSec <int>]` |
 | `Get-TcPlcState` | `GetPlcState` | - |
 | `Get-TcPouCode` | `GetPouCode` | `-PouName <string> [-PouPath <string>]` |

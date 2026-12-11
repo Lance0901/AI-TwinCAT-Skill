@@ -232,6 +232,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **下一步**:`Get-TcIdeModalDialog -TimeoutSec 15`(MCP `GetIdeModalDialog TimeoutSec=15`)再掃一次:`scanComplete = true` 且 `dialog = null` → 重跑原本的指令;有 dialog → 依「IDE_MODAL_DIALOG」處理。機器滿載時掃描本身會變慢,仍未完成就等負載降下來再掃。不要把未完成的掃描當成沒有 dialog 繼續做(#68 fail closed)。
 - **IDE 剛啟動後的第一次掃描(#230)**:`Connect-TcIde`(`Solution.Open` 前)與 `Build-TcProject`(建置前)的單次檢查，第一次掃描逾時(`reason = timeout`)時自動用 15 s 再掃一次(prepare 上限 5 s,總共最多約 20 s),仍未完成才回 `MODAL_SCAN_INCOMPLETE`;其他 reason 不重掃。成功結果的 `data.modalScanRetried` 表示這次有沒有重掃。實測 2026-11-11(Windows 11 zh-TW、4026):TcXaeShell 64-bit 模組啟動後第一次 `Build-TcProject` 前的掃描 3/3 次 5000~5001 ms 逾時(`prepareMs` 82~154),同一行程第二次約 3 s、之後約 0.2 s;VS2022 由 `Connect-TcIde` 冷啟動後 `Solution.Open` 前的掃描 5008 ms 逾時(`prepareMs` 556)。所以逾時在掃描本體(第一次 UIA 走訪 IDE 視窗),不在 prepare。
 - **大專案開啟後的忙碌時段(#352)**:`Build-TcProject` 的重掃上限改成 `-ModalScanTimeoutSec`(MCP `BuildProject ModalScanTimeoutSec`,1..60,預設 60;原本固定 15 s),`Connect-TcIde` 仍是 15 s。掃完就返回，只有 IDE 真的慢時才會等到上限;仍未完成照樣 `MODAL_SCAN_INCOMPLETE`、不編譯。成功結果多 `data.modalScanMs`(最後一次完成的掃描耗時)與 `data.modalScanBudgetSec`;`Get-TcIdeModalDialog` / MCP `GetIdeModalDialog` 成功時多 `data.scanMs`、`data.prepareMs`。實測 2026-12-10(G16,VS2022 + XAE 4026.22,可見 IDE,UmRT AI2,`ConnectIde` 後 `SetTarget`,每 1.5 s 掃一次):小專案 robust_solution_simple_module 每次 0.24~0.56 s;Polar2(645~694 個測試案)開啟後約 1~2 分鐘內每次 11.8~16.7 s,之後降到 5.3 s,再之後 0.21~0.51 s。分段計時:不是某一步卡住，而是每個 UIA 呼叫都要等 IDE 的 UI 執行緒(主視窗 `FindAll(Children)` 1.8 s、每個子元素 `FindFirst` 0.1~1.3 s),加總超過 15 s。同一時段舊的 15 s gate 重現 `MODAL_SCAN_INCOMPLETE`,60 s gate 掃 16.3 s 完成、判定沒有 dialog。MCP `BuildProject` 的 timeout 因此多 45 s(grace 135 s,`timeoutMs` 735000)。
+- **`Disconnect-TcIde -Quit` 的掃描(#340)**:關 IDE 前的檢查改成和 `Build-TcProject` 同一套：先掃 5 s,逾時再用 `-ModalScanTimeoutSec`(MCP `DisconnectIde ModalScanTimeoutSec`,1..60,預設 60)掃一次(原本只有一次固定 5 s)。實測 2026-12-10(G16,TcXaeShell 4026.22 可見、PLC session 之後,UmRT_Default)一次掃描 9.7 s,`Quit=true` 兩次都 `MODAL_SCAN_INCOMPLETE`。仍未完成照樣 `MODAL_SCAN_INCOMPLETE`、什麼都不關、連線保留(`data.modalScanBudgetSec`)。
 - **`ExportChild` / `DeleteChild` 的掃描上限(#321)**:`Export-TcTreeItem`(MCP `ExportChild`)在 ExportChild 前、`Remove-TcTreeItem`(MCP `DeleteChild`,`DryRun=false`)在備份 ExportChild 前與 DeleteChild 前各掃一次，上限是參數 `-ModalScanTimeoutSec`(MCP `ModalScanTimeoutSec`,1~60 的整數,**預設 30 s**;cmdlet 對 `0.9`、`60.1` 這類小數直接拒絕，不會先四捨五入);其他 tree tool 與 `Add-Tc*` 的檢查仍是 5 s,`UnlinkProgramFromTask` 與 `AddPlcTask` / `AddNcTask` / `AddNcAxis` 的 rollback 內部呼叫 `Remove-TcTreeItem` 也明確用 5 s(它們的工具逾時仍是 120 s)。原因:NB1 2026-11-12 在有多個 PLC Project 的 XAE solution 上，三次 ExportChild 都被 5 s 掃描逾時擋下，先另外用較長時間預掃確認沒有 dialog 也沒用(ExportChild 會再掃一次 5 s);DeleteChild 也停在刪除前備份 ExportChild 的掃描(issue #321;當時沒有計時量測，掃描慢的根因未查明)。這只延長**等待上限**:掃描完成就立刻往下走，不是固定等待，也不是跳過檢查。
   - **嚴格掃描(#321 review B1)**:這三道檢查用 strict 掃描：只有看過 IDE 的每個視窗才算「沒有 dialog」。IDE 的 pid 不知道或行程已不在、某個視窗或 owned 視窗的搜尋讀不到(UI Automation 例外)、視窗的 IsModal 讀不到，都回 `MODAL_SCAN_INCOMPLETE`(`reason = error`,`data.modalScan.message` 寫哪裡沒讀到);沒有標題的 modal / `#32770` 視窗當成 dialog,標題用 `(untitled window, ... hwnd 0x...)`,回 `IDE_MODAL_DIALOG`。以前這些情況會被當成沒有 dialog。其他呼叫者(watchdog、modal probe、其他 gate)不變。
   - **拒絕時做到哪裡**:備份 ExportChild 前的檢查拒絕(dialog 或掃描沒完成)→ 備份匯出和 DeleteChild 都沒呼叫(只有 `ProduceXml` 備份已寫);DeleteChild 前的檢查拒絕 → 已寫好的 ExportChild 備份保留(`data.exportPath`),DeleteChild 沒呼叫。找到 dialog 回 `IDE_MODAL_DIALOG`,模組不按任何按鈕。
@@ -665,6 +666,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **碼**:`Read-TcVariable` 把 `ADS_SYMBOL_NOT_FOUND` 回成 `SYMBOL_NOT_FOUND`(相容舊碼),hint 相同。
 - **為什麼**:symbol 路徑在目前 PLC 內不存在。新加的變數還沒 download、路徑大小寫/拼字錯、或 symbol 被 optimizer 拿掉(沒被引用的變數)。
 - **下一步**:`Get-TcSymbols -Filter "MAIN.*"` 列出實際名稱;必要時 Build → `Enter-TcPlcOnline`。
+- **`Get-TcOnlineScreenshot`(MCP `CaptureOnlineView`)**:讀值失敗時回 `SYMBOL_NOT_FOUND`,`data.failed[]` 列每個 path 的 code。如果每個失敗都是 `NOT_CONNECTED`(還沒 `Connect-TcAds`),改回 `NOT_CONNECTED`,hint 叫你先 `Connect-TcAds`(PR #355 Verify r8 2026-12-11;之前一律回 `SYMBOL_NOT_FOUND`,是 #333 起就有的行為)。混合的情況照舊回 `SYMBOL_NOT_FOUND`。
 
 ### PARTIAL_READ_FAILED
 
@@ -1815,12 +1817,43 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### ONLINE_VIEW_FAILED
 
 - **現象(#333)**:Watch / POU online 視窗打不開,`data.error` 是 DTE 的原因。畫面沒拍,沒寫任何值。
+- **`View=Watch` 的情況(#340)**:Watch 視窗的內容 DTE 讀不到也加不進去(`PLC.AddWatch` 只吃編輯器目前的選取),所以拍完現有的 Watch(`data.watchImagePath`)後，會改拍能顯示值的 POU / GVL online 畫面，回 `data.view = Pou`、`watchFallback = true`。那些檔一張都拍不到才回這個錯誤;沒有任何 path 看得到值回 `VALUE_NOT_IN_VIEW`(見下節)。兩種情況 Watch 圖都會刪掉，空的 Watch 圖不算證據。
+- **哪個畫面算看得到值(#340,`data.pathViews[]`)**:每個 path 回 `file`、`kind`、`line`、`inView`、`reason`,看不到的放進 `data.pathsWithoutView`,全部看得到 `variablesInView = true`。`View=Pou` 只看 `-PouFile`。
+  - GVL / POU 第一層的單一變數(`GVL_Module.bRun`、`MAIN.a`):拍那個檔，宣告表格裡有值(`gvl-top-level` / `pou-declaration`,附 `valueLength`)。但只在顯示的文字拍照前後都夠短時才算:STRING 含引號 ≤ 7 個字,其他值 ≤ 6 個字。預設版面的 Value 欄約 58 px(x 1870–1928)。PR #355 Verify r11 2026-12-11 實測,縮放 100%:`'ABCDE'` 完整、`'ABCDEF'` 顯示成 `'ABCD...`;`123456` 完整、`1234567` 顯示成 `1234...`。字型是比例字，所以門檻是數出來的，不是用欄寬算的;W、M 這類寬字母可能放不下 7 個。欄寬存在方案的 `.suo`,使用者拖寬拖窄 TcAuto 都不知道。太長，或是 REAL / LREAL / 列舉，回 `declaration-value-cut`,接著到同一個 POU 的實作區找 `:=` / `=>` 行(用相對路徑);找到就照下面的規則判斷，成功時 `pathViews[]` 多一個 `fallbackFrom`,寫著為什麼沒用宣告表(PR #355 Verify r10:之前只看得到最後的 `pou-line`);找不到 reason 寫 `declaration-value-cut: ...; no implementation line writes it`。
+  - 陣列元素、結構成員(`GVL_Module.Chamber_Control[1].HeartbeatIndex`):GVL 表格裡是收合的，不算。改到 `.plcproj` 目錄下的 `.TcPOU` 實作區用文字找(先找 Path 第一段那個 POU,用相對路徑；再找其他 POU,依檔名排序):大小寫不分，固定索引要一字不差(`[1]` 對 `[1]`,`[i]` 不算),註解不算。呼叫的形式參數名稱不算：`_Probe(sShort => sShort)`、`fb(sIn := sIn)` 裡 `=>` / `:=` 左邊的名字是 FB 自己的輸出 / 輸入，那格顯示的是 FB 成員的值(PR #355 Verify r10 2026-12-11:`PRG_InlineProbe.sShort` 被當成第 1 行的 `pou-line`,其實佐證的是 `_Probe.sShort`)。找到的行是 `pou-line`,另外要符合兩點：值的字元數 ≤ MonitoringStringLength(不知道時用編輯器預設 10;超過回 `line-value-cut`),行內框在視窗內(否則 `line-off-screen`,估法見下)。
+  - `=>` 右邊(輸出參數)(#340):沒有可見的 `:=` 行時才看。編輯器在 `=>` 右邊也會顯示純量的行內值，但只顯示前 MonitoringStringLength 個字元(預設 10;PR #355 Verify r3 2026-12-11,MAIN 第 1 行 STRING(20) 只看到 '2026121018')。所以只有同時符合下面幾點才算(`pou-output-line`,附 `valueLength`、`monitoringStringLength`):
+    - TcAuto 知道這個 IDE 的長度：IDE 是 `Connect-TcIde` 自己啟動的(見下面「MonitoringStringLength」),`data.monitoringStringLength.known = true`。接別人或本來就開著的 IDE,或啟動時有其他 IDE 開著而沒調，都回 `output-not-adjusted`。
+    - 值的字元數 ≤ 這個長度(拍照前、後讀的值都算):超過回 `output-truncated`(寫出字元數和長度)。不讀像素，只比字元數。
+    - 值可以逐字比對:REAL / LREAL(畫面依 MonitoringFloatPrecision 四捨五入)、列舉(畫面是名稱)回 `output-not-comparable`。
+    - 拍照前後讀到同一個值：不同回 `output-changed-across-shot`;全部 path 都因此看不到時回 `VALUE_NOT_IN_VIEW`,圖會刪掉。
+    - 那一行在可見行數內：否則 `output-line-not-visible`。
+    - 行內框在視窗內：否則 `output-off-screen`(估法見下)。
+  - 水平位置怎麼估(#340,PR #355 Verify r8 / r10 2026-12-11,G16 TcXaeShell 4026.22,縮放 100%,視窗 2578x1038;x 都是視窗座標，也就是 PNG 的座標):STRING 行內框寬度固定是 MonitoringStringLength 個字元，**跟值的長短無關**:80 時 673 px(r10,含框),255 時約 2070 px(r8),所以每字 7.98 px、框邊 35 px;數值框約 96 px。程式碼每字 9.0 px,從 x = 524 開始(r10:Solution Explorer 停靠在左邊，編輯器窗格從 x 448 開始，文字再往右 76 px;r8 的 Solution Explorer 收成側邊標籤，文字從 127 開始。左邊比較窄只會讓框往左，524 估大不估小;左邊停靠的視窗更寬時 TcAuto 不知道)。目標框右緣 = 524 + 9.0 × 到運算式結尾的字數 + 前面每個變數一個 STRING 框(呼叫的 FB 名稱、關鍵字、`T#1s` 這類字面值不算;tab 算 4 格;型別不知道一律當 STRING 框)。右緣 > 視窗寬 − 60 就回 `*-off-screen`(r10:編輯器窗格右緣在視窗寬 − 18,宣告表捲軸 21 px)。核對:r10 第 1 行 `_Probe(sShort => sShort` 估 2078,實測 2075。`pathViews[]` 的行項目帶 `estimatedValueRightPx`(這個估值),可以直接跟圖比。不讀像素。
+  - 值本身是 struct / FB / 陣列：行內和表格都不會有值,`not-a-scalar`。
+  - 可見行數 `data.visibleImplementationLines = floor((視窗高 − 461) / 19)`:實測 2026-12-11(G16,TcXaeShell 4026.22,視窗 2578x1038)實作第 1 行在 y = 408,最後一行下方留 53 px(捲軸、狀態列),縮放 100% 行距 19 px,所以 1038 px 高可見第 1–30 行。前提是檔案剛打開、停在第 1 行；檔案原本就開著且捲動過時不成立。行號超出範圍回 `line-not-visible`。
+  - 其他原因:`not-written-in-a-pou`(沒有 POU 寫這個完整運算式)、`no-source-file`(找不到第一段的檔)。
 - **下一步**:`GetIdeModalDialog` 確認沒有 dialog;`View=Pou` 的 `PouFile` 要是這個 solution 的 `.TcPOU` 絕對路徑。回報 `data.error`,不要改用 GUI。
+
+### VALUE_NOT_IN_VIEW
+
+- **現象(#340)**:`Get-TcOnlineScreenshot`(MCP `CaptureOnlineView`)沒留圖：視窗打得開，但沒有任何 path 的值能完整出現在畫面上。每個 path 的原因在 `data.pathViews[].reason`,規則見上節「哪個畫面算看得到值」。拍照後才發現(值變長、拍照前後不同)時，圖會刪掉。
+- **為什麼另外一個碼**:以前這種情況也回 `ONLINE_VIEW_FAILED`,hint 卻叫人查 DTE 打不開視窗，方向錯(PR #355 Verify r10 2026-12-11:`output-truncated`、`output-not-comparable` 都是這樣)。
+- **下一步**:依 reason 處理。值本身用 `ReadVariable` 讀。要拍照證據時，請使用者決定要不要在 POU 前面幾行加一行讀它的 `:=`;不要自己改程式，也不要改用 GUI。
+
+### MonitoringStringLength(行內值長度，#340)
+
+- **是什麼**:PLC 文字編輯器的行內值只顯示前 N 個字元(Tools > Options > TwinCAT > PLC Environment > Text editor > Monitoring 的「String length」,預設 10)。存在使用者選項檔 `%LOCALAPPDATA%\Beckhoff\TwinCAT\PlcEngineering\Options\TwinCAT PLC ControlUser.opt`,`UserRoot` 下 key `{E364D5B6-081C-495e-B183-7B798ACF5144}` 的 `Values`:`<Entry><Key><Single Type="string">MonitoringStringLength</Single></Key><Value><Single Type="int">40</Single></Value></Entry>`(格式經 PR #355 Verify 實測,2026-12-11 G16)。IDE 啟動時讀，Quit 時整個檔重寫。同一個 Windows 使用者的所有 TwinCAT IDE 共用這個檔。Automation Interface 設不到(`ITcAutomationSettings` 只有 `SilentMode`,PLC 的 Options 頁沒有 `DTE.Properties`)。
+- **TcAuto 怎麼做**:`Connect-TcIde` 要自己啟動 IDE、而且這台沒有其他 TcXaeShell / devenv 在跑時，在啟動前把值調成 **80**(不帶長度的 `STRING` 預設長度)。不用 255:STRING 行內框的寬度固定是 MonitoringStringLength 個字元，不是跟著值走(PR #355 Verify r8 2026-12-11 實測：255 時 30 字的值也佔約 2070 px,`=>` 右邊那格被推出 2578 寬的視窗;更早版本這裡寫的「短的值不會變寬」是錯的)。其他 key 保留，原本就有 `MonitoringStringLength` 就改值，已經 ≥ 80 就不動(`already-large-enough`,長度照讀到的算)。接別人或已開著的 IDE、有其他 IDE 在跑(`other-ide-running`)、選項檔不存在或讀不懂，都不改，`=>` 照舊不算。`data.monitoringStringLength`:`adjusted`、`value`、`previousValue`、`effectiveLength`、`originalSha256`、`backupFile`、`reason`。
+- **備份與還原**:改之前原檔整份存到 state 資料夾(`%TEMP%\TwinCATAutomation\monitoring-opt.backup`,紀錄 `monitoring-opt.json`,讀回 SHA256 對得上才改)。`Disconnect-TcIde -Quit`(或 `-Quit -Kill`)等 IDE 行程真的結束(它結束時會重寫選項檔，最多等 30 s)再把原檔寫回，讀回 SHA256 要等於原檔:`data.monitoringOptRestore` 的 `restored`、`sha256Match`、`originalSha256`、`restoredSha256`、`sha256BeforeRestore`(IDE 結束時寫的那份)。還原失敗不刪備份，訊息寫「MonitoringStringLength NOT restored」。不帶 `-Quit` 的 Disconnect 不還原(IDE 還在跑),回 `monitoringOptRestore.pending`。
+- **殘留**:IDE 被殺、隱藏 IDE 跟著 bridge 關掉、TcAuto 在 Quit 前掛掉時，紀錄會留著。下一次 `Connect-TcIde` 一開始就檢查：紀錄的 IDE(pid + 啟動時間)已經不在就還原，結果在 `data.monitoringOptRestore` 的同一組欄位，放在 `data.monitoringOptRecovery`(`action` = `restored` / `restore-failed` / `pending`)。IDE 還在跑就留著(`pending`),也不會再改第二次(`previous-adjustment-pending`)。
+- **下一步**:`restore-failed` 時把 `data.monitoringOptRecovery` / `monitoringOptRestore` 回報給使用者；備份檔還在，不要手動刪 `monitoring-opt.json`,也不要自己改選項檔。
 
 ### SCREENSHOT_FAILED
 
 - **現象(#333)**:`data.reason`:`no-window`(`DTE.MainWindow.HWnd` = 0 且行程沒有主視窗)、`capture-error`(PrintWindow 失敗)、`blank`(整張圖幾乎同色)。空白圖不算證據,檔案已刪。
 - **為什麼**:截圖用 PrintWindow 畫進 bitmap,不啟動、不顯示、不還原視窗,所以不搶前景;代價是視窗沒畫出來時就拍不到。
+- **`window-too-small`(#340)**:PR #355 實測(2026-12-11,UmRT_Default)Watch 圖只有 199x34,內容是 IDE 左上角圖示和前兩個選單，拍到的不是主視窗。現在每次呼叫只解析一次主視窗:`DTE.MainWindow.HWnd` → 連線時記下的主視窗 → IDE 行程最大的無 owner 頂層視窗，每個候選都要是頂層視窗且至少 400 x 300 px,否則不拍、回 `window-too-small`。`data.window` 有 hwnd、source、尺寸。
+- **空白圖、`<???>`、跟別次相同的圖(#340,PR #355 Verify 2026-12-11)**:`ItemOperations.OpenFile` 回來時編輯器還沒畫好(空白)、online 值還沒讀到(`<???>`),原本馬上截圖就會拍到。現在每張圖每 250 ms 拍一次，連續 3 張「穩定」、且開檔後至少 1 s 才存最後一張(`images[].settled`、`frames`、`settleMs`)。穩定 = 和前一張相同、只差在 24 x 24 px 以內，或回到前前一張(有東西在閃，`images[].ignoredBlinks`);第三輪實測(2026-12-11)只認完全相同時，三次都跑滿 10 s、27 張沒穩定，兩次呼叫存下的圖卻像素相同，表示 frame 之間有小東西在變;10 s 內一直在變(值在跳)就存最後一張、`settled = false`、`data.imagesSettled = false`,`images[].lastChange` 是最後一次算數的變化(像素數和範圍),看得出是哪裡在動。`images[].sha256`(像素)和 `capturedAt` 標出是哪一張;`sameImageAs` 是這個 session 之前像素完全相同的那張，代表 IDE 當時畫面一模一樣(值是靜態的)，檔案還是這次寫的。Watch 圖是在開任何 POU / GVL 之前拍的，編輯區是呼叫前在前面的檔(常是上一次呼叫的檔)，見 `data.watchImageNote`。`values[].unchangedAcrossShot` / `data.valuesUnchangedAcrossShot`:拍照前後讀到同一個值，圖上(兩次讀之間拍的)就是這個值。
 - **下一步**:把 `data.reason` 回報給使用者,不要為了截圖把 IDE 切到前景。
 
 ### LOGIN_FAILED
