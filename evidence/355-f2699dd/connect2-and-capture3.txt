@@ -1,0 +1,7 @@
+ConnectIde seq11 (NoLaunch, IDE 60200 still open) 2026-12-11T03:04:40Z
+selectedBy solution-match, ownedBySession true, ideProcessId 60200, pidSource known-pid, connectSec 1.3
+monitoringStringLength: adjusted true, value 255, previousValue null, effectiveLength 255, originalSha256 47D3199187F5E52DA70031536854869686EB4707C32F0EB2C9B701DF6563920A
+reason: raised when TcAuto launched this IDE earlier (record of this pid); restored after it exits
+monitoringOptRecovery: action pending, ideProcessId 60200, ownerProcessId 70632, reason: the IDE it was made for (pid 60200) still runs; restored after it exits
+
+CaptureOnlineView seq10 (PlcProjectPath ScienTech_Polar2): ONLINE_VIEW_FAILED, output-changed-across-shot (3rd time), valueLength 17, monitoringStringLength 255
