@@ -1817,22 +1817,28 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### ONLINE_VIEW_FAILED
 
 - **現象(#333)**:Watch / POU online 視窗打不開,`data.error` 是 DTE 的原因。畫面沒拍,沒寫任何值。
-- **`View=Watch` 的情況(#340)**:Watch 視窗的內容 DTE 讀不到也加不進去(`PLC.AddWatch` 只吃編輯器目前的選取),所以拍完現有的 Watch(`data.watchImagePath`)後，會改拍能顯示值的 POU / GVL online 畫面，回 `data.view = Pou`、`watchFallback = true`。沒有任何 path 看得到值，或那些檔一張都拍不到，才回這個錯誤;Watch 圖也會刪掉，空的 Watch 圖不算證據。
+- **`View=Watch` 的情況(#340)**:Watch 視窗的內容 DTE 讀不到也加不進去(`PLC.AddWatch` 只吃編輯器目前的選取),所以拍完現有的 Watch(`data.watchImagePath`)後，會改拍能顯示值的 POU / GVL online 畫面，回 `data.view = Pou`、`watchFallback = true`。那些檔一張都拍不到才回這個錯誤;沒有任何 path 看得到值回 `VALUE_NOT_IN_VIEW`(見下節)。兩種情況 Watch 圖都會刪掉，空的 Watch 圖不算證據。
 - **哪個畫面算看得到值(#340,`data.pathViews[]`)**:每個 path 回 `file`、`kind`、`line`、`inView`、`reason`,看不到的放進 `data.pathsWithoutView`,全部看得到 `variablesInView = true`。`View=Pou` 只看 `-PouFile`。
-  - GVL / POU 第一層的單一變數(`GVL_Module.bRun`、`MAIN.a`):拍那個檔，宣告表格裡有值(`gvl-top-level` / `pou-declaration`,附 `valueLength`)。但只在顯示的文字(STRING 含引號)拍照前後都 ≤ 5 個字時才算：預設版面的 Value 欄約 58 px,只放得下 5 個字左右(PR #355 Verify r8 2026-12-11,縮放 100%:30 字的 STRING 顯示成 `'ABCD...`,12345、3.25 完整)。欄寬存在方案的 `.suo`,使用者拖寬拖窄 TcAuto 都不知道。太長，或是 REAL / LREAL / 列舉，回 `declaration-value-cut`,接著到同一個 POU 的實作區找 `:=` / `=>` 行(用相對路徑);找到就照下面的規則判斷，找不到 reason 寫 `declaration-value-cut: ...; no implementation line writes it`。
-  - 陣列元素、結構成員(`GVL_Module.Chamber_Control[1].HeartbeatIndex`):GVL 表格裡是收合的，不算。改到 `.plcproj` 目錄下的 `.TcPOU` 實作區用文字找(先找 Path 第一段那個 POU,用相對路徑；再找其他 POU,依檔名排序):大小寫不分，固定索引要一字不差(`[1]` 對 `[1]`,`[i]` 不算),註解不算。找到的行是 `pou-line`,另外要符合兩點：值的字元數 ≤ MonitoringStringLength(不知道時用編輯器預設 10;超過回 `line-value-cut`),行內框在視窗內(否則 `line-off-screen`,估法見下)。
+  - GVL / POU 第一層的單一變數(`GVL_Module.bRun`、`MAIN.a`):拍那個檔，宣告表格裡有值(`gvl-top-level` / `pou-declaration`,附 `valueLength`)。但只在顯示的文字(STRING 含引號)拍照前後都 ≤ 5 個字時才算：預設版面的 Value 欄約 58 px,只放得下 5 個字左右(PR #355 Verify r8 2026-12-11,縮放 100%:30 字的 STRING 顯示成 `'ABCD...`,12345、3.25 完整)。欄寬存在方案的 `.suo`,使用者拖寬拖窄 TcAuto 都不知道。太長，或是 REAL / LREAL / 列舉，回 `declaration-value-cut`,接著到同一個 POU 的實作區找 `:=` / `=>` 行(用相對路徑);找到就照下面的規則判斷，成功時 `pathViews[]` 多一個 `fallbackFrom`,寫著為什麼沒用宣告表(PR #355 Verify r10:之前只看得到最後的 `pou-line`);找不到 reason 寫 `declaration-value-cut: ...; no implementation line writes it`。
+  - 陣列元素、結構成員(`GVL_Module.Chamber_Control[1].HeartbeatIndex`):GVL 表格裡是收合的，不算。改到 `.plcproj` 目錄下的 `.TcPOU` 實作區用文字找(先找 Path 第一段那個 POU,用相對路徑；再找其他 POU,依檔名排序):大小寫不分，固定索引要一字不差(`[1]` 對 `[1]`,`[i]` 不算),註解不算。呼叫的形式參數名稱不算：`_Probe(sShort => sShort)`、`fb(sIn := sIn)` 裡 `=>` / `:=` 左邊的名字是 FB 自己的輸出 / 輸入，那格顯示的是 FB 成員的值(PR #355 Verify r10 2026-12-11:`PRG_InlineProbe.sShort` 被當成第 1 行的 `pou-line`,其實佐證的是 `_Probe.sShort`)。找到的行是 `pou-line`,另外要符合兩點：值的字元數 ≤ MonitoringStringLength(不知道時用編輯器預設 10;超過回 `line-value-cut`),行內框在視窗內(否則 `line-off-screen`,估法見下)。
   - `=>` 右邊(輸出參數)(#340):沒有可見的 `:=` 行時才看。編輯器在 `=>` 右邊也會顯示純量的行內值，但只顯示前 MonitoringStringLength 個字元(預設 10;PR #355 Verify r3 2026-12-11,MAIN 第 1 行 STRING(20) 只看到 '2026121018')。所以只有同時符合下面幾點才算(`pou-output-line`,附 `valueLength`、`monitoringStringLength`):
     - TcAuto 知道這個 IDE 的長度：IDE 是 `Connect-TcIde` 自己啟動的(見下面「MonitoringStringLength」),`data.monitoringStringLength.known = true`。接別人或本來就開著的 IDE,或啟動時有其他 IDE 開著而沒調，都回 `output-not-adjusted`。
     - 值的字元數 ≤ 這個長度(拍照前、後讀的值都算):超過回 `output-truncated`(寫出字元數和長度)。不讀像素，只比字元數。
     - 值可以逐字比對:REAL / LREAL(畫面依 MonitoringFloatPrecision 四捨五入)、列舉(畫面是名稱)回 `output-not-comparable`。
-    - 拍照前後讀到同一個值：不同回 `output-changed-across-shot`;全部 path 都因此看不到時回 `ONLINE_VIEW_FAILED`,圖會刪掉。
+    - 拍照前後讀到同一個值：不同回 `output-changed-across-shot`;全部 path 都因此看不到時回 `VALUE_NOT_IN_VIEW`,圖會刪掉。
     - 那一行在可見行數內：否則 `output-line-not-visible`。
     - 行內框在視窗內：否則 `output-off-screen`(估法見下)。
-  - 水平位置怎麼估(#340,PR #355 Verify r8 2026-12-11,G16 TcXaeShell 4026.22,縮放 100%,視窗 2578 寬;常數待在 80 下重量):STRING 行內框寬度固定是 MonitoringStringLength 個字元(8.1 px × N + 10),**跟值的長短無關**;數值框約 96 px。程式碼每字 8.8 px,從 x = 127 開始。目標框右緣 = 127 + 8.8 × 到運算式結尾的字數 + 前面每個變數一個 STRING 框(呼叫的 FB 名稱、關鍵字、`T#1s` 這類字面值不算;tab 算 4 格;型別不知道一律當 STRING 框，估大不估小)。右緣 > 視窗寬 − 60 就回 `*-off-screen`。r8 的圖：255 時一個框約 2070 px,`=> sShort` 右邊的框從 x ≈ 2403 開始，被視窗切掉；80 時 `fb(sOut => x)` 估右緣約 1620 px。不讀像素。
+  - 水平位置怎麼估(#340,PR #355 Verify r8 / r10 2026-12-11,G16 TcXaeShell 4026.22,縮放 100%,視窗 2578x1038;x 都是視窗座標，也就是 PNG 的座標):STRING 行內框寬度固定是 MonitoringStringLength 個字元，**跟值的長短無關**:80 時 673 px(r10,含框),255 時約 2070 px(r8),所以每字 7.98 px、框邊 35 px;數值框約 96 px。程式碼每字 9.0 px,從 x = 524 開始(r10:Solution Explorer 停靠在左邊，編輯器窗格從 x 448 開始，文字再往右 76 px;r8 的 Solution Explorer 收成側邊標籤，文字從 127 開始。左邊比較窄只會讓框往左，524 估大不估小;左邊停靠的視窗更寬時 TcAuto 不知道)。目標框右緣 = 524 + 9.0 × 到運算式結尾的字數 + 前面每個變數一個 STRING 框(呼叫的 FB 名稱、關鍵字、`T#1s` 這類字面值不算;tab 算 4 格;型別不知道一律當 STRING 框)。右緣 > 視窗寬 − 60 就回 `*-off-screen`(r10:編輯器窗格右緣在視窗寬 − 18,宣告表捲軸 21 px)。核對:r10 第 1 行 `_Probe(sShort => sShort` 估 2078,實測 2075。不讀像素。
   - 值本身是 struct / FB / 陣列：行內和表格都不會有值,`not-a-scalar`。
   - 可見行數 `data.visibleImplementationLines = floor((視窗高 − 461) / 19)`:實測 2026-12-11(G16,TcXaeShell 4026.22,視窗 2578x1038)實作第 1 行在 y = 408,最後一行下方留 53 px(捲軸、狀態列),縮放 100% 行距 19 px,所以 1038 px 高可見第 1–30 行。前提是檔案剛打開、停在第 1 行；檔案原本就開著且捲動過時不成立。行號超出範圍回 `line-not-visible`。
   - 其他原因:`not-written-in-a-pou`(沒有 POU 寫這個完整運算式)、`no-source-file`(找不到第一段的檔)。
 - **下一步**:`GetIdeModalDialog` 確認沒有 dialog;`View=Pou` 的 `PouFile` 要是這個 solution 的 `.TcPOU` 絕對路徑。回報 `data.error`,不要改用 GUI。
+
+### VALUE_NOT_IN_VIEW
+
+- **現象(#340)**:`Get-TcOnlineScreenshot`(MCP `CaptureOnlineView`)沒留圖：視窗打得開，但沒有任何 path 的值能完整出現在畫面上。每個 path 的原因在 `data.pathViews[].reason`,規則見上節「哪個畫面算看得到值」。拍照後才發現(值變長、拍照前後不同)時，圖會刪掉。
+- **為什麼另外一個碼**:以前這種情況也回 `ONLINE_VIEW_FAILED`,hint 卻叫人查 DTE 打不開視窗，方向錯(PR #355 Verify r10 2026-12-11:`output-truncated`、`output-not-comparable` 都是這樣)。
+- **下一步**:依 reason 處理。值本身用 `ReadVariable` 讀。要拍照證據時，請使用者決定要不要在 POU 前面幾行加一行讀它的 `:=`;不要自己改程式，也不要改用 GUI。
 
 ### MonitoringStringLength(行內值長度，#340)
 

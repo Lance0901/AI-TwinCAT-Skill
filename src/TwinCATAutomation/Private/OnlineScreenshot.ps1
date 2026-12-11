@@ -494,6 +494,9 @@ function Find-TcExpressionLine {
         Verify r3 2026-12-11, MAIN line 1, STRING) cut after MonitoringStringLength characters, so Resolve-TcOnlineEvidence
         counts it only when that length is known and the value is not longer. hits[].prefix = the line up to the end of the
         expression (comments blanked, same columns), for the horizontal position (Measure-TcInlineBoxRightEdge).
+        The formal parameter name of a call is not the variable: in _Probe(sShort => sShort) or fb(sIn := sIn) the name
+        before => / := is the FB's own output / input (the editor shows the FB member there, PR #355 Verify r10
+        2026-12-11), so an occurrence right after ( or , and followed by => or := is skipped.
         A struct / FB value never shows inline; the caller checks that with the type of the value.
     .PARAMETER Text
         Implementation text.
@@ -514,6 +517,9 @@ function Find-TcExpressionLine {
             $before = $lines[$i].Substring(0, $m.Index)
             $argStart = [Math]::Max([Math]::Max($before.LastIndexOf(','), $before.LastIndexOf('(')), $before.LastIndexOf(';'))
             $arg = if ($argStart -ge 0) { $before.Substring($argStart + 1) } else { $before }
+            $rest = $lines[$i].Substring($m.Index + $m.Length)
+            # formal parameter of a call: "(name =>" / ", name :=" (=> appears only in calls)
+            if ($rest -match '^\s*=>' -or ($rest -match '^\s*:=' -and $argStart -ge 0 -and $before[$argStart] -ne ';' -and $arg -match '^\s*$')) { continue }
             $isOut = ($arg -match '=>')
             if ($isOut) { $unusable += ($i + 1) } else { $usable += ($i + 1) }
             $all += [PSCustomObject]@{ line = ($i + 1); output = $isOut; prefix = $lines[$i].Substring(0, $m.Index + $m.Length) }
@@ -544,19 +550,24 @@ function ConvertTo-TcInlineValueText {
 }
 
 # #340 geometry of the PLC text editor in a captured IDE window, to decide without reading pixels whether an inline value
-# is inside the picture. Estimated from PR #355 Verify r8 (2026-12-11, G16, TcXaeShell 4026.22, 2578 x 1038 window, editor
-# zoom 100 %, MonitoringStringLength 255, r8\pou-probe.png). TO BE MEASURED on the real machine with MonitoringStringLength 80
-# (PR #355 Verify, next round): every value below is an estimate from one picture.
-#   - implementation text starts at x 127 (window pixels); code font 8.8 px per character (_Probe(sShort: 13 characters, x 127..242)
-#   - a STRING inline box is MonitoringStringLength characters wide whatever the value (r8: a 30-character value in a
-#     2070 px box at 255 = 8.1 px per character, + 10 px frame); numbers had a 96 px box. An identifier whose type TcAuto
+# is inside the picture. Measured on PR #355 Verify r8 and r10 (2026-12-11, G16, TcXaeShell 4026.22, 2578 x 1038 window,
+# editor zoom 100 %; r8\pou-probe.png at MonitoringStringLength 255, r10\p5-sShort.png at 80). All x are window pixels
+# (the PNG is the window).
+#   - implementation text starts at x 524 with the Solution Explorer docked on the left (r10: editor pane from x 448, text
+#     76 px into it). r8 had the Solution Explorer collapsed to a tab and the text at x 127: a narrower left side only
+#     moves boxes left, so 524 over-estimates there (safe); a wider docked window on the left is not detected.
+#   - code font 9.0 px per character (r10: _Probe(sShort, 13 characters, x 524..641)
+#   - a STRING inline box is MonitoringStringLength characters wide whatever the value: 673 px at 80 (r10, frame included),
+#     about 2070 px at 255 (r8) -> 7.98 px per character + 35 px. Numbers had a 96 px box. An identifier whose type TcAuto
 #     does not know is counted as a STRING box (wider = safer).
-#   - 60 px at the right edge are not usable (vertical scroll bar, window frame)
-#   - the declaration table Value column showed 5 characters ('ABCD...: a quote and 4 characters, 12345 whole)
-$script:TcEditorTextLeftPx = 127
-$script:TcEditorCharPx = 8.8
-$script:TcInlineStringBoxCharPx = 8.1
-$script:TcInlineBoxFramePx = 10
+#     Check, r10 line 1 _Probe(sShort => sShort at 80: estimate 524 + 9.0 x 23 + 2 x 673.4 = 2078, measured 2075.
+#   - 60 px at the right edge are not usable (r10: editor pane ends at window width - 18, declaration scroll bar 21 px)
+#   - the declaration table Value column showed 5 characters ('ABCD...: a quote and 4 characters, 12345 whole; r8 and
+#     r10, column about 60 px). Not measured exactly yet (r10: the probe variables were below the visible rows).
+$script:TcEditorTextLeftPx = 524
+$script:TcEditorCharPx = 9.0
+$script:TcInlineStringBoxCharPx = 7.983
+$script:TcInlineBoxFramePx = 35
 $script:TcEditorRightMarginPx = 60
 $script:TcDeclarationValueMaxChars = 5
 # the editor's default when TcAuto did not set MonitoringStringLength (IECTextEditor.plugin.dll 3.5.21.30, PR #355 Verify r3)
@@ -607,6 +618,8 @@ function Resolve-TcOnlineEvidence {
         (Measure-TcInlineBoxRightEdge <= -WindowWidth - 60). := line -> kind pou-line, else reason line-value-cut /
         line-off-screen; => line -> kind pou-output-line (valueLength, monitoringStringLength), else output-not-adjusted /
         output-truncated / output-not-comparable / output-off-screen / output-line-not-visible.
+        A first-level variable found on a line instead of its declaration table carries fallbackFrom = the
+        declaration-value-cut reason (PR #355 Verify r10: the report showed only pou-line).
     .PARAMETER PlcProjectFile
         .plcproj of the PLC.
     .PARAMETER Path
@@ -690,7 +703,7 @@ function Resolve-TcOnlineEvidence {
                         $edge = Measure-TcInlineBoxRightEdge -Prefix $h.prefix -MonitoringLength $lineLimit
                         if ($edge -gt $usableRight) { $why = "line-off-screen: $fname line $($h.line) writes it, but its inline value box ends at about x $edge, the window shows up to $usableRight (estimate, PR #355: to be measured)" }
                     }
-                    if ($null -eq $why) { $entry.file = $c[0]; $entry.kind = 'pou-line'; $entry.line = [int]$h.line; $entry.inView = $true; break }
+                    if ($null -eq $why) { $entry.file = $c[0]; $entry.kind = 'pou-line'; $entry.line = [int]$h.line; $entry.inView = $true; if ($null -ne $declReason) { $entry['fallbackFrom'] = $declReason }; break }
                     if ($null -eq $lineReason) { $lineReason = $why }
                     continue
                 }
@@ -713,6 +726,7 @@ function Resolve-TcOnlineEvidence {
         if (-not $entry.inView -and $null -ne $outputOk) {
             $entry.file = $outputOk[0]; $entry.kind = 'pou-output-line'; $entry.line = $outputOk[1]; $entry.inView = $true
             $entry['valueLength'] = $outputOk[2]; $entry['monitoringStringLength'] = $MonitoringLength
+            if ($null -ne $declReason) { $entry['fallbackFrom'] = $declReason }
         }
         if (-not $entry.inView) {
             $other = if ($null -ne $lineReason) { $lineReason }

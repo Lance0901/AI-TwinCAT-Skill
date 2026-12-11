@@ -15,7 +15,8 @@ function Get-TcOnlineScreenshot {
           4. PLC not logged in (or login state unreadable)    PLC_NOT_LOGGED_IN (data.loggedIn false | null). Never logs in.
           5. a variable is not readable                       SYMBOL_NOT_FOUND (data.failed[] path / code; nothing opened, no image);
                                                               every failure NOT_CONNECTED (no ConnectAds) -> NOT_CONNECTED
-          6. the view could not be opened                     ONLINE_VIEW_FAILED
+          6. no path shows its value whole in a view          VALUE_NOT_IN_VIEW (data.pathViews[].reason; nothing opened or the image removed)
+             the view could not be opened                     ONLINE_VIEW_FAILED
           7. no window / the capture failed or is blank       SCREENSHOT_FAILED (no file is left behind)
              #340: the IDE main window is resolved once per call (DTE.MainWindow.HWnd, the window remembered at
              connect, else the largest unowned top-level window of the IDE process) and must be at least
@@ -40,10 +41,11 @@ function Get-TcOnlineScreenshot {
             at most 5 characters before and after the shot: the Value column of a default layout is about 58 px wide and
             shows 'ABCD... (PR #355 Verify r8 2026-12-11, 100 % scaling; a column the user widened is not known).
             Longer, or REAL / LREAL / enumeration: declaration-value-cut, then the := / => lines below are searched
-            (relative path in the POU itself).
+            (relative path in the POU itself); a line found then carries fallbackFrom = that reason.
           - anything deeper (GVL_Module.Arr[1].n, MAIN.fb.x): the GVL table shows it collapsed, so only a POU
             implementation line that writes the exact expression counts (kind pou-line): case-insensitive, a fixed
-            index literally ([1] = [1], [i] never), not in a comment, with :=, the value not longer than
+            index literally ([1] = [1], [i] never), not in a comment, not the formal parameter name of a call (in
+            _Probe(sShort => sShort) the first sShort is the FB output, PR #355 Verify r10), with :=, the value not longer than
             MonitoringStringLength (unknown: the editor default 10; else line-value-cut) and its box inside the window
             (else line-off-screen, estimate below). First the POU named by the first
             segment (path relative to it), then every other .TcPOU below the .plcproj folder (sorted). The line must be
@@ -57,13 +59,14 @@ function Get-TcOnlineScreenshot {
             value read before and after the shot is the same and not longer. Else output-not-adjusted /
             output-truncated / output-not-comparable (REAL / LREAL, enumeration) / output-changed-across-shot /
             output-off-screen / output-line-not-visible. No pixels are read for this.
-          - horizontal estimate (PR #355 Verify r8 2026-12-11, 100 % scaling; to be measured again at 80): a STRING
-            inline box is MonitoringStringLength characters wide whatever the value (8.1 px x N + 10), code is 8.8 px
-            per character from x 127. Right edge of the box = 127 + 8.8 x characters up to the end of the expression +
-            one STRING box per variable before it (a call target, keyword or typed literal gets none); past window
-            width - 60 -> line-off-screen / output-off-screen. At 80, fb(sOut => x) ends near x 1620.
+          - horizontal estimate (PR #355 Verify r8 / r10 2026-12-11, 100 % scaling, window pixels): a STRING inline
+            box is MonitoringStringLength characters wide whatever the value (7.983 px x N + 35: 673 px at 80, about
+            2070 px at 255), code is 9.0 px per character from x 524 (Solution Explorer docked on the left). Right edge
+            of the box = 524 + 9.0 x characters up to the end of the expression + one STRING box per variable before
+            it (a call target, keyword or typed literal gets none); past window width - 60 -> line-off-screen /
+            output-off-screen. r10 line 1 _Probe(sShort => sShort at 80: estimate 2078, measured 2075.
           Else reason line-not-visible / not-written-in-a-pou / no-source-file.
-        Paths without a view are in data.pathsWithoutView[]; no path with a view -> ONLINE_VIEW_FAILED (data.pathViews)
+        Paths without a view are in data.pathsWithoutView[]; no path with a view -> VALUE_NOT_IN_VIEW (data.pathViews)
         and no file is left. variablesInView = every path is in an image. View = Pou looks only at -PouFile.
 
         View = Watch (#340): the existing Watch window is photographed first (data.watchImagePath), but TcAuto cannot
@@ -285,10 +288,10 @@ function Get-TcOnlineScreenshot {
         }
         $noView = {
             # no picture shows a value: nothing is left on disk (#340)
-            param([string]$Why, $ViewFailures)
+            param([string]$Why, $ViewFailures, [string]$Code = 'ONLINE_VIEW_FAILED')
             foreach ($c in $captures) { Remove-Item -LiteralPath $c.imagePath -Force -ErrorAction SilentlyContinue }
             if ($null -ne $watchImagePath) { Remove-Item -LiteralPath $watchImagePath -Force -ErrorAction SilentlyContinue }
-            New-TcResult -Success $false -ErrorCode 'ONLINE_VIEW_FAILED' -Hint (Get-TcErrorHint -Code 'ONLINE_VIEW_FAILED') `
+            New-TcResult -Success $false -ErrorCode $Code -Hint (Get-TcErrorHint -Code $Code) `
                 -ErrorMessage "No evidence image: $Why" `
                 -Data ([PSCustomObject]@{ view = $View; watchIndex = $(if ($View -eq 'Watch') { $WatchIndex } else { $null }); watchFallback = $watchFallback; watchFallbackReason = $watchFallbackReason
                     pathViews = @($pathViews); pathsWithoutView = @($pathsWithoutView); visibleImplementationLines = $visibleLines; viewFailures = @($ViewFailures); watchError = $watchError; plcProjectFile = $plcEntry.projectFile })
@@ -303,7 +306,7 @@ function Get-TcOnlineScreenshot {
         }
         $shown = @($pathViews | Where-Object { $_.inView })
         if ($shown.Count -eq 0) {
-            return (& $noView "none of the $($Path.Count) path(s) shows its value in a POU / GVL online view: $(($pathViews | ForEach-Object { "$($_.path) ($($_.reason))" }) -join '; ')." @())
+            return (& $noView "none of the $($Path.Count) path(s) shows its value in a POU / GVL online view: $(($pathViews | ForEach-Object { "$($_.path) ($($_.reason))" }) -join '; ')." @() 'VALUE_NOT_IN_VIEW')
         }
         if ($View -eq 'Watch') {
             $wOut = & $sideOut "watch$WatchIndex"
@@ -392,7 +395,7 @@ function Get-TcOnlineScreenshot {
             if ($null -ne $why) { $pv.inView = $false; $pv.reason = $why; if ($pathsWithoutView -notcontains $pv.path) { $pathsWithoutView += $pv.path } }
         }
         if (@($pathViews | Where-Object { $_.inView }).Count -eq 0) {
-            return (& $noView "after the shot none of the $($Path.Count) path(s) shows its value: $(($pathViews | ForEach-Object { "$($_.path) ($($_.reason))" }) -join '; ')." @())
+            return (& $noView "after the shot none of the $($Path.Count) path(s) shows its value: $(($pathViews | ForEach-Object { "$($_.path) ($($_.reason))" }) -join '; ')." @() 'VALUE_NOT_IN_VIEW')
         }
         $unchanged = -not (@($values | Where-Object { $null -ne $_.PSObject.Properties['unchangedAcrossShot'] -and -not $_.unchangedAcrossShot }).Count -gt 0)
         $settledAll = -not (@($captures | Where-Object { $_.settled -eq $false }).Count -gt 0)

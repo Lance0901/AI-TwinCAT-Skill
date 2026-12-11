@@ -127,7 +127,7 @@ describe('tools.json (generated catalog)', () => {
     assert.equal(t.cmdlet, 'Get-TcOnlineScreenshot');
     assert.deepEqual(t.annotations, { readOnlyHint: true });
     assert.deepEqual(t.inputSchema.required, ['Path']);
-    for (const w of ['PLC_NOT_LOGGED_IN', 'SYMBOL_NOT_FOUND', 'IDE_MODAL_DIALOG', 'SCREENSHOT_FAILED', 'ONLINE_VIEW_FAILED', 'never writes']) {
+    for (const w of ['PLC_NOT_LOGGED_IN', 'SYMBOL_NOT_FOUND', 'IDE_MODAL_DIALOG', 'SCREENSHOT_FAILED', 'ONLINE_VIEW_FAILED', 'VALUE_NOT_IN_VIEW', 'never writes']) {
       assert.ok(t.description.toLowerCase().includes(w.toLowerCase()), `CaptureOnlineView description lacks ${w}`);
     }
     assert.equal(validateParams(t, { Path: ['MAIN.nCounter'] }).ok, true);
