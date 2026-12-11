@@ -1,0 +1,10 @@
+AddPou timeline (tcAuto f2699dd, IDE 82772 visible, UmRT_Default target, solution C:\T\t339v\ScienTech-Polar2\ScienTech-Polar2.sln)
+seq3 AddPou FB_InlineProbe -> MODAL_SCAN_INCOMPLETE (first modal scan 5 s)
+     GetIdeModalDialog TimeoutSec=30 -> scanComplete=true, dialog=null, scanMs 21130
+seq4 AddPou FB_InlineProbe (retry, standing consent) -> success 03:15:02-03:15:07Z, plcprojChanged=true
+     WritePouCode FB_InlineProbe declaration: VAR_OUTPUT sShort STRING(80) 30 chars, sLong STRING(300) 260 chars, nValue DINT 12345, fValue LREAL 3.25
+seq6 AddPou PRG_InlineProbe 03:15:20-03:15:42Z -> MODAL_SCAN_INCOMPLETE (5 s)
+     GetIdeModalDialog TimeoutSec=30 -> scanComplete=true, dialog=null, scanMs 19358
+seq7 AddPou PRG_InlineProbe (retry) 03:16:07-03:16:28Z -> MODAL_SCAN_INCOMPLETE again -> STOP per rule
+     CPU 29%, only IDE on machine was 82772; IDE window screenshot stop-addpou-modalscan.png (PrintWindow, no dialog visible)
+Not run: MAIN call / LinkProgramToTask, Build, SetTarget, EnableConfig, PlcLogin, CaptureOnlineView, ReadVariable
