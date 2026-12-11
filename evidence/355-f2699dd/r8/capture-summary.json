@@ -1,0 +1,6 @@
+{"tool":"CaptureOnlineView","seq":8,"startedAt":"2026-12-11T03:27:50.243Z","finishedAt":"2026-12-11T03:27:58.542Z","success":true,
+"imagePath":"C:\Temp\tcauto-355-verify\r8\pou-probe.png","sha256":"6aec381784ee396d2d384d633ddb298e11c6173ce9589d9202411b6a8e2f612a","width":2578,"height":1038,
+"settled":true,"frames":13,"settleMs":4758,"ignoredBlinks":5,"foregroundTouched":false,
+"pathViews":[{"path":"PRG_InlineProbe.sShort","kind":"pou-declaration","line":null,"inView":true,"reason":null},{"path":"PRG_InlineProbe.sLong","kind":"pou-declaration","line":null,"inView":true,"reason":null},{"path":"PRG_InlineProbe.nValue","kind":"pou-declaration","line":null,"inView":true,"reason":null},{"path":"PRG_InlineProbe.fValue","kind":"pou-declaration","line":null,"inView":true,"reason":null}],
+"values":{"sShort":"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123","sLong":"260 chars L000-56789..L025-56789","nValue":12345,"fValue":3.25},
+"valuesReadAfterShot":true,"valuesUnchangedAcrossShot":true,"variablesInView":true,"monitoringStringLength":{"known":true,"effectiveLength":255,"adjusted":true,"value":255}}
