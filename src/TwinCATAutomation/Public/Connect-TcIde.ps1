@@ -181,6 +181,12 @@ function Connect-TcIde {
                           solution platform (may differ from solutionPlatform, e.g. solution
                           'TwinCAT OS (x64)' -> project 'TwinCAT OS (ARMT2)')
         data.launchSec    seconds from starting a new IDE until its DTE answered (only when selectedBy = 'launched')
+        data.monitoringStringLength  #340: { adjusted, value, previousValue, effectiveLength, optionsFile, originalSha256,
+                          backupFile, reason }. Before it launches an IDE while no other TcXaeShell / devenv runs, the
+                          PLC options file gets MonitoringStringLength 255 (inline values on the right of => then show
+                          whole in CaptureOnlineView); Disconnect-TcIde -Quit restores the original. An attached IDE is
+                          never changed (adjusted false, not-launched-by-tcauto). docs/troubleshooting.md "MonitoringStringLength".
+        data.monitoringOptRecovery   #340: a change left by an IDE that no longer runs, restored (or not) at the start of this call
         data.ownedBySession  this session (or an earlier module instance / bridge, launched-ides.json) launched the IDE
         data.launchRecordWarning  launched-ides.json could not be read / written (only when that happened)
         data.takenOver / data.previousOwner  -TakeOverOrphan only (#196): true, and the ended owner
@@ -267,6 +273,14 @@ function Connect-TcIde {
     $script:TcSilentMode = $false
     $script:TcSilentModeOriginal = $null
     $script:TcSilentOriginalUnknown = $false
+    # #340: MonitoringStringLength (PLC text editor inline values) belongs to one IDE: forgotten here, set again below
+    # for an IDE this call launches (or the IDE an earlier launch raised it for). A backup left by an IDE that no
+    # longer runs (killed, closed with its last COM client, TcAuto ended before the quit) is put back first.
+    $script:TcMonitoringOptState = $null
+    $monitoringOpt = $null
+    $monitoringOptRecovery = $null
+    try { $monitoringOptRecovery = Resume-TcMonitoringOptResidual }
+    catch { $monitoringOptRecovery = [PSCustomObject]@{ action = 'restore-failed'; ideProcessId = $null; ownerProcessId = $null; restore = $null; reason = $_.Exception.Message } }
 
     # #210: -ProcessId binds exactly one IDE process; a takeover picks its IDE from the launch record
     $byProcessId = $PSBoundParameters.ContainsKey('ProcessId')
@@ -1004,6 +1018,17 @@ function Connect-TcIde {
         # found" and leaves an orphan IDE. Poll until Version + Solution are readable
         # (500 ms, max 60 s), then set UserControl so the IDE stays visible and does
         # not close when the COM reference is released.
+        # #340: the IDE reads MonitoringStringLength when it starts: raise it before the launch when no other IDE runs
+        # (Invoke-TcMonitoringOptPatch; never throws on purpose, a failure only means "not adjusted")
+        try { $monitoringOpt = Invoke-TcMonitoringOptPatch }
+        catch { $monitoringOpt = [PSCustomObject]@{ adjusted = $false; value = $null; previousValue = $null; effectiveLength = $null; optionsFile = $null; originalSha256 = $null; patchedSha256 = $null; backupFile = $null; reason = "error: $($_.Exception.Message)" } }
+        $undoMonitoringOpt = {
+            # the launch failed: put the original options file back now (nothing else is waiting for it)
+            if (-not $monitoringOpt.adjusted) { return '' }
+            $u = Restore-TcMonitoringOpt
+            if ($null -ne $u -and $u.restored) { return ' The MonitoringStringLength change was undone (options file SHA256 matches the original).' }
+            " MonitoringStringLength restore FAILED: $(if ($null -ne $u) { $u.error } else { 'no record' })."
+        }
         $swLaunch = [System.Diagnostics.Stopwatch]::StartNew()
         $launchTime = [DateTime]::Now
         try {
@@ -1011,7 +1036,9 @@ function Connect-TcIde {
             $dte = New-TcIdeInstance -ProgId $launchProgId
         }
         catch {
-            return New-TcResult -Success $false -ErrorMessage "Failed to launch TwinCAT IDE ($launchProgId): $($_.Exception.Message)" `
+            $launchErr = $_.Exception.Message
+            $undoNote = & $undoMonitoringOpt
+            return New-TcResult -Success $false -ErrorMessage "Failed to launch TwinCAT IDE ($launchProgId): $launchErr$undoNote" `
                 -ErrorCode 'IDE_LAUNCH_FAILED' -Hint (Get-TcErrorHint -Code 'IDE_LAUNCH_FAILED')
         }
 
@@ -1039,8 +1066,9 @@ function Connect-TcIde {
             $killed = @(Stop-TcLaunchedIde -Dte $dte -ProgId $launchProgId -StartedAfter $launchTime)
             $dte = $null
             $killedNote = if ($killed.Count -gt 0) { " Orphan process(es) stopped: $($killed -join ', ')." } else { '' }
+            $undoNote = & $undoMonitoringOpt
             return New-TcResult -Success $false `
-                -ErrorMessage "TwinCAT IDE ($launchProgId) was launched but DTE did not become ready within $launchTimeoutSec s (last error: $lastLaunchError).$killedNote" `
+                -ErrorMessage "TwinCAT IDE ($launchProgId) was launched but DTE did not become ready within $launchTimeoutSec s (last error: $lastLaunchError).$killedNote$undoNote" `
                 -ErrorCode 'IDE_LAUNCH_FAILED' -Hint (Get-TcErrorHint -Code 'IDE_LAUNCH_FAILED')
         }
 
@@ -1096,6 +1124,12 @@ function Connect-TcIde {
     $pidSource = if ($selectionReason -eq 'launched' -and $null -ne $chosen -and $ideInfo.Source -eq 'known-pid') { 'rot-identity' } else { [string]$ideInfo.Source }
     if ($selectionReason -eq 'launched') {
         $launchId = [guid]::NewGuid().ToString('N')
+        # #340: the raised MonitoringStringLength now belongs to this IDE process (restored once it no longer runs);
+        # with a guessed pid the record names that pid, without any pid it waits for this TcAuto process to end
+        if ($null -ne $monitoringOpt -and $monitoringOpt.adjusted -and $ideProcessId -gt 0) {
+            try { Set-TcMonitoringOptIde -ProcessId $ideProcessId -StartTime $(try { (Get-Process -Id $ideProcessId -ErrorAction Stop).StartTime } catch { $null }) }
+            catch { Write-Warning "Connect-TcIde: the MonitoringStringLength record could not be bound to IDE pid $ideProcessId ($($_.Exception.Message))" }
+        }
         if ($ideProcessId -gt 0 -and $pidSource -in 'rot-identity', 'main-window') {
             Add-TcLaunchedIde -ProcessId $ideProcessId
             # #136: remembered with the solution it was launched for (Find-TcSessionLaunchedIde)
@@ -1419,6 +1453,33 @@ function Connect-TcIde {
         Write-Verbose "Took over IDE pid $($oc.pid) for '$normalizedSolutionPath' from the ended TcAuto session (host pid $($takeover.hostPid)) (#196)"
     }
 
+    # #340: MonitoringStringLength of this IDE (CaptureOnlineView counts a value on the right of => only when it is known
+    # and the value is not longer): launched by this call -> the patch result; an IDE an earlier TcAuto launch raised it
+    # for (record of this pid) -> that value; anything else -> not adjusted.
+    $monRec = $null
+    if (-not ($selectionReason -eq 'launched' -and $null -ne $monitoringOpt) -and $ideProcessId -gt 0) {
+        try { $monRec = Read-TcMonitoringOptRecord } catch { $monRec = $null }
+        if ($null -ne $monRec -and [int]$monRec.ideProcessId -ne $ideProcessId) { $monRec = $null }
+    }
+    $monitoringReport = if ($selectionReason -eq 'launched' -and $null -ne $monitoringOpt) {
+        [PSCustomObject][ordered]@{ adjusted = [bool]$monitoringOpt.adjusted; value = $monitoringOpt.value; previousValue = $monitoringOpt.previousValue
+            effectiveLength = $monitoringOpt.effectiveLength; optionsFile = $monitoringOpt.optionsFile; originalSha256 = $monitoringOpt.originalSha256
+            backupFile = $monitoringOpt.backupFile; reason = $monitoringOpt.reason }
+    }
+    elseif ($null -ne $monRec) {
+        [PSCustomObject][ordered]@{ adjusted = $true; value = [int]$monRec.value; previousValue = $monRec.previousValue; effectiveLength = [int]$monRec.value
+            optionsFile = [string]$monRec.optionsFile; originalSha256 = [string]$monRec.originalSha256; backupFile = (Get-TcMonitoringOptBackupFile)
+            reason = 'raised when TcAuto launched this IDE earlier (record of this pid); restored after it exits' }
+    }
+    else {
+        [PSCustomObject][ordered]@{ adjusted = $false; value = $null; previousValue = $null; effectiveLength = $null; optionsFile = $null; originalSha256 = $null
+            backupFile = $null; reason = "not-launched-by-tcauto: this call attached an IDE it did not launch (selectedBy '$selectionReason'); its options are not changed" }
+    }
+    $script:TcMonitoringOptState = if ($ideProcessId -gt 0) {
+        [PSCustomObject]@{ ideProcessId = $ideProcessId; effectiveLength = $monitoringReport.effectiveLength; adjusted = $monitoringReport.adjusted
+            value = $monitoringReport.value; reason = $monitoringReport.reason }
+    } else { $null }
+
     $data = [PSCustomObject]@{
         progId              = $usedProgId
         progIdSelectedBy    = $progIdSelectedBy
@@ -1550,5 +1611,8 @@ function Connect-TcIde {
 
     $data | Add-Member -NotePropertyName 'connectSec' -NotePropertyValue ([math]::Round($swTotal.Elapsed.TotalSeconds, 1))
     $data | Add-Member -NotePropertyName 'modalScanRetried' -NotePropertyValue ([bool]$modalScanRetried) -Force   # #230
+    # #340: MonitoringStringLength of this IDE, and a leftover change that was put back (or could not be) at the start of this call
+    $data | Add-Member -NotePropertyName 'monitoringStringLength' -NotePropertyValue $monitoringReport -Force
+    if ($null -ne $monitoringOptRecovery) { $data | Add-Member -NotePropertyName 'monitoringOptRecovery' -NotePropertyValue $monitoringOptRecovery -Force }
     New-TcResult -Success $true -Data $data
 }

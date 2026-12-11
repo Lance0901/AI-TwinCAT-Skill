@@ -90,6 +90,11 @@ function Disconnect-TcIde {
         data.reason ('not connected' when there was nothing to quit), data.modalScanRetried / data.modalScanBudgetSec
         (#340, whenever the modal-dialog scan ran: the 5 s scan was repeated with -ModalScanTimeoutSec), data.launchRecordWarning
         (launched-ides.json could not be read / written).
+        data.monitoringOptRestore (#340, only for an IDE Connect-TcIde launched and raised MonitoringStringLength for):
+        after a quit / kill the original PLC options file is written back once the process exited (up to 30 s):
+        restored, sha256Match, originalSha256, restoredSha256, sha256BeforeRestore, error (the message then says
+        "MonitoringStringLength NOT restored"); without -Quit: pending (the next Connect-TcIde restores it after the
+        IDE exited). docs/troubleshooting.md "MonitoringStringLength".
         Always (#233): data.silentModeRestored (the SilentMode value written back - false is the normal original, NOT a failure; $null = nothing
         written: quit / killed / nothing to restore), data.silentModeReadBack (the value the IDE reported afterwards, #336) and
         data.silentModeRestoreOk (a value was written and the readback equals it), data.silentModeOriginalUnknown (true = the
@@ -351,6 +356,30 @@ function Disconnect-TcIde {
     # (IDE_ATTACH_CONSENT_REQUIRED). The early returns above keep the connection and the consent.
     if ($ideProcessId -gt 0) { Remove-TcIdeAttachConsent -ProcessId $ideProcessId }
 
+    # #340: Connect-TcIde raised MonitoringStringLength in the PLC options file for an IDE it launched. The IDE writes
+    # that file again when it exits, so the original is put back only after the process is gone (waits up to
+    # $script:TcMonitoringOptExitWaitSec s); a failure is reported in data.monitoringOptRestore and the message.
+    function Add-MonitoringOptRestore([object]$D, [bool]$IdeGone) {
+        $res = $null
+        if ($IdeGone) {
+            try { $res = Complete-TcMonitoringOptRestore -ProcessId $ideProcessId }
+            catch { $res = [PSCustomObject]@{ restored = $false; sha256Match = $false; error = $_.Exception.Message } }
+        }
+        else {
+            $rec = $null; try { $rec = Read-TcMonitoringOptRecord } catch { $rec = $null }
+            if ($null -ne $rec -and $ideProcessId -gt 0 -and [int]$rec.ideProcessId -eq $ideProcessId) {
+                $res = [PSCustomObject]@{ restored = $false; pending = $true; value = $rec.value; optionsFile = [string]$rec.optionsFile
+                    error = $null; note = "IDE pid $ideProcessId keeps running with MonitoringStringLength $($rec.value); the next Connect-TcIde after it exited puts the original options file back" }
+            }
+        }
+        if ($null -eq $res) { return }
+        $D | Add-Member -NotePropertyName 'monitoringOptRestore' -NotePropertyValue $res -Force
+        if ($IdeGone -and -not $res.restored -and $null -ne $D.PSObject.Properties['message']) {
+            $D.message = "$($D.message) MonitoringStringLength NOT restored: $($res.error)"
+        }
+    }
+    $script:TcMonitoringOptState = $null
+
     # Forget the IDE identity. Not done on the failure paths, so a following
     # `Disconnect-TcIde -Quit -Kill` still knows which process to kill.
     function Clear-IdeIdentity {
@@ -365,6 +394,7 @@ function Disconnect-TcIde {
         $plain = [PSCustomObject]@{ message = $(if ($null -ne $silentRestoreError) { "Disconnected from TwinCAT IDE; $silentRestoreError." } else { 'Disconnected from TwinCAT IDE.' }) }
         Add-SilentRestoreData $plain
         if ($null -ne $handedToUser) { $plain | Add-Member -NotePropertyName 'hiddenIdeHandedToUser' -NotePropertyValue $handedToUser }
+        Add-MonitoringOptRestore $plain $false
         return New-TcResult -Success $true -Data $plain
     }
 
@@ -379,6 +409,7 @@ function Disconnect-TcIde {
         if ($ideProcessId -gt 0) { $null = Remove-TcLaunchRecord -ProcessId $ideProcessId }
         Clear-IdeIdentity
         $data.message = 'Disconnected and IDE quit.'
+        Add-MonitoringOptRestore $data $true
         return New-TcResult -Success $true -Data (Add-LaunchRecordWarning $data)
     }
 
@@ -412,6 +443,7 @@ function Disconnect-TcIde {
         Clear-IdeIdentity
         $data | Add-Member -NotePropertyName 'alreadyExited' -NotePropertyValue $true
         $data.message = "Disconnected; IDE pid $ideProcessId had already exited, nothing to kill."
+        Add-MonitoringOptRestore $data $true
         return New-TcResult -Success $true -Data (Add-LaunchRecordWarning $data)
     }
     $procName = [string]$proc.ProcessName
@@ -448,5 +480,6 @@ function Disconnect-TcIde {
     Clear-IdeIdentity
     $data.killed = $true
     $data.message = "Disconnected; IDE could not be quit and was killed (pid $ideProcessId)."
+    Add-MonitoringOptRestore $data $true
     New-TcResult -Success $true -Data (Add-LaunchRecordWarning $data)
 }

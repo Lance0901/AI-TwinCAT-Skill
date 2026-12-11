@@ -16,6 +16,9 @@
 #      Watch image note, values before / after the shot, a struct value omitted from values (MCP stdout overflow)
 #   K  #340 r3: the settle loop itself on synthetic frames: static, blinking caret, blinking icon (A-B-A), alpha-only
 #      noise, a value cell changing once / all the time
+#   L  #340 a scalar on the right of => counts only when TcAuto set MonitoringStringLength for the connected IDE and the
+#      value (before and after the shot) is not longer and did not change; else output-not-adjusted / output-truncated /
+#      output-not-comparable / output-changed-across-shot, and with no other path ONLINE_VIEW_FAILED, no file
 #   powershell.exe -NoProfile -File tests/Unit/online-screenshot-333.ps1
 # Exit code = number of failed checks.
 $ErrorActionPreference = 'Stop'
@@ -275,7 +278,7 @@ Check 'I1 array element of a GVL written with := on MAIN line 4 -> pou-line, MAI
 
 Reset-Cfg
 $r = Get-TcOnlineScreenshot -Path 'GVL_Module.Arr[2].n', 'GVL_Module.Out[1].t' -OutPath (Out 'i2.png')
-Check 'I2 only on the right of => -> output-only, ONLINE_VIEW_FAILED, nothing opened, no file' ($r.success -eq $false -and $r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Arr[2].n').reason -match '^output-only' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-only' -and (@($r.data.pathsWithoutView) -join ',') -eq 'GVL_Module.Arr[2].n,GVL_Module.Out[1].t' -and -not ($global:Calls -match '^(open|capture)') -and -not (Test-Path (Out 'i2.png')) -and -not (Test-Path (Out 'i2-watch1.png'))) ($r | ConvertTo-Json -Compress -Depth 5)
+Check 'I2 only on the right of => and TcAuto did not launch this IDE -> output-not-adjusted, ONLINE_VIEW_FAILED, nothing opened, no file' ($r.success -eq $false -and $r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Arr[2].n').reason -match '^output-not-adjusted: MAIN.TcPOU line 5 .*did not launch this IDE' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-not-adjusted: MAIN.TcPOU line 1 ' -and (@($r.data.pathsWithoutView) -join ',') -eq 'GVL_Module.Arr[2].n,GVL_Module.Out[1].t' -and -not ($global:Calls -match '^(open|capture)') -and -not (Test-Path (Out 'i2.png')) -and -not (Test-Path (Out 'i2-watch1.png'))) ($r | ConvertTo-Json -Compress -Depth 5)
 
 Reset-Cfg
 $r = Get-TcOnlineScreenshot -Path 'GVL_Module.Cmt[1].n', 'GVL_Module.Cmt[2].n', 'GVL_Module.Arr[3].n', 'GVL_Module.Arr[1]' -OutPath (Out 'i3.png')
@@ -375,6 +378,55 @@ Check 'K6 a value cell that keeps changing -> not settled after 10 s, 41 frames,
 $d = [TcAutomation.WindowCapture4]::Diff($base, $caretOn, $W)
 Check 'K7 Diff: 38 px in a 2 x 19 box at 40,20; IsSteady true; a 40 x 15 box is not steady' (($d -join ',') -eq '38,40,20,2,19' -and [TcAutomation.WindowCapture4]::IsSteady($d) -and -not [TcAutomation.WindowCapture4]::IsSteady([TcAutomation.WindowCapture4]::Diff($base, $valueCell, $W))) ($d -join ',')
 Check 'K8 pixel hash ignores the alpha byte' ([TcAutomation.WindowCapture4]::PixelHash($base) -eq [TcAutomation.WindowCapture4]::PixelHash($alphaNoise)) ''
+
+# --- L #340 => with MonitoringStringLength ------------------------------------------------------
+function Set-Monitoring($State) { & $mod { param($s) $script:TcMonitoringOptState = $s } $State }
+$utc = '20261210185923846'   # 17 characters, STRING(20) of PR #355 Verify r3 (MAIN line 1)
+Reset-Cfg; $global:Cfg.readValues = @{ 'GVL_Module.Out[1].t' = $utc }
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 255; adjusted = $true; value = 255; reason = $null })
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Out[1].t' -OutPath (Out 'l1.png')
+$v = PV $r 'GVL_Module.Out[1].t'
+Check 'L1 TcAuto set 255 for this IDE, 17-character STRING on the right of => on MAIN line 1 -> pou-output-line, image, variablesInView' ($r.success -and $v.kind -eq 'pou-output-line' -and $v.line -eq 1 -and $v.inView -and $v.valueLength -eq 17 -and $v.monitoringStringLength -eq 255 -and $r.data.variablesInView -and $r.data.monitoringStringLength.known -and $r.data.monitoringStringLength.effectiveLength -eq 255 -and (Test-Path (Out 'l1.png')) -and ($global:Calls -contains 'open:Pou:MAIN.TcPOU')) ($r.data | ConvertTo-Json -Compress -Depth 4)
+
+Reset-Cfg; $global:Cfg.readValues = @{ 'GVL_Module.Out[1].t' = $utc }
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 10; adjusted = $false; value = $null; reason = 'other-ide-running: TcXaeShell 777' })
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Out[1].t' -OutPath (Out 'l2.png')
+Check 'L2 known length 10, value 17 characters -> output-truncated (17 / 10), ONLINE_VIEW_FAILED, nothing opened, no file' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-truncated: MAIN.TcPOU line 1 .*17 characters.*first 10' -and -not ($global:Calls -match '^(open|capture)') -and -not (Test-Path (Out 'l2.png'))) ($r | ConvertTo-Json -Compress -Depth 5)
+
+Reset-Cfg; $global:Cfg.readValues = @{ 'GVL_Module.Out[1].t' = '2026' }
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 5555; effectiveLength = 255; adjusted = $true; value = 255; reason = $null })
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Out[1].t' -OutPath (Out 'l3.png')
+Check 'L3 the 255 belongs to another IDE pid (5555, connected 4242) -> output-not-adjusted naming both pids, even for a short value' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-not-adjusted: .*IDE pid 5555, not to the connected IDE 4242' -and -not (Test-Path (Out 'l3.png'))) ((PV $r 'GVL_Module.Out[1].t') | ConvertTo-Json -Compress)
+
+Reset-Cfg; $global:Cfg.readValues = @{ 'GVL_Module.Out[1].t' = [double]1.5 }
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 255; adjusted = $true; value = 255; reason = $null })
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Out[1].t' -OutPath (Out 'l4.png')
+Check 'L4 REAL on the right of => -> output-not-comparable (rounded on screen), no file' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-not-comparable' -and -not (Test-Path (Out 'l4.png'))) ((PV $r 'GVL_Module.Out[1].t') | ConvertTo-Json -Compress)
+
+# the value read after the shot differs from the one before: the picture cannot be matched to it
+Reset-Cfg; $global:ReadN = 0
+$global:Cfg.read = { param($p)
+    $global:ReadN++
+    $val = if ($global:ReadN -eq 1) { '20261210185923846' } else { $global:Cfg.secondValue }
+    [PSCustomObject]@{ success = $true; data = [PSCustomObject]@{ path = [string]@($p)[0]; value = $val; type = 'STRING(20)'; reconnected = $false } } }
+$global:Cfg.secondValue = '20261210185950066'
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Out[1].t' -OutPath (Out 'l5.png')
+Check 'L5 value changed across the shot -> output-changed-across-shot, ONLINE_VIEW_FAILED, the image is removed' ($r.error.code -eq 'ONLINE_VIEW_FAILED' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-changed-across-shot' -and ($global:Calls -contains 'open:Pou:MAIN.TcPOU') -and -not (Test-Path (Out 'l5.png'))) ($r | ConvertTo-Json -Compress -Depth 5)
+
+Reset-Cfg; $global:Cfg.readValues = @{ 'GVL_Module.Out[1].t' = $utc; 'GVL_Module.Arr[1].n' = 3 }
+Set-Monitoring ([PSCustomObject]@{ ideProcessId = 4242; effectiveLength = 10; adjusted = $false; value = $null; reason = 'already-large-enough' })
+$r = Get-TcOnlineScreenshot -Path 'GVL_Module.Arr[1].n', 'GVL_Module.Out[1].t' -OutPath (Out 'l6.png')
+Check 'L6 one := path in view, the => path truncated -> success, the => path in pathsWithoutView, variablesInView false' ($r.success -and (PV $r 'GVL_Module.Arr[1].n').kind -eq 'pou-line' -and (PV $r 'GVL_Module.Out[1].t').reason -match '^output-truncated' -and (@($r.data.pathsWithoutView) -join ',') -eq 'GVL_Module.Out[1].t' -and $r.data.variablesInView -eq $false) ($r.data.pathViews | ConvertTo-Json -Compress)
+Set-Monitoring $null
+
+$t = { param($e) & $mod { param($x) ConvertTo-TcInlineValueText -Entry $x } $e }
+Check 'L7 inline text: BOOL -> TRUE, DINT -> invariant digits, STRING as is, enum / LREAL / error -> not comparable' (
+    (& $t ([PSCustomObject]@{ path = 'a'; value = $true; type = 'BOOL' })) -eq 'TRUE' -and
+    (& $t ([PSCustomObject]@{ path = 'a'; value = [int]-2147483648; type = 'DINT' })) -eq '-2147483648' -and
+    (& $t ([PSCustomObject]@{ path = 'a'; value = 'abc'; type = 'STRING(80)' })) -eq 'abc' -and
+    $null -eq (& $t ([PSCustomObject]@{ path = 'a'; value = 2; name = 'eRun'; type = 'E_State' })) -and
+    $null -eq (& $t ([PSCustomObject]@{ path = 'a'; value = [double]2; type = 'LREAL' })) -and
+    $null -eq (& $t ([PSCustomObject]@{ path = 'a'; error = 'x' }))) ''
 
 # --- E exports and source guard ----------------------------------------------------------------
 Check 'E1 cmdlet exported' ($null -ne (Get-Command -Module TwinCATAutomation -Name Get-TcOnlineScreenshot -ErrorAction SilentlyContinue)) ''

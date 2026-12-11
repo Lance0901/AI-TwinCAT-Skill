@@ -38,13 +38,19 @@ function Get-TcOnlineScreenshot {
             (kind gvl-top-level | pou-declaration)
           - anything deeper (GVL_Module.Arr[1].n, MAIN.fb.x): the GVL table shows it collapsed, so only a POU
             implementation line that writes the exact expression counts (kind pou-line): case-insensitive, a fixed
-            index literally ([1] = [1], [i] never), not in a comment, not on the right of => (an output assignment
-            has no inline value, PR #355 Verify 2026-12-11). First the POU named by the first segment (path relative
-            to it), then every other .TcPOU below the .plcproj folder (sorted). The line must be within the lines a
-            freshly opened editor shows: floor((window height - 461) / 19), data.visibleImplementationLines
+            index literally ([1] = [1], [i] never), not in a comment, with :=. First the POU named by the first
+            segment (path relative to it), then every other .TcPOU below the .plcproj folder (sorted). The line must be
+            within the lines a freshly opened editor shows: floor((window height - 461) / 19), data.visibleImplementationLines
             (measured 2026-12-11 TcXaeShell 4026.22, 2578 x 1038 window: line 1 at y 408, 53 px below the last line,
-            19 px per line; a file already open and scrolled keeps its own position). Else reason line-not-visible /
-            output-only / not-written-in-a-pou / no-source-file.
+            19 px per line; a file already open and scrolled keeps its own position).
+          - without such a := line, a visible line with the expression on the right of => (an output assignment; the
+            editor shows the first MonitoringStringLength characters of a scalar there, default 10, PR #355 Verify r3
+            2026-12-11) counts (kind pou-output-line, valueLength, monitoringStringLength) only when TcAuto knows that
+            length for the connected IDE (Connect-TcIde launched it and raised it, data.monitoringStringLength) and the
+            value read before and after the shot is the same and not longer. Else output-not-adjusted /
+            output-truncated / output-not-comparable (REAL / LREAL, enumeration) / output-changed-across-shot /
+            output-line-not-visible. No pixels are read for this.
+          Else reason line-not-visible / not-written-in-a-pou / no-source-file.
         Paths without a view are in data.pathsWithoutView[]; no path with a view -> ONLINE_VIEW_FAILED (data.pathViews)
         and no file is left. variablesInView = every path is in an image. View = Pou looks only at -PouFile.
 
@@ -61,7 +67,8 @@ function Get-TcOnlineScreenshot {
         readAt (ISO 8601) } (same conversion as Read-TcVariable: IEC literal for TIME/DATE, enum name in name),
         valuesReadAfterShot (true: read after the image was saved, so a fast-changing variable can differ from the
         picture), valuesUnchangedAcrossShot, imagesSettled, watchImage { settled, sha256, capturedAt, sameImageAs },
-        watchImageNote, variablesInView, viewNote, window, foregroundTouched (always false).
+        watchImageNote, variablesInView, monitoringStringLength { known, effectiveLength, adjusted, value, reason }, viewNote,
+        window, foregroundTouched (always false).
     .PARAMETER Path
         Variable path(s) to show, e.g. "MAIN.fbCylinder.eState". Every path must be readable (ADS) before anything is opened.
     .PARAMETER View
@@ -211,8 +218,14 @@ function Get-TcOnlineScreenshot {
             $scalar[[string]$e.path] = ($null -eq $v -or $v -is [string] -or $v -is [System.ValueType])
         }
         $visibleLines = Get-TcVisibleImplementationLines -WindowHeight ([int]$window.height)
+        # #340: a value on the right of => is in the picture only when the editor shows it whole: TcAuto knows the
+        # MonitoringStringLength of this IDE (it raised it when it launched the IDE, Connect-TcIde) and the value is not longer
+        $monitoring = Get-TcMonitoringEffectiveLength
+        $outputText = @{}
+        foreach ($e in $preEntries) { if ($null -ne $e) { $outputText[[string]$e.path] = ConvertTo-TcInlineValueText -Entry $e } }
         $pathViews = @(Resolve-TcOnlineEvidence -PlcProjectFile $plcEntry.projectFile -Path $Path -Scalar $scalar -VisibleLines $visibleLines `
-                -PouFile $(if ($View -eq 'Pou') { $PouFile } else { $null }))
+                -PouFile $(if ($View -eq 'Pou') { $PouFile } else { $null }) -OutputText $outputText `
+                -MonitoringLength $(if ($monitoring.known) { [int]$monitoring.effectiveLength } else { 0 }) -MonitoringReason ([string]$monitoring.reason))
         $pathsWithoutView = @($pathViews | Where-Object { -not $_.inView } | ForEach-Object { $_.path })
         $captures = @()
         $watchImage = $null
@@ -323,6 +336,21 @@ function Get-TcOnlineScreenshot {
                 }
                 [PSCustomObject]$o
             })
+        # #340: a value on the right of => counts only when it is the same before and after the shot and still not longer than
+        # MonitoringStringLength (the picture taken in between then shows exactly the value read)
+        $postByPath = @{}; foreach ($e in $postEntries) { if ($null -ne $e) { $postByPath[[string]$e.path] = $e } }
+        foreach ($pv in $pathViews) {
+            if ($pv.kind -ne 'pou-output-line' -or -not $pv.inView) { continue }
+            $vo = @($values | Where-Object { $_.path -eq $pv.path }) | Select-Object -First 1
+            $postText = if ($postByPath.ContainsKey($pv.path)) { ConvertTo-TcInlineValueText -Entry $postByPath[$pv.path] } else { $null }
+            $why = $null
+            if ($null -eq $vo -or -not $vo.unchangedAcrossShot) { $why = "output-changed-across-shot: the value read before and after the shot differs, so the inline value on the right of => in $([System.IO.Path]::GetFileName($pv.file)) line $($pv.line) cannot be matched to it" }
+            elseif ($null -eq $postText -or ([string]$postText).Length -gt [int]$monitoring.effectiveLength) { $why = "output-truncated: the value read after the shot has $(([string]$postText).Length) characters, the editor shows the first $($monitoring.effectiveLength) (MonitoringStringLength)" }
+            if ($null -ne $why) { $pv.inView = $false; $pv.reason = $why; if ($pathsWithoutView -notcontains $pv.path) { $pathsWithoutView += $pv.path } }
+        }
+        if (@($pathViews | Where-Object { $_.inView }).Count -eq 0) {
+            return (& $noView "after the shot none of the $($Path.Count) path(s) shows its value: $(($pathViews | ForEach-Object { "$($_.path) ($($_.reason))" }) -join '; ')." @())
+        }
         $unchanged = -not (@($values | Where-Object { $null -ne $_.PSObject.Properties['unchangedAcrossShot'] -and -not $_.unchangedAcrossShot }).Count -gt 0)
         $settledAll = -not (@($captures | Where-Object { $_.settled -eq $false }).Count -gt 0)
         $first = $captures[0]
@@ -352,7 +380,8 @@ function Get-TcOnlineScreenshot {
                 valuesUnchangedAcrossShot  = $unchanged
                 imagesSettled              = $settledAll
                 variablesInView            = ($pathsWithoutView.Count -eq 0)
-                viewNote                   = "variablesInView is true when every path is in an image (data.pathViews): a first-level GVL / POU variable in its declaration table, anything deeper only on a POU implementation line that writes it with := (not =>) within lines 1..$visibleLines of a freshly opened editor (window height $($window.height) px; a file that was already open and scrolled can show other lines)."
+                monitoringStringLength     = $monitoring
+                viewNote                   = "variablesInView is true when every path is in an image (data.pathViews): a first-level GVL / POU variable in its declaration table, anything deeper only on a POU implementation line that writes it with := (on the right of => only when MonitoringStringLength is known and the value is not longer) within lines 1..$visibleLines of a freshly opened editor (window height $($window.height) px; a file that was already open and scrolled can show other lines)."
                 window                     = $window
                 foregroundTouched          = $false
             })

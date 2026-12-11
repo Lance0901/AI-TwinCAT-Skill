@@ -1819,11 +1819,25 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **`View=Watch` 的情況(#340)**:Watch 視窗的內容 DTE 讀不到也加不進去(`PLC.AddWatch` 只吃編輯器目前的選取),所以拍完現有的 Watch(`data.watchImagePath`)後，會改拍能顯示值的 POU / GVL online 畫面，回 `data.view = Pou`、`watchFallback = true`。沒有任何 path 看得到值，或那些檔一張都拍不到，才回這個錯誤;Watch 圖也會刪掉，空的 Watch 圖不算證據。
 - **哪個畫面算看得到值(#340,`data.pathViews[]`)**:每個 path 回 `file`、`kind`、`line`、`inView`、`reason`,看不到的放進 `data.pathsWithoutView`,全部看得到 `variablesInView = true`。`View=Pou` 只看 `-PouFile`。
   - GVL / POU 第一層的單一變數(`GVL_Module.bRun`、`MAIN.a`):拍那個檔，宣告表格裡有值(`gvl-top-level` / `pou-declaration`)。
-  - 陣列元素、結構成員(`GVL_Module.Chamber_Control[1].HeartbeatIndex`):GVL 表格裡是收合的，不算。改到 `.plcproj` 目錄下的 `.TcPOU` 實作區用文字找(先找 Path 第一段那個 POU,用相對路徑；再找其他 POU,依檔名排序):大小寫不分，固定索引要一字不差(`[1]` 對 `[1]`,`[i]` 不算),註解不算,`=>` 右邊依規則不算(PR #355 Verify 2026-12-11:MAIN 第 15–22 行的 struct 輸出沒有行內值，第 1 行 STRING 純量的 `=>` 右邊則有，要不要算還沒定)。找到的行是 `pou-line`。
+  - 陣列元素、結構成員(`GVL_Module.Chamber_Control[1].HeartbeatIndex`):GVL 表格裡是收合的，不算。改到 `.plcproj` 目錄下的 `.TcPOU` 實作區用文字找(先找 Path 第一段那個 POU,用相對路徑；再找其他 POU,依檔名排序):大小寫不分，固定索引要一字不差(`[1]` 對 `[1]`,`[i]` 不算),註解不算。找到的行是 `pou-line`。
+  - `=>` 右邊(輸出參數)(#340):沒有可見的 `:=` 行時才看。編輯器在 `=>` 右邊也會顯示純量的行內值，但只顯示前 MonitoringStringLength 個字元(預設 10;PR #355 Verify r3 2026-12-11,MAIN 第 1 行 STRING(20) 只看到 '2026121018')。所以只有同時符合下面幾點才算(`pou-output-line`,附 `valueLength`、`monitoringStringLength`):
+    - TcAuto 知道這個 IDE 的長度：IDE 是 `Connect-TcIde` 自己啟動的(見下面「MonitoringStringLength」),`data.monitoringStringLength.known = true`。接別人或本來就開著的 IDE,或啟動時有其他 IDE 開著而沒調，都回 `output-not-adjusted`。
+    - 值的字元數 ≤ 這個長度(拍照前、後讀的值都算):超過回 `output-truncated`(寫出字元數和長度)。不讀像素，只比字元數。
+    - 值可以逐字比對:REAL / LREAL(畫面依 MonitoringFloatPrecision 四捨五入)、列舉(畫面是名稱)回 `output-not-comparable`。
+    - 拍照前後讀到同一個值：不同回 `output-changed-across-shot`;全部 path 都因此看不到時回 `ONLINE_VIEW_FAILED`,圖會刪掉。
+    - 那一行在可見行數內：否則 `output-line-not-visible`。
   - 值本身是 struct / FB / 陣列：行內和表格都不會有值,`not-a-scalar`。
   - 可見行數 `data.visibleImplementationLines = floor((視窗高 − 461) / 19)`:實測 2026-12-11(G16,TcXaeShell 4026.22,視窗 2578x1038)實作第 1 行在 y = 408,最後一行下方留 53 px(捲軸、狀態列),縮放 100% 行距 19 px,所以 1038 px 高可見第 1–30 行。前提是檔案剛打開、停在第 1 行；檔案原本就開著且捲動過時不成立。行號超出範圍回 `line-not-visible`。
-  - 其他原因：`output-only`(只出現在 `=>` 右邊，依規則不算，畫面上可能還是有行內值)、`not-written-in-a-pou`(沒有 POU 寫這個完整運算式)、`no-source-file`(找不到第一段的檔)。
+  - 其他原因:`not-written-in-a-pou`(沒有 POU 寫這個完整運算式)、`no-source-file`(找不到第一段的檔)。
 - **下一步**:`GetIdeModalDialog` 確認沒有 dialog;`View=Pou` 的 `PouFile` 要是這個 solution 的 `.TcPOU` 絕對路徑。回報 `data.error`,不要改用 GUI。
+
+### MonitoringStringLength(行內值長度，#340)
+
+- **是什麼**:PLC 文字編輯器的行內值只顯示前 N 個字元(Tools > Options > TwinCAT > PLC Environment > Text editor > Monitoring 的「String length」,預設 10)。存在使用者選項檔 `%LOCALAPPDATA%\Beckhoff\TwinCAT\PlcEngineering\Options\TwinCAT PLC ControlUser.opt`,`UserRoot` 下 key `{E364D5B6-081C-495e-B183-7B798ACF5144}` 的 `Values`:`<Entry><Key><Single Type="string">MonitoringStringLength</Single></Key><Value><Single Type="int">40</Single></Value></Entry>`(格式經 PR #355 Verify 實測,2026-12-11 G16)。IDE 啟動時讀，Quit 時整個檔重寫。同一個 Windows 使用者的所有 TwinCAT IDE 共用這個檔。Automation Interface 設不到(`ITcAutomationSettings` 只有 `SilentMode`,PLC 的 Options 頁沒有 `DTE.Properties`)。
+- **TcAuto 怎麼做**:`Connect-TcIde` 要自己啟動 IDE、而且這台沒有其他 TcXaeShell / devenv 在跑時，在啟動前把值調成 **255**(`IEC` 字串函式處理的最長 `STRING(255)`;不帶長度的 `STRING` 是 80;行內欄位寬度跟著顯示的值走，短的值不會變寬)。其他 key 保留，原本就有 `MonitoringStringLength` 就改值，已經 ≥ 255 就不動(`already-large-enough`,長度照讀到的算)。接別人或已開著的 IDE、有其他 IDE 在跑(`other-ide-running`)、選項檔不存在或讀不懂，都不改，`=>` 照舊不算。`data.monitoringStringLength`:`adjusted`、`value`、`previousValue`、`effectiveLength`、`originalSha256`、`backupFile`、`reason`。
+- **備份與還原**:改之前原檔整份存到 state 資料夾(`%TEMP%\TwinCATAutomation\monitoring-opt.backup`,紀錄 `monitoring-opt.json`,讀回 SHA256 對得上才改)。`Disconnect-TcIde -Quit`(或 `-Quit -Kill`)等 IDE 行程真的結束(它結束時會重寫選項檔，最多等 30 s)再把原檔寫回，讀回 SHA256 要等於原檔:`data.monitoringOptRestore` 的 `restored`、`sha256Match`、`originalSha256`、`restoredSha256`、`sha256BeforeRestore`(IDE 結束時寫的那份)。還原失敗不刪備份，訊息寫「MonitoringStringLength NOT restored」。不帶 `-Quit` 的 Disconnect 不還原(IDE 還在跑),回 `monitoringOptRestore.pending`。
+- **殘留**:IDE 被殺、隱藏 IDE 跟著 bridge 關掉、TcAuto 在 Quit 前掛掉時，紀錄會留著。下一次 `Connect-TcIde` 一開始就檢查：紀錄的 IDE(pid + 啟動時間)已經不在就還原，結果在 `data.monitoringOptRestore` 的同一組欄位，放在 `data.monitoringOptRecovery`(`action` = `restored` / `restore-failed` / `pending`)。IDE 還在跑就留著(`pending`),也不會再改第二次(`previous-adjustment-pending`)。
+- **下一步**:`restore-failed` 時把 `data.monitoringOptRecovery` / `monitoringOptRestore` 回報給使用者；備份檔還在，不要手動刪 `monitoring-opt.json`,也不要自己改選項檔。
 
 ### SCREENSHOT_FAILED
 
