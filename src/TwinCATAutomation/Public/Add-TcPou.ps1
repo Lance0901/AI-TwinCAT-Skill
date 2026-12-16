@@ -12,6 +12,15 @@ function Add-TcPou {
         Tree path of the folder the POU is created in, e.g. TIPC^<Plc>^<Plc> Project^POUs
         (same format on 4024 and 4026). Auto-detected if omitted: <Plc> Project^POUs, or the
         <Plc> Project node itself when it has no POUs folder (see data.folderPath).
+    .PARAMETER ModalScanTimeoutSec
+        Upper bound in seconds (1..60, default 60) of the second modal-dialog scan (#354, same name and
+        default as Build-TcProject) before CreateChild and again before Project.Save. The first scan has 5 s; only when
+        it runs out of time is the IDE scanned once more with this budget: a large solution in a visible IDE
+        needs 12-21 s per scan (Polar2, 2026-12-10 / 12-11, G16, VS2022 and XAE 4026.22). Both scans share
+        the 240 s of the call. Still incomplete before CreateChild -> MODAL_SCAN_INCOMPLETE, nothing created;
+        before Project.Save -> MODAL_SCAN_INCOMPLETE with data.createdInMemory = $true: the object exists in
+        XAE, the .plcproj is not saved, do not add it again. data.dialogScan / data.projectSaved.dialogScan: retried, complete,
+        budgetSec, scanMs, elapsedMs.
     .NOTES
         Project file (#76): CreateChild writes the new .TcPOU at once but changes the .plcproj
         only in XAE memory. After the readback the project file is saved (Save-TcPlcProject:
@@ -49,7 +58,11 @@ function Add-TcPou {
         [string]$ReturnType = 'BOOL',
 
         [Parameter()]
-        [string]$PlcProjectPath
+        [string]$PlcProjectPath,
+
+        [Parameter()]
+        [ValidateRange(1, 60)]
+        [int]$ModalScanTimeoutSec = 60
     )
 
     try { Assert-TcConnection } catch {
@@ -83,6 +96,7 @@ function Add-TcPou {
     # name and fails with "Requested value '...' was not found" (E_FAIL, measured 2026-10-25 on 4024).
     $iecLanguageSt = 1
 
+    $deadline = Get-TcPlcObjectDeadline   # #354: shared by the dialog scans before CreateChild and Project.Save
     $createProgress = @{}   # CreateCalled: set by New-TcPlcObject (#65)
     try {
         # Find POUs folder (TIPC^<Plc>^<Plc> Project^POUs on 4024 and 4026)
@@ -100,15 +114,15 @@ function Add-TcPou {
         }
 
         # the language is read back from the new item (ITcSmTreeItem.Language) and must be ST
-        $created = New-TcPlcObject -SysManager $sm -ParentPath $folderInfo.Path -Name $Name -SubType $subType -VInfo $vInfo -ExpectedLanguage 'ST' -DeclarationPattern $declPattern -Progress $createProgress
+        $created = New-TcPlcObject -SysManager $sm -ParentPath $folderInfo.Path -Name $Name -SubType $subType -VInfo $vInfo -ExpectedLanguage 'ST' -DeclarationPattern $declPattern -Progress $createProgress -ModalScanTimeoutSec $ModalScanTimeoutSec -Deadline $deadline
         if ($created.ContainsKey('ModalDialog')) {
-            return New-TcModalDialogResult -Dialog $created.ModalDialog -Operation "CreateChild $Name"
+            return New-TcPlcObjectDialogResult -Created $created -Operation "CreateChild $Name" -Command 'Add-TcPou' -ModalScanTimeoutSec $ModalScanTimeoutSec
         }
         $kind = Get-TcPlcObjectKind -ItemType $created.ItemType
 
         # #76: CreateChild only changes the .plcproj in XAE memory; save the project file and
         # read the new <Compile Include> back from disk before reporting success.
-        $save = Invoke-TcPlcObjectSave -ObjectPath $created.Path -ExpectFile "$Name.TcPOU" -What "POU '$Name'"
+        $save = Invoke-TcPlcObjectSave -ObjectPath $created.Path -ExpectFile "$Name.TcPOU" -What "POU '$Name'" -ModalScanTimeoutSec $ModalScanTimeoutSec -Deadline $deadline
         if ($null -ne $save.Error) { return Register-TcCodeChange -Result $save.Error -Change "Add-TcPou $Name [created, project file not saved]" }
 
         $ok = New-TcResult -Success $true -Data ([PSCustomObject]@{
@@ -123,6 +137,7 @@ function Add-TcPou {
             duplicateCheckScope        = $created.DuplicateCheckScope
             duplicateCheckSkippedNodes = $created.DuplicateCheckSkippedNodes
             duplicateCheckNote         = $created.DuplicateCheckNote
+            dialogScan                 = $created.DialogScan
             projectSaved               = $save.Saved
         })
         Register-TcCodeChange -Result $ok -Change "Add-TcPou $Name"

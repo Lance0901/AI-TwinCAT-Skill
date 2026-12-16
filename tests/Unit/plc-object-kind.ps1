@@ -45,7 +45,7 @@ function New-MockItem([string]$Path, [int]$ItemType, $Decl, [switch]$Impl, [swit
             $lang = $null
             if ($subType -in 602, 603, 604) { $lang = if ($vInfo -is [array]) { [int]$vInfo[0] } else { [int]$vInfo } }
             $ret = $null; if ($subType -eq 603) { $ret = if ($global:MockMode -eq 'badreturn') { 'BOOL' } else { $vInfo[1] } }
-            $header = switch ($subType) { 603 { "FUNCTION $name :$ret`nVAR_INPUT`nEND_VAR" } 604 { "FUNCTION_BLOCK $name" } 602 { "PROGRAM $name" } default { 'default' } }
+            $header = switch ($subType) { 603 { "FUNCTION $name :$ret`nVAR_INPUT`nEND_VAR" } 604 { "FUNCTION_BLOCK $name" } 602 { "PROGRAM $name" } 618 { "INTERFACE $name" } default { 'default' } }
             $type = if ($global:MockMode -eq 'wrongtype') { 610 } else { $subType }
             $child = [PSCustomObject]@{ PathName = "$($this.PathName)^$name"; Name = $name; ItemType = $type; ItemSubType = 0; ItemSubTypeName = ''; Language = $lang; Stored = $header }
             # tamper: the declaration written is not what reads back
@@ -115,7 +115,8 @@ $sm | Add-Member -MemberType ScriptMethod -Name LookupTreeItem -Value {
 }
 & $mod { param($s) $script:TcIdeProcessId = $null; $script:TcIdeConnected = $true; $script:TcDte = [PSCustomObject]@{}; $script:TcSysManager = $s; $script:TcSolutionPath = 'C:\Demo\Unit.sln' } $sm
 # #76: the project file save after Add-* is covered by tests/Unit/project-save.ps1; stubbed here (no .tsproj on disk)
-& $mod { function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What) @{ Saved = [PSCustomObject]@{ plcproj = 'mock.plcproj'; verifiedFiles = @($ExpectFile) }; Error = $null } } }
+$realSave = & $mod { ${function:Invoke-TcPlcObjectSave} }
+& $mod { function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What, [int]$ModalScanTimeoutSec, $Deadline) @{ Saved = [PSCustomObject]@{ plcproj = 'mock.plcproj'; verifiedFiles = @($ExpectFile) }; Error = $null } } }
 # #65: the BUILD_REQUIRED entry of the mock solution (code-changed reason) and a reset of it
 function Get-CodeChanged { & $mod { $e = Get-TcBuildRequired; if ($null -eq $e) { return $null }; (Get-TcBuildRequiredReasons $e)['code-changed'] } }
 function Reset-BuildRequired { & $mod { $null = Clear-TcBuildRequired } }
@@ -308,6 +309,76 @@ $origDialog = & $mod { ${function:Find-TcIdeModalDialog} }
 $calls = $global:MockCreateCalls.Count
 $r = Add-TcDut -Name ST_MOD -DutType Struct
 Check 'modal dialog -> IDE_MODAL_DIALOG, CreateChild not called' ((-not $r.success) -and $r.error.code -eq 'IDE_MODAL_DIALOG' -and $global:MockCreateCalls.Count -eq $calls -and -not $global:MockTree.ContainsKey("$P^DUTs^ST_MOD")) ($r | ConvertTo-Json -Compress)
+
+# #354: the gate before CreateChild = 5 s, then once more up to min(-ModalScanTimeoutSec, time left of the call).
+# Mock basis: AddPou on Polar2 in a visible IDE, one scan 19-21 s (2026-12-11, G16, PR #355 r7).
+& $mod {
+    function script:Find-TcIdeModalDialog {
+        [CmdletBinding()] param([int]$ProcessId = 0, [int]$TimeoutSec = 5, [int]$PrepareTimeoutSec = 0)
+        $o = $global:ScanPlan[[Math]::Min($global:ScanBudgets.Count, $global:ScanPlan.Count - 1)]
+        $global:ScanBudgets += $TimeoutSec
+        switch ($o) {
+            'none' { return $null }
+            'dialog' { return @{ Title = 'TcXaeShell'; Text = 'mock dialog'; Kind = 'unknown'; ReloadTarget = $null; Hwnd = 0; Buttons = @() } }
+            default { return (New-TcModalScanIncomplete -ProcessId 4242 -Reason 'timeout' -TimeoutSec $TimeoutSec -Message 'mock: did not finish') }
+        }
+    }
+}
+function RunAdd([string[]]$Plan, [scriptblock]$Call) { $global:ScanPlan = $Plan; $global:ScanBudgets = @(); $global:CallsBefore = $global:MockCreateCalls.Count; Reset-BuildRequired; & $Call }
+$r = RunAdd @('timeout', 'none') { Add-TcPou -Name FB_S1 -Type FunctionBlock }
+Check '#354 AddPou: 5 s timed out, retry 60 s complete -> created' ($r.success -and ($global:ScanBudgets -join ',') -eq '5,60' -and $global:MockCreateCalls.Count -eq $global:CallsBefore + 1) "budgets=$($global:ScanBudgets -join ',') code=$($r.error.code)"
+Check '#354 AddPou: data.dialogScan retried, budget 60' ($r.data.dialogScan.retried -eq $true -and $r.data.dialogScan.budgetSec -eq 60) ($r.data.dialogScan | ConvertTo-Json -Compress)
+$r = RunAdd @('none') { Add-TcPou -Name FB_S2 -Type FunctionBlock }
+Check '#354 AddPou: fast first scan -> one scan' ($r.success -and $global:ScanBudgets.Count -eq 1) "budgets=$($global:ScanBudgets -join ',')"
+$r = RunAdd @('timeout', 'timeout') { Add-TcPou -Name FB_S3 -Type FunctionBlock -ModalScanTimeoutSec 20 }
+Check '#354 AddPou: retry (20 s) still times out -> MODAL_SCAN_INCOMPLETE, nothing created or recorded' ($r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and ($global:ScanBudgets -join ',') -eq '5,20' -and $global:MockCreateCalls.Count -eq $global:CallsBefore -and $null -eq (Get-CodeChanged)) "budgets=$($global:ScanBudgets -join ',') code=$($r.error.code)"
+Check '#354 AddPou: hint names 20, suggests 60 and the cmdlet to rerun' ([string]$r.error.hint -match '-ModalScanTimeoutSec 20' -and [string]$r.error.hint -match '-ModalScanTimeoutSec 60' -and [string]$r.error.hint -match 'Add-TcPou') ([string]$r.error.hint)
+$r = RunAdd @('timeout', 'dialog') { Add-TcPou -Name FB_S4 -Type FunctionBlock }
+Check '#354 AddPou: the retry finds a dialog -> IDE_MODAL_DIALOG, nothing created' ($r.error.code -eq 'IDE_MODAL_DIALOG' -and $global:MockCreateCalls.Count -eq $global:CallsBefore) "code=$($r.error.code)"
+$shared = @(
+    @('Add-TcDut', { param($n, $s) Add-TcDut -Name $n -DutType Struct -ModalScanTimeoutSec $s }),
+    @('Add-TcGvl', { param($n, $s) Add-TcGvl -Name $n -ModalScanTimeoutSec $s }),
+    @('Add-TcInterface', { param($n, $s) Add-TcInterface -Name $n -ModalScanTimeoutSec $s }),
+    @('Add-TcPouMember', { param($n, $s) Add-TcPouMember -ParentPath "$P^POUs^FB_S1" -Kind Method -Name $n -ModalScanTimeoutSec $s })
+)
+foreach ($c in $shared) {
+    $global:SharedCall = $c[1]
+    $r = RunAdd @('timeout', 'timeout') { & $global:SharedCall 'X_S5' 25 }
+    Check "#354 $($c[0]): same gate (5 s, then -ModalScanTimeoutSec), nothing created" ($r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and ($global:ScanBudgets -join ',') -eq '5,25' -and $global:MockCreateCalls.Count -eq $global:CallsBefore -and [string]$r.error.hint -match $c[0]) "budgets=$($global:ScanBudgets -join ',') code=$($r.error.code) $($r.error.message)"
+}
+# time left: the create gate leaves $script:TcPlcObjectSaveReserveSec for the save gate after it
+$origDl = & $mod { $script:TcPlcObjectCallDeadlineSec }
+& $mod { $script:TcPlcObjectCallDeadlineSec = $script:TcPlcObjectSaveReserveSec + 12 }
+$r = RunAdd @('timeout', 'timeout') { Add-TcPou -Name FB_S6 -Type FunctionBlock }
+Check '#354 AddPou: little time left -> the retry gets only that, nothing created' ($r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $global:ScanBudgets.Count -eq 2 -and $global:ScanBudgets[1] -ge 5 -and $global:ScanBudgets[1] -le 12 -and $global:MockCreateCalls.Count -eq $global:CallsBefore) "budgets=$($global:ScanBudgets -join ',') code=$($r.error.code)"
+& $mod { $script:TcPlcObjectCallDeadlineSec = $script:TcPlcObjectSaveReserveSec }
+$r = RunAdd @('none') { Add-TcPou -Name FB_S7 -Type FunctionBlock }
+Check '#354 AddPou: no time left to save afterwards -> MODAL_SCAN_INCOMPLETE reason no-budget, nothing created' ($r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $r.data.modalScan.reason -eq 'no-budget' -and $global:MockCreateCalls.Count -eq $global:CallsBefore) "code=$($r.error.code) $($r.data.modalScan | ConvertTo-Json -Compress)"
+& $mod { param($d) $script:TcPlcObjectCallDeadlineSec = $d } $origDl
+
+# The REAL Invoke-TcPlcObjectSave: created in XAE, then the scan before Project.Save times out twice. The save gate must get
+# the cmdlet's -ModalScanTimeoutSec (25) and its -Deadline (without the first: one 5 s scan and the general hint).
+$mockSave = & $mod { ${function:Invoke-TcPlcObjectSave} }
+& $mod { param($f) Set-Item -Path function:script:Invoke-TcPlcObjectSave -Value $f } $realSave
+$origReserve = & $mod { $script:TcPlcObjectSaveReserveSec }
+$saved = @(
+    @('Add-TcPou', { param($n, $s) Add-TcPou -Name $n -Type FunctionBlock -ModalScanTimeoutSec $s }),
+    @('Add-TcDut', { param($n, $s) Add-TcDut -Name $n -DutType Struct -ModalScanTimeoutSec $s }),
+    @('Add-TcGvl', { param($n, $s) Add-TcGvl -Name $n -ModalScanTimeoutSec $s }),
+    @('Add-TcInterface', { param($n, $s) Add-TcInterface -Name $n -ModalScanTimeoutSec $s })
+)
+foreach ($c in $saved) {
+    $global:SharedCall = $c[1]
+    $r = RunAdd @('none', 'timeout', 'timeout') { & $global:SharedCall "SV1_$($c[0].Substring(6))" 25 }
+    Check "#354 $($c[0]): created, save scan times out -> 5 s then 25 s, MODAL_SCAN_INCOMPLETE, not saved, recorded" ($r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and ($global:ScanBudgets -join ',') -eq '5,5,25' -and $global:MockCreateCalls.Count -eq $global:CallsBefore + 1 -and $r.data.createdInMemory -eq $true -and $r.data.savedToDisk -eq $false -and $null -ne (Get-CodeChanged)) "budgets=$($global:ScanBudgets -join ',') code=$($r.error.code) $($r.error.message)"
+    Check "#354 $($c[0]): the hint is the one for an object that is not saved yet" ([string]$r.error.hint -match 'data\.objectPath' -and [string]$r.error.hint -match '242721803|2530694283') ([string]$r.error.hint)
+    & $mod { $script:TcPlcObjectSaveReserveSec = 2; $script:TcPlcObjectCallDeadlineSec = 14 }
+    $r = RunAdd @('none', 'timeout', 'timeout') { & $global:SharedCall "SV2_$($c[0].Substring(6))" 25 }
+    & $mod { param($d, $s) $script:TcPlcObjectCallDeadlineSec = $d; $script:TcPlcObjectSaveReserveSec = $s } $origDl $origReserve
+    Check "#354 $($c[0]): the save scan shares the time of the whole call (14 s left at most)" ($r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $global:ScanBudgets.Count -eq 3 -and $global:ScanBudgets[2] -le 14) "budgets=$($global:ScanBudgets -join ',') code=$($r.error.code)"
+}
+& $mod { param($f) Set-Item -Path function:script:Invoke-TcPlcObjectSave -Value $f } $mockSave
+
 & $mod { param($f) Set-Item -Path function:script:Find-TcIdeModalDialog -Value $f } $origDialog
 Reset-BuildRequired
 $null = & $mod { param($r) Register-TcCodeChange -Result $r -Change 'x' } $null

@@ -49,7 +49,7 @@ $sm | Add-Member -MemberType ScriptMethod -Name LookupTreeItem -Value {
     $script:TcIdeProcessId = $null; $script:TcIdeConnected = $true; $script:TcDte = [PSCustomObject]@{}; $script:TcSysManager = $s; $script:TcSolutionPath = 'C:\Demo\LoggedIn.sln'
     function script:Resolve-TcPlcProjectPath { param($SysManager) 'TIPC^plc^plc Project' }
     function script:Find-TcIdeModalDialog { $null }
-    function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What) throw 'save must not be reached (mock)' }
+    function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What, [int]$ModalScanTimeoutSec, $Deadline) throw 'save must not be reached (mock)' }
 } $sm $P
 function Get-CodeChanged { & $mod { $e = Get-TcBuildRequired; if ($null -eq $e) { return $null }; (Get-TcBuildRequiredReasons $e)['code-changed'] } }
 function Reset-BuildRequired { & $mod { $null = Clear-TcBuildRequired } }

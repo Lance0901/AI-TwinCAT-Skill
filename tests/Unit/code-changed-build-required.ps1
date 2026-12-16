@@ -35,7 +35,7 @@ function Get-Reasons($e) { & $mod { param($x) Get-TcBuildRequiredReasons $x } $e
 function Reset-State {
     & $mod { $script:TcBuildRequiredLocal = @{} }
 # #76: the project file save after Add-* is covered by tests/Unit/project-save.ps1; stubbed here (no .tsproj on disk)
-& $mod { function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What) @{ Saved = [PSCustomObject]@{ plcproj = 'mock.plcproj'; verifiedFiles = @($ExpectFile) }; Error = $null } } }
+& $mod { function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What, [int]$ModalScanTimeoutSec, $Deadline) @{ Saved = [PSCustomObject]@{ plcproj = 'mock.plcproj'; verifiedFiles = @($ExpectFile) }; Error = $null } } }
     Remove-Item -Path (Join-Path $env:TCAUTO_STATE_DIR 'build-required.json*') -Force -ErrorAction SilentlyContinue
 }
 function Register([string]$Change, $Result = $null) { & $mod { param($r, $c) Register-TcCodeChange -Result $r -Change $c } $Result $Change }
@@ -155,7 +155,7 @@ $global:LibSaves = 0
 & $mod {
     function script:Get-TcPlcProjectList { [CmdletBinding()] param($SysManager) @([PSCustomObject]@{ name = 'P'; nodePath = 'TIPC^P'; projectPath = 'TIPC^P^P Project'; adsPort = 851 }) }
     function script:Resolve-TcPlcProjectPath { [CmdletBinding()] param($SysManager, [switch]$RequireSingle) 'TIPC^P^P Project' }
-    function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What) $global:LibSaves++; @{ Saved = [PSCustomObject]@{ plcproj = 'mock.plcproj'; verifiedLibraries = @($ExpectLibrary) }; Error = $null } }
+    function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What, [int]$ModalScanTimeoutSec, $Deadline) $global:LibSaves++; @{ Saved = [PSCustomObject]@{ plcproj = 'mock.plcproj'; verifiedLibraries = @($ExpectLibrary) }; Error = $null } }
 }
 $refs = [PSCustomObject]@{ Mock = $true }
 $refs | Add-Member -MemberType ScriptProperty -Name References -Value { if ($global:LibMode -eq 'present') { @([PSCustomObject]@{ Name = '#Tc2_Standard' }, [PSCustomObject]@{ Name = 'Tc2_DataExchange' }) } else { @([PSCustomObject]@{ Name = '#Tc2_System' }) } }

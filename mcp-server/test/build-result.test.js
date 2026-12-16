@@ -473,7 +473,7 @@ describe('GetIdeModalDialog through the real bridge: an incomplete scan is not "
     assert.equal(r.success, false, JSON.stringify(r));
     assert.equal(r.error.code, 'MODAL_SCAN_INCOMPLETE');
     // the server rewrites cmdlet names in hints to tool names
-    assert.match(r.error.hint, /GetIdeModalDialog TimeoutSec=15/);
+    assert.match(r.error.hint, /GetIdeModalDialog TimeoutSec=60/);
     assert.equal(r.data.ideProcessId, 4242);
     assert.equal(r.data.scanComplete, false);
     assert.equal(r.data.dialog, null);

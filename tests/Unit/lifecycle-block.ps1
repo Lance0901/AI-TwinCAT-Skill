@@ -52,6 +52,7 @@ namespace TwinCAT.Ads {
         public static string NextMode = null;   // Mode after WriteControl (null / empty = unchanged; PowerShell assigns $null as "")
         public static bool ThrowOnWrite = false;
         public static bool ThrowOnConnect = false;
+        public static bool PlcStopped = false;  // read by the New-TcAdsClient mock of (5): PLC ports Stop, port 10000 still Run
         public void Connect(string netId, int port) { if (ThrowOnConnect) { throw new System.Exception("Ads-Error 0x7 : Target machine could not be found (mock)."); } }
         public StateInfo ReadState() {
             StateInfo s = new StateInfo();
@@ -182,6 +183,7 @@ try {
 
     # --- (5) Enable-TcConfig -Force: set-run reached Run, verify reads Config ---
     & $mod {
+        $script:UtRealEnter354 = ${function:Enter-TcPlcOnline}   # used again in (5c)
         function script:Set-TcSystemState {
             param([string]$State, [string]$AmsNetId, [int]$TimeoutSec)
             $global:Calls.SetSystemState++
@@ -192,7 +194,7 @@ try {
         function script:New-TcAdsClient {
             param($AmsNetId, $Port)
             $o = [PSCustomObject]@{ P = $Port }
-            $o | Add-Member -MemberType ScriptMethod -Name ReadState -Value { $s = New-Object TwinCAT.Ads.StateInfo; $s.AdsState = $(if ($this.P -eq 10000 -and [TwinCAT.Ads.TcAdsClient]::Mode -ne 'run') { [TwinCAT.Ads.AdsState]::Config } else { [TwinCAT.Ads.AdsState]::Run }); $s }
+            $o | Add-Member -MemberType ScriptMethod -Name ReadState -Value { $s = New-Object TwinCAT.Ads.StateInfo; $s.AdsState = $(if ($this.P -eq 10000 -and [TwinCAT.Ads.TcAdsClient]::Mode -ne 'run') { [TwinCAT.Ads.AdsState]::Config } elseif ($this.P -ne 10000 -and [TwinCAT.Ads.TcAdsClient]::PlcStopped) { [TwinCAT.Ads.AdsState]::Stop } else { [TwinCAT.Ads.AdsState]::Run }); $s }
             $o | Add-Member -MemberType ScriptMethod -Name WriteControl -Value { param($s) $global:Calls.WriteControl++ }
             $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
             $o
@@ -230,12 +232,12 @@ try {
             $null
         }
     }
-    # (a1) verify: system and PLC Run, scan incomplete -> one rescan (<= 15 s), MODAL_SCAN_INCOMPLETE + block
+    # (a1) verify: system and PLC Run, scan incomplete -> one rescan (ModalScanTimeoutSec 60, #354), MODAL_SCAN_INCOMPLETE + block
     Reset-Calls; $fake::Mode = 'run'; $global:PlcState = 'Run'; $global:Scan.Calls.Clear(); $global:Scan.From = 'verify'
     $v = Enable-TcConfig -Force -TimeoutSec 120 -WarningAction SilentlyContinue
     $scans = @($global:Scan.Calls)
     Check '(5b) verify scan incomplete -> MODAL_SCAN_INCOMPLETE, not success' ((-not $v.success) -and $v.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $v.data.finalCheck.dialogScanComplete -eq $false -and $v.data.finalCheck.modalScan.reason -eq 'timeout') "code=$($v.error.code) msg=$($v.error.message)"
-    Check '(5b) exactly one rescan, bounded by Min(15, remaining); no third scan in the failure diagnostics' ($scans.Count -eq 2 -and $scans[1] -le 15 -and $scans[1] -ge 1) "scans=$($scans -join ',')"
+    Check '(5b) exactly one rescan, up to ModalScanTimeoutSec (default 60, #354); no third scan in the failure diagnostics' ($scans.Count -eq 2 -and $scans[1] -eq 60) "scans=$($scans -join ',')"
     Check '(5b) block recorded (runtime was changed), step verify' ($v.data.lifecycleBlock.command -eq 'Enable-TcConfig' -and $v.data.lifecycleBlock.errorCode -eq 'MODAL_SCAN_INCOMPLETE' -and $v.data.lifecycleBlock.step -eq 'verify') (J $v.data.lifecycleBlock)
     $null = Clear-TcLifecycleBlock -AmsNetId $A -Reason 'test (5b) a1 done' -FallbackMethod 'unit test: rerun through tcauto' -AllowedSideEffects 'none' -MaxVerifyLevel None
     # (a2) verify: scan incomplete AND the system fell back to Config -> RUNTIME_STATE_MISMATCH
@@ -264,6 +266,123 @@ try {
     Check '(5b) -Force, scan incomplete after set-config -> MODAL_SCAN_INCOMPLETE, no Activate, block (step activate)' ((-not $v.success) -and $v.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $global:Calls.SetSystemState -ge 1 -and $global:Calls.Activate -eq 0 -and $v.data.lifecycleBlock.errorCode -eq 'MODAL_SCAN_INCOMPLETE' -and $v.data.lifecycleBlock.step -eq 'activate') "code=$($v.error.code) sss=$($global:Calls.SetSystemState) block=$(J $v.data.lifecycleBlock)"
     $null = Clear-TcLifecycleBlock -AmsNetId $A -Reason 'test (5b) d done' -FallbackMethod 'unit test: rerun through tcauto' -AllowedSideEffects 'none' -MaxVerifyLevel None
     & $mod { Set-Item -Path function:script:Find-TcIdeModalDialog -Value $script:UtOrigFind42 }
+
+    # --- (5c) #354: every modal scan of Enable-TcConfig -Force = 5 s, then once more up to
+    # min(-ModalScanTimeoutSec, rest of -TimeoutSec). Mock basis: Polar2 in a visible IDE needs 12-21 s per scan
+    # (2026-12-10 / 12-11, G16, VS2022 + XAE 4026.22, PR #353 / #355). $global:S.Gates: needed seconds per gate in
+    # call order (set-config, activate, login, PLC login, verify; the last entry repeats), 'dialog:n' = a dialog
+    # after n s, 'error:n' = the first scan ends with reason 'error', 'plcstop:n' = the PLC leaves Run meanwhile.
+    # A scan whose budget is too small times out; the virtual clock advances by what the scan took.
+    # The real Enter-TcPlcOnline runs here (its scan before Login() is one of the gates).
+    $global:S = @{ Gates = @('0'); Gate = 0; Scans = @(); Skew = 0.0 }
+    & $mod {
+        $script:UtMockEnter354 = ${function:Enter-TcPlcOnline}
+        $script:UtSm354 = ${function:Get-TcSysManager}
+        $script:UtLoginState354 = ${function:Get-TcPlcLoginState}
+        Set-Item -Path function:script:Enter-TcPlcOnline -Value $script:UtRealEnter354
+        function script:Get-TcPlcLoginState { param($SysManager, $Plc) [PSCustomObject]@{ loggedIn = $true; source = 'mock'; error = $null } }
+        function script:Get-TcSysManager {
+            [CmdletBinding()] param([switch]$Refresh)
+            $o = [PSCustomObject]@{ Mock = $true }
+            $o | Add-Member -MemberType ScriptMethod -Name GetTargetNetId -Value { $global:IdeTarget }
+            $o | Add-Member -MemberType ScriptMethod -Name LookupTreeItem -Value {
+                param($p)
+                $i = [PSCustomObject]@{ Path = $p }
+                $i | Add-Member -MemberType ScriptMethod -Name Login -Value { param($flags) $global:Calls.Login++ }
+                $i
+            }
+            $o
+        }
+        function script:Get-Date { if ($args.Count -gt 0) { return (Microsoft.PowerShell.Utility\Get-Date @args) }; (Microsoft.PowerShell.Utility\Get-Date).AddSeconds($global:S.Skew) }
+        function script:Find-TcIdeModalDialog {
+            [CmdletBinding()] param([int]$ProcessId = 0, [int]$TimeoutSec = 5, [int]$PrepareTimeoutSec = 0)
+            $g = [string]$global:S.Gates[[Math]::Min($global:S.Gate, $global:S.Gates.Count - 1)]
+            $isRetry = ($PrepareTimeoutSec -gt 0)
+            $need = [double]($g -replace '^[a-z]+:', '')
+            $global:S.Scans += "$($global:S.Gate):$TimeoutSec"
+            if ($g -like 'error:*' -and -not $isRetry) { return (New-TcModalScanIncomplete -ProcessId 4242 -Reason 'error' -TimeoutSec $TimeoutSec -Message 'mock: scan failed') }
+            if ($need -gt $TimeoutSec) {
+                $global:S.Skew += $TimeoutSec
+                if ($isRetry) { $global:S.Gate++ }
+                return (New-TcModalScanIncomplete -ProcessId 4242 -Reason 'timeout' -TimeoutSec $TimeoutSec -Message 'mock: scan did not finish')
+            }
+            $global:S.Skew += $need; $global:S.Gate++
+            if ($g -like 'dialog:*') { return @{ Title = 'TcXaeShell'; Text = 'mock dialog'; Kind = 'unknown'; Hwnd = 1; Buttons = @() } }
+            if ($g -like 'plcstop:*') { [TwinCAT.Ads.TcAdsClient]::PlcStopped = $true }
+            $null
+        }
+        # the time limit that reaches the Login() call
+        $script:UtComRetry354 = ${function:Invoke-TcComRetry}
+        function script:Invoke-TcComRetry {
+            [CmdletBinding()] param([scriptblock]$ScriptBlock, [int]$MaxRetries = 5, [string]$OperationName, [int]$TimeoutSec = 0)
+            if ($OperationName -like 'Login(*') { $global:S.LoginTimeout = $TimeoutSec }
+            & $ScriptBlock
+        }
+    }
+    function RunGates([string[]]$Gates, [hashtable]$P = @{}) {
+        Reset-Calls; $fake::Mode = 'run'; $fake::PlcStopped = $false; $global:PlcState = 'Run'
+        $global:S = @{ Gates = $Gates; Gate = 0; Scans = @(); Skew = 0.0 }
+        Enable-TcConfig -Force -WarningAction SilentlyContinue @P
+    }
+    function Clear-5c { $null = Clear-TcLifecycleBlock -AmsNetId $A -Reason 'test (5c)' -FallbackMethod 'unit test: rerun through tcauto' -AllowedSideEffects 'none' -MaxVerifyLevel None }
+
+    $v = RunGates @('21')
+    Check '(5c) default -TimeoutSec: every gate needs 21 s (Polar2) -> success, no block' ($v.success -and $global:Calls.Login -eq 1 -and $null -eq $v.data.PSObject.Properties['lifecycleBlock']) "code=$($v.error.code) msg=$($v.error.message) scans=$($global:S.Scans -join ' ')"
+    Check '(5c) 5 gates, each 5 s then 60 s' (($global:S.Scans -join ' ') -eq '0:5 0:60 1:5 1:60 2:5 2:60 3:5 3:60 4:5 4:60') ($global:S.Scans -join ' ')
+    Check '(5c) data.dialogScans: step, retried, budgetSec, complete per gate' ((@($v.data.dialogScans | ForEach-Object { $_.step }) -join ',') -eq 'set-config,activate,login,login:P,verify' -and @($v.data.dialogScans | Where-Object { -not $_.retried -or $_.budgetSec -ne 60 -or -not $_.complete }).Count -eq 0) (J $v.data.dialogScans)
+    $v = RunGates @('0')
+    Check '(5c) fast scans -> one scan per gate' ($v.success -and ($global:S.Scans -join ' ') -eq '0:5 1:5 2:5 3:5 4:5') ($global:S.Scans -join ' ')
+    $v = RunGates @('10') @{ ModalScanTimeoutSec = 20 }
+    Check '(5c) -ModalScanTimeoutSec 20 is the retry budget of every gate' ($v.success -and @($global:S.Scans | Where-Object { $_ -match ':20$' }).Count -eq 5) ($global:S.Scans -join ' ')
+
+    $v = RunGates @('99')
+    Check '(5c) set-config retry still times out -> MODAL_SCAN_INCOMPLETE, nothing sent, no block' ($v.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $global:Calls.SetSystemState -eq 0 -and $null -eq $v.data.PSObject.Properties['lifecycleBlock'] -and $v.data.modalScan.timeoutSec -eq 60) "code=$($v.error.code) $(J $v.data.modalScan)"
+    Check '(5c) hint names -ModalScanTimeoutSec and -TimeoutSec' ([string]$v.error.hint -match '-ModalScanTimeoutSec 60' -and [string]$v.error.hint -match '-TimeoutSec') ([string]$v.error.hint)
+    $v = RunGates @('dialog:21')
+    Check '(5c) the retry finds a dialog -> IDE_MODAL_DIALOG, nothing sent' ($v.error.code -eq 'IDE_MODAL_DIALOG' -and $v.data.dialogTitle -eq 'TcXaeShell' -and $global:Calls.SetSystemState -eq 0) "code=$($v.error.code)"
+    $v = RunGates @('0', '0', '0', '99')
+    Check '(5c) PLC login scan still times out -> MODAL_SCAN_INCOMPLETE, no Login, block (step login), data.modalScan' ($v.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $global:Calls.Login -eq 0 -and $v.data.lifecycleBlock.step -eq 'login' -and $v.data.modalScan.timeoutSec -eq 60) "code=$($v.error.code) login=$($global:Calls.Login) $(J $v.data.modalScan)"
+    Clear-5c
+    $v = RunGates @('0', '0', '0', '0', '99')
+    Check '(5c) verify retry still times out -> MODAL_SCAN_INCOMPLETE + block (step verify)' ($v.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $v.data.lifecycleBlock.step -eq 'verify' -and $v.data.finalCheck.modalScan.timeoutSec -eq 60 -and [string]$v.error.hint -match '-ModalScanTimeoutSec 60') "code=$($v.error.code) $(J $v.data.finalCheck)"
+    Clear-5c
+    $v = RunGates @('0', '0', '0', '0', 'dialog:21')
+    Check '(5c) verify retry finds a dialog -> not success, dialog reported, block' ((-not $v.success) -and $v.error.code -eq 'RUNTIME_STATE_MISMATCH' -and $v.data.finalCheck.dialog.title -eq 'TcXaeShell' -and $null -ne $v.data.lifecycleBlock) "code=$($v.error.code) $(J $v.data.finalCheck)"
+    Clear-5c
+    $v = RunGates @('0', '0', '0', '0', 'error:1')
+    Check '(5c) verify: a scan that ended with reason error is repeated once (-RetryAnyReason) -> success' ($v.success -and ($global:S.Scans -join ' ') -match '4:5 4:60$') "code=$($v.error.code) scans=$($global:S.Scans -join ' ')"
+    Clear-5c
+    # the state is read again after the verify scan (up to 70 s): a PLC that left Run meanwhile is no success
+    $v = RunGates @('0', '0', '0', '0', 'plcstop:21')
+    $fake::PlcStopped = $false
+    Check '(5c) PLC leaves Run during the verify scan -> RUNTIME_STATE_MISMATCH + block, finalCheck shows Stop' ($v.error.code -eq 'RUNTIME_STATE_MISMATCH' -and $v.data.finalCheck.plcs[0].state -eq 'Stop' -and $v.data.finalCheck.systemState -eq 'Run' -and $v.data.plcState -eq 'Stop' -and $v.data.lifecycleBlock.step -eq 'verify') "code=$($v.error.code) success=$($v.success) $(J $v.data.finalCheck)"
+    Clear-5c
+    # Login() gets what the scan left of -TimeoutSec, not the value computed before the scan
+    $v = RunGates @('0', '0', '0', '21') @{ TimeoutSec = 100 }
+    Check '(5c) Login() time limit = -TimeoutSec 100 minus the 26 s of its scan' ($v.success -and $global:S.LoginTimeout -le 74 -and $global:S.LoginTimeout -ge 60) "code=$($v.error.code) loginTimeout=$($global:S.LoginTimeout)"
+    # time left: the retry gets only the rest of -TimeoutSec; a scan that used it up starts no step
+    $v = RunGates @('21') @{ TimeoutSec = 20 }
+    Check '(5c) -TimeoutSec 20: retry <= 15 s left, MODAL_SCAN_INCOMPLETE, nothing sent, no block' ($v.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $v.data.modalScan.timeoutSec -le 15 -and $v.data.modalScan.timeoutSec -ge 12 -and $global:Calls.SetSystemState -eq 0 -and $null -eq $v.data.PSObject.Properties['lifecycleBlock']) "code=$($v.error.code) $(J $v.data.modalScan) scans=$($global:S.Scans -join ' ')"
+    $v = RunGates @('0', '0', '0', '0', '21') @{ TimeoutSec = 20 }
+    Check '(5c) verify with too little time left -> MODAL_SCAN_INCOMPLETE + block, never success' ($v.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $v.data.finalCheck.modalScan.timeoutSec -le 15 -and $null -ne $v.data.lifecycleBlock) "code=$($v.error.code) $(J $v.data.finalCheck)"
+    Clear-5c
+    & $mod { Remove-Item function:script:Get-Date; Set-Item -Path function:script:Find-TcIdeModalDialog -Value $script:UtOrigFind42 }
+    # the deadline passed while the (complete) scan ran: the step is not started
+    & $mod { function script:Get-Date { if ($args.Count -gt 0) { return (Microsoft.PowerShell.Utility\Get-Date @args) }; (Microsoft.PowerShell.Utility\Get-Date).AddSeconds($global:S.Skew) }; function script:Find-TcIdeModalDialog { [CmdletBinding()] param([int]$ProcessId = 0, [int]$TimeoutSec = 5, [int]$PrepareTimeoutSec = 0) $global:S.Skew += 400; $null } }
+    $v = RunGates @('0')
+    Check '(5c) scan complete but -TimeoutSec used up -> CYCLE_TIMEOUT before set-config, nothing sent, no block' ($v.error.code -eq 'CYCLE_TIMEOUT' -and $global:Calls.SetSystemState -eq 0 -and $null -eq $v.data.PSObject.Properties['lifecycleBlock']) "code=$($v.error.code) sss=$($global:Calls.SetSystemState)"
+    & $mod { function script:Find-TcIdeModalDialog { [CmdletBinding()] param([int]$ProcessId = 0, [int]$TimeoutSec = 5, [int]$PrepareTimeoutSec = 0) $global:S.Gate++; if ($global:S.Gate -eq 4) { $global:S.Skew += 400 }; $null } }
+    $v = RunGates @('0')
+    Check '(5c) the scan before Login() used the time up -> CYCLE_TIMEOUT, no Login, block' ($v.error.code -eq 'CYCLE_TIMEOUT' -and $global:Calls.Login -eq 0 -and $v.data.lifecycleBlock.step -eq 'login') "code=$($v.error.code) login=$($global:Calls.Login)"
+    Clear-5c
+    & $mod {
+        Remove-Item function:script:Get-Date
+        Set-Item -Path function:script:Find-TcIdeModalDialog -Value $script:UtOrigFind42
+        Set-Item -Path function:script:Invoke-TcComRetry -Value $script:UtComRetry354
+        Set-Item -Path function:script:Enter-TcPlcOnline -Value $script:UtMockEnter354
+        Set-Item -Path function:script:Get-TcSysManager -Value $script:UtSm354
+        Set-Item -Path function:script:Get-TcPlcLoginState -Value $script:UtLoginState354
+    }
 
     # --- (6) precondition failure writes nothing; SYSTEM_STATE_MISMATCH / PLC_RUN_TIMEOUT write ---
     & $mod { $script:UtOrigBR = ${function:Get-TcBuildRequired} }
@@ -342,6 +461,76 @@ try {
     Check '(10) #287 Run RUNTIME_STATE_MISMATCH (system left Run) -> cycle fails with it and data.lifecycleBlock' ((-not $cy.success) -and $cy.error.code -eq 'RUNTIME_STATE_MISMATCH' -and $cy.data.lifecycleBlock.command -eq 'Set-TcPlcState') (J $cy)
     $global:PlcFailCode = $null
     $global:PlcFailOn = $null
+
+    # --- (10b) #354: the login of Invoke-TcTestCycle after a good Enable-TcConfig -Force: the scan before Login() is
+    # repeated like inside Enable-TcConfig; a failed login says that the PLC is still in Run and never stops it.
+    $global:S = @{ Need = 0.0; Scans = @(); Skew = 0.0; LoginTimeout = 0; LoginThrows = $false; States = @() }
+    & $mod {
+        $script:UtEnter10b = ${function:Enter-TcPlcOnline}; $script:UtSm10b = ${function:Get-TcSysManager}; $script:UtLs10b = ${function:Get-TcPlcLoginState}
+        $script:UtRetry10b = ${function:Invoke-TcComRetry}; $script:UtRes10b = ${function:Resolve-TcPlcProjectPath}; $script:UtScan10b = ${function:Find-TcIdeModalDialog}; $script:UtPlc10b = ${function:Set-TcPlcState}
+        Set-Item -Path function:script:Enter-TcPlcOnline -Value $script:UtRealEnter354
+        function script:Resolve-TcPlcProjectPath { param($SysManager, [switch]$RequireSingle) 'TIPC^P^P Project' }
+        function script:Set-TcPlcState { param($State, $TimeoutSec) $global:S.States += $State; New-TcResult -Success $true -Data ([PSCustomObject]@{ currentState = $State }) }
+        function script:Get-TcPlcLoginState { param($SysManager, $Plc) [PSCustomObject]@{ loggedIn = $true; source = 'mock'; error = $null } }
+        function script:Get-TcSysManager {
+            [CmdletBinding()] param([switch]$Refresh)
+            $o = [PSCustomObject]@{ Mock = $true }
+            $o | Add-Member -MemberType ScriptMethod -Name GetTargetNetId -Value { $global:IdeTarget }
+            $o | Add-Member -MemberType ScriptMethod -Name LookupTreeItem -Value {
+                param($p)
+                $i = [PSCustomObject]@{ Path = $p }
+                $i | Add-Member -MemberType ScriptMethod -Name Login -Value { param($flags) $global:Calls.Login++; if ($global:S.LoginThrows) { throw 'login refused (mock)' } }
+                $i
+            }
+            $o
+        }
+        function script:Get-Date { if ($args.Count -gt 0) { return (Microsoft.PowerShell.Utility\Get-Date @args) }; (Microsoft.PowerShell.Utility\Get-Date).AddSeconds($global:S.Skew) }
+        function script:Find-TcIdeModalDialog {
+            [CmdletBinding()] param([int]$ProcessId = 0, [int]$TimeoutSec = 5, [int]$PrepareTimeoutSec = 0)
+            $global:S.Scans += $TimeoutSec
+            $global:S.Skew += [Math]::Min($global:S.Need, $TimeoutSec)
+            if ($global:S.Need -gt $TimeoutSec) { return (New-TcModalScanIncomplete -ProcessId 4242 -Reason 'timeout' -TimeoutSec $TimeoutSec -Message 'mock: scan did not finish') }
+            $null
+        }
+        function script:Invoke-TcComRetry {
+            [CmdletBinding()] param([scriptblock]$ScriptBlock, [int]$MaxRetries = 5, [string]$OperationName, [int]$TimeoutSec = 0)
+            if ($OperationName -like 'Login(*') { $global:S.LoginTimeout = $TimeoutSec }
+            & $ScriptBlock
+        }
+    }
+    function RunCycle([double]$Need, [bool]$LoginThrows = $false) {
+        Reset-Calls; $global:PlcState = 'Run'
+        $global:S = @{ Need = $Need; Scans = @(); Skew = 0.0; LoginTimeout = 0; LoginThrows = $LoginThrows; States = @() }
+        & $mod { $script:UtTests = 0 }
+        Invoke-TcTestCycle -TestCases $tcs -SkipBuild
+    }
+    $cy = RunCycle 21
+    Check '(10b) scan needs 21 s (Polar2) -> retried with 60 s, login done, tests ran' ($cy.success -and ($global:S.Scans -join ',') -eq '5,60' -and $global:Calls.Login -eq 1 -and $cy.data.passed -eq 1) "code=$($cy.error.code) scans=$($global:S.Scans -join ',')"
+    Check '(10b) scan and Login() share one 300 s limit' ($global:S.LoginTimeout -le 274 -and $global:S.LoginTimeout -ge 260) "loginTimeout=$($global:S.LoginTimeout)"
+    $cy = RunCycle 0
+    Check '(10b) fast scan -> one scan' ($cy.success -and ($global:S.Scans -join ',') -eq '5') "scans=$($global:S.Scans -join ',')"
+    foreach ($c in @(@('scan never completes', 99, $false, 'MODAL_SCAN_INCOMPLETE'), @('Login() fails', 0, $true, 'LOGIN_FAILED'))) {
+        $cy = RunCycle $c[1] $c[2]
+        $nr = @($cy.data.steps | Where-Object { $_.status -eq 'NOT RUN' } | ForEach-Object { $_.step })
+        $ran = & $mod { $script:UtTests }
+        Check "(10b) $($c[0]) -> $($c[3]), message and data say the PLC is still in Run" ((-not $cy.success) -and $cy.error.code -eq $c[3] -and $cy.error.message -match 'still in Run' -and $cy.data.plcState -eq 'Run') "code=$($cy.error.code) msg=$($cy.error.message) plcState=$($cy.data.plcState)"
+        Check "(10b) $($c[0]) -> no test ran, the PLC is not stopped" ($ran -eq 0 -and $global:S.States.Count -eq 0 -and ($nr -join ',') -eq 'Tests,Stop') "tests=$ran states=$($global:S.States -join ',') notRun=$($nr -join ',')"
+        $h = [string]$cy.error.hint
+        Check "(10b) $($c[0]) -> the hint forbids rerunning the cycle and names the way on" ($h.StartsWith('PLC') -and $h -match '不要重跑 Invoke-TcTestCycle' -and $h -match 'Connect-TcAds' -and $h -match 'Invoke-TcTest ' -and $h -match 'Set-TcPlcState -State Stop') $h
+    }
+    $global:PlcState = 'Stop'
+    Reset-Calls; $global:S = @{ Need = 99.0; Scans = @(); Skew = 0.0; LoginTimeout = 0; LoginThrows = $false; States = @() }
+    $cy = Invoke-TcTestCycle -TestCases $tcs -SkipBuild
+    Check '(10b) login failed and the PLC reads Stop -> the result says Stop, not Run' ($cy.data.plcState -eq 'Stop' -and $cy.error.message -notmatch 'still in Run') "msg=$($cy.error.message) plcState=$($cy.data.plcState)"
+    $global:PlcState = 'Run'
+    Check '(10b) the login scan budget is removed afterwards' ($null -eq (& $mod { $script:TcLoginModalScan })) ''
+    & $mod {
+        Remove-Item function:script:Get-Date
+        Set-Item -Path function:script:Enter-TcPlcOnline -Value $script:UtEnter10b; Set-Item -Path function:script:Get-TcSysManager -Value $script:UtSm10b
+        Set-Item -Path function:script:Get-TcPlcLoginState -Value $script:UtLs10b; Set-Item -Path function:script:Invoke-TcComRetry -Value $script:UtRetry10b
+        Set-Item -Path function:script:Resolve-TcPlcProjectPath -Value $script:UtRes10b
+        Set-Item -Path function:script:Find-TcIdeModalDialog -Value $script:UtScan10b; Set-Item -Path function:script:Set-TcPlcState -Value $script:UtPlc10b
+    }
 
     # --- (11) S1: every failure after set-config / Activate records a block ---
     & $mod { function script:Invoke-TcActivateWithDeadline { param($TimeoutSec, $AmsNetId) throw 'ACTIVATE_TIMEOUT: ActivateConfiguration() did not return within 10 s (mock)' } }
