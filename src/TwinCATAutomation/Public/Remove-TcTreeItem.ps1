@@ -95,16 +95,17 @@ function Remove-TcTreeItem {
     }
     $data | Add-Member -NotePropertyName parentPath -NotePropertyValue $parentPath
 
-    try { Assert-TcConnection } catch {
-        return New-TcResult -Success $false -ErrorMessage $_.Exception.Message -ErrorCode 'NOT_CONNECTED'
-    }
-    $sm = Get-TcSysManager
-    if ($null -eq $sm) { return New-TcNoSysManagerResult }
-
     $stage = 'lookup'
-    # #321 review r2 (M1): no COM call of this cmdlet starts after the call deadline (Invoke-TcComRetry)
-    $prevComDeadline = Set-TcComCallDeadline -Command 'Remove-TcTreeItem'
+    # #321 review r2 (M1): no Invoke-TcComRetry call of this cmdlet starts after the call deadline. Set before
+    # Get-TcSysManager (it may scan the projects) and counted from $callWatch, like the gate budget (#327)
+    $prevComDeadline = Set-TcComCallDeadline -Command 'Remove-TcTreeItem' -Watch $callWatch
     try {
+        try { Assert-TcConnection } catch {
+            return New-TcResult -Success $false -ErrorMessage $_.Exception.Message -ErrorCode 'NOT_CONNECTED'
+        }
+        $sm = Get-TcSysManager
+        if ($null -eq $sm) { return New-TcNoSysManagerResult }
+
         $r = Resolve-TcTreeItem -SysManager $sm -Path $Path -Data $data
         if ($null -ne $r.Result) { return $r.Result }
         $item = $r.Item
@@ -156,9 +157,8 @@ function Remove-TcTreeItem {
         $exportReason = $null
         # #321: both gates of this call use -ModalScanTimeoutSec (default 30 s, not the 5 s of the other tree tools),
         # scan strict (review B1) and get only the time left until the call deadline (review M1)
-        $scanHint = Get-TcTreeItemScanTimeoutHint -Command 'Remove-TcTreeItem' -TimeoutSec $scanSec
         $dlg = Get-TcTreeItemDialogResult -Operation "ExportChild '$Path' (backup before DeleteChild)" -Data $data -TimeoutSec $scanSec -Strict `
-            -BudgetSec (Get-TcTreeItemCallBudgetSec -Command 'Remove-TcTreeItem' -Watch $callWatch) -ScanIncompleteHint $scanHint
+            -BudgetSec (Get-TcTreeItemCallBudgetSec -Command 'Remove-TcTreeItem' -Watch $callWatch) -HintCommand 'Remove-TcTreeItem'
         if ($null -ne $dlg) { return $dlg }
         try {
             # No deadline (CODING_STANDARDS.md section 1), same as CreateChild in New-TcPlcObject: an open
@@ -188,7 +188,7 @@ function Remove-TcTreeItem {
         $stage = 'delete'
         $isPlc = Test-TcTreePathIsPlc -Path $Path
         $dlg = Get-TcTreeItemDialogResult -Operation "DeleteChild '$Path'" -Data $data -TimeoutSec $scanSec -Strict `
-            -BudgetSec (Get-TcTreeItemCallBudgetSec -Command 'Remove-TcTreeItem' -Watch $callWatch) -ScanIncompleteHint $scanHint
+            -BudgetSec (Get-TcTreeItemCallBudgetSec -Command 'Remove-TcTreeItem' -Watch $callWatch) -HintCommand 'Remove-TcTreeItem'
         if ($null -ne $dlg) { return $dlg }
         # #321 review r2 (M1): the gate may have used the time up - DeleteChild does not start after the deadline
         # (thrown before writeCalled: nothing was sent; the backups stay in data)
@@ -202,8 +202,14 @@ function Remove-TcTreeItem {
             Invoke-TcComRetry -OperationName "DeleteChild $Path" -ScriptBlock { $parent.DeleteChild($nodeName) } | Out-Null
         }
         catch {
+            # #327: called, rejected as busy, the deadline passed before the retry: same fields as a readback
+            # that the deadline skipped (the hint and docs read writeCalled / verified / verificationSkipped)
+            if ($_.Exception.Message -match '^CALL_DEADLINE_EXCEEDED:') {
+                $data | Add-Member -NotePropertyName verified -NotePropertyValue $false -Force
+                $data | Add-Member -NotePropertyName verificationSkipped -NotePropertyValue $true -Force
+            }
             $res = New-TcTreeItemErrorResult -ErrorRecord $_ -DefaultCode 'TREEITEM_DELETE_FAILED' -Data $data -Operation "DeleteChild '$Path'"
-            if ($isPlc -and $_.Exception.Message -match '^IDE_') { $res = Register-TcCodeChange -Result $res -Change "Remove-TcTreeItem $Path [failed]" }
+            if ($isPlc -and $_.Exception.Message -match '^(IDE_|CALL_DEADLINE_EXCEEDED:)') { $res = Register-TcCodeChange -Result $res -Change "Remove-TcTreeItem $Path [failed]" }
             return $res
         }
 

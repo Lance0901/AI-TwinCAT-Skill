@@ -309,7 +309,9 @@ function Invoke-TcPlcObjectExportZip {
         if ($null -ne (Get-TcTreeItemPassThroughError -ErrorRecord $_)) { throw }
         return @{ ExportPath = $null; Error = "ExportChild failed ($($_.Exception.Message))" }
     }
-    if (-not (Test-Path -LiteralPath $ExportFile -PathType Leaf)) { return @{ ExportPath = $null; Error = "ExportChild returned, but '$ExportFile' does not exist" } }
+    # same check as Export-TcTreeItem / Remove-TcTreeItem: a missing or 0-byte file is no backup (#327 n1)
+    $chk = Test-TcTreeItemExportFile -FilePath $ExportFile
+    if (-not $chk.Ok) { return @{ ExportPath = $null; Error = $chk.Message } }
     return @{ ExportPath = $ExportFile; Error = $null }
 }
 

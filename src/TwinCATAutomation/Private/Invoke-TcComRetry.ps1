@@ -1,4 +1,18 @@
-# #321 review r2 (M1): call deadline (UTC DateTime) checked by Invoke-TcComRetry before every attempt; $null = none.
+# #327: the clock of the call deadline. UTC when the module was loaded + a Stopwatch, so a system time that is set
+# back (or forward) while a call runs does not move the deadline. Only compare it with values from this function.
+$script:TcComClockBase = [DateTime]::UtcNow
+$script:TcComClockWatch = [System.Diagnostics.Stopwatch]::StartNew()
+function Get-TcComClockUtc {
+    <#
+    .SYNOPSIS
+        Monotonic UTC DateTime for $script:TcComCallDeadline (#327).
+    #>
+    [CmdletBinding()]
+    param()
+    $script:TcComClockBase.Add($script:TcComClockWatch.Elapsed)
+}
+
+# #321 review r2 (M1): call deadline (DateTime of Get-TcComClockUtc) checked by Invoke-TcComRetry before every attempt; $null = none.
 # Export-TcTreeItem / Remove-TcTreeItem set it for their own run (Set-TcComCallDeadline) and restore the old value.
 $script:TcComCallDeadline = $null
 
@@ -195,9 +209,9 @@ while (-not $Sync.Stop) {
     try {
         $__tcLastError = $null
         for ($__tcAttempt = 1; $__tcAttempt -le $MaxRetries; $__tcAttempt++) {
-            # #321 review r2 (M1): a call deadline set by the caller ($script:TcComCallDeadline, UTC) - no
+            # #321 review r2 (M1): a call deadline set by the caller ($script:TcComCallDeadline, Get-TcComClockUtc) - no
             # attempt, first or retry, starts after it (the MCP bridge kills the call a fixed time later)
-            if ($null -ne $script:TcComCallDeadline -and [DateTime]::UtcNow -ge $script:TcComCallDeadline) {
+            if ($null -ne $script:TcComCallDeadline -and (Get-TcComClockUtc) -ge $script:TcComCallDeadline) {
                 $__tcOrig = if ($null -ne $__tcLastError) { ", previous attempt: $__tcLastError" } else { '' }
                 throw "CALL_DEADLINE_EXCEEDED: '$OperationName' not started (attempt $__tcAttempt) - the call deadline passed$__tcOrig"
             }

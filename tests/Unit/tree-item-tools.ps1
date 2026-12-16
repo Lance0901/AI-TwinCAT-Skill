@@ -36,6 +36,7 @@ function New-MockNode([string]$Path, [int]$ItemType = 0, [string]$Xml = '') {
     $n | Add-Member ScriptMethod ProduceXml {
         param($rec)
         $global:T.Produce.Add("$($this.PathName)|$rec") | Out-Null
+        if ($null -ne $global:T.Watch) { $null = $global:T.ComStarts.Add([PSCustomObject]@{ Op = "ProduceXml $($this.PathName)"; Ms = $global:T.Watch.ElapsedMilliseconds }) }
         if ($rec -and $null -ne $global:T.ProduceRecThrows) { throw $global:T.ProduceRecThrows }
         $this.Xml
     }
@@ -86,6 +87,7 @@ function New-MockNode([string]$Path, [int]$ItemType = 0, [string]$Xml = '') {
         $global:T.LookupsAtDelete = $global:T.Lookups.Count
         if ($global:T.DeleteSleepMs -gt 0) { Start-Sleep -Milliseconds $global:T.DeleteSleepMs }
         if ($global:T.DeleteMode -eq 'noop') { return }
+        if ($global:T.DeleteMode -eq 'busy') { throw [System.Runtime.InteropServices.COMException]::new('Call was rejected by callee. (RPC_E_CALL_REJECTED 0x80010001)', -2147418111) }
         if ($global:T.DeleteMode -eq 'throw') { throw [System.Runtime.InteropServices.COMException]::new('Access denied', -2147024891) }
         $p = "$($this.PathName)^$name"
         $this.Kids.Remove($p) | Out-Null
@@ -160,6 +162,8 @@ function Reset-Mock {
     $global:T.LookupSleep = @{}; $global:T.DeleteSleepMs = 0; $global:T.ScanSleepSeq = [System.Collections.ArrayList]::new(); $global:T.LookupsAtDelete = -1; $global:T.BusyDone = $false
     # #325: the first LookupTreeItem after DeleteChild sleeps this long, then is rejected as busy (0 = off)
     $global:T.BusyReadbackMs = 0
+    # #327: Get-TcSysManager delay; stopwatch of the running cmdlet and start (ms) of every LookupTreeItem / ProduceXml
+    $global:T.SmSleepMs = 0; $global:T.Watch = $null; $global:T.ComStarts = [System.Collections.ArrayList]::new()
     foreach ($r in 'TIRT', 'TIPC', 'TIID') { $null = Add-MockNode $r }
     $null = Add-MockNode 'TIRT^PlcTask' 19 $taskXml
     $null = Add-MockNode 'TIPC^P' 56
@@ -170,6 +174,7 @@ function Reset-Mock {
     $sm | Add-Member ScriptMethod LookupTreeItem {
         param($p)
         $global:T.Lookups.Add($p) | Out-Null
+        if ($null -ne $global:T.Watch) { $null = $global:T.ComStarts.Add([PSCustomObject]@{ Op = "LookupTreeItem $p"; Ms = $global:T.Watch.ElapsedMilliseconds }) }
         if ($null -ne $global:T.LookupThrows) { throw $global:T.LookupThrows }
         if ($global:T.BusyReadbackMs -gt 0 -and $global:T.LookupsAtDelete -ge 0) { $ms = $global:T.BusyReadbackMs; $global:T.BusyReadbackMs = 0; Start-Sleep -Milliseconds $ms; throw [System.Runtime.InteropServices.COMException]::new('Call was rejected by callee. (RPC_E_CALL_REJECTED 0x80010001)', -2147418111) }
         if ($null -ne $global:T.LookupSleep -and $global:T.LookupSleep.ContainsKey($p)) { Start-Sleep -Milliseconds $global:T.LookupSleep[$p] }
@@ -183,14 +188,16 @@ Reset-Mock
     $script:TcIdeProcessId = $null
     $script:TcSolutionPath = $args[0]
     function script:Assert-TcConnection { }
-    function script:Get-TcSysManager { [CmdletBinding()] param([switch]$Refresh) , $global:T.Sm }
+    function script:Get-TcSysManager { [CmdletBinding()] param([switch]$Refresh) if ($global:T.SmSleepMs -gt 0) { Start-Sleep -Milliseconds $global:T.SmSleepMs }; , $global:T.Sm }
     function script:Find-TcIdeModalDialog {
         [CmdletBinding()] param([int]$ProcessId = 0, [int]$TimeoutSec = 5, [int]$PrepareTimeoutSec = 0, [switch]$Strict)
         $null = $global:T.ScanTimeouts.Add($TimeoutSec)
         $null = $global:T.ScanCalls.Add([PSCustomObject]@{ TimeoutSec = $TimeoutSec; PrepareTimeoutSec = $PrepareTimeoutSec; Strict = [bool]$Strict })
         if ($global:T.ScanSleepSeq.Count -gt 0) { $ms = [int]$global:T.ScanSleepSeq[0]; $global:T.ScanSleepSeq.RemoveAt(0); if ($ms -gt 0) { Start-Sleep -Milliseconds $ms } }
-        if ($global:T.DialogSeq.Count -gt 0) { $d = $global:T.DialogSeq[0]; $global:T.DialogSeq.RemoveAt(0); return $d }
-        $global:T.Dialog
+        if ($global:T.DialogSeq.Count -gt 0) { $d = $global:T.DialogSeq[0]; $global:T.DialogSeq.RemoveAt(0) } else { $d = $global:T.Dialog }
+        # like the real scan: an incomplete record carries the -TimeoutSec it was called with (#327)
+        if ($d -is [hashtable] -and $d.ContainsKey('ScanIncomplete')) { $d['TimeoutSec'] = $TimeoutSec }
+        $d
     }
     # #321 fail closed: nothing may answer a dialog that a gate found
     function script:Close-TcMessageBox { $null = $global:T.Answered.Add('Close-TcMessageBox'); $true }
@@ -1249,6 +1256,85 @@ try {
     $null = Add-MockNode $nf 19
     $res = Remove-TcTreeItem -Path $nf -ConfirmName 'Task not found' -DryRun $false
     Check '325-really-deleted-verified' ($res.success -and $res.data.verified -eq $true -and -not $global:T.Nodes.ContainsKey($nf)) (Json $res)
+
+    # --- #327: ExportChild / DeleteChild call deadline and MODAL_SCAN_INCOMPLETE hint. [inference] mock timings.
+    function New-Scan([string]$Reason, [int]$ScanPid = 4242, [string]$Msg = 'mock') { & $mod { param($r, $p, $m) New-TcModalScanIncomplete -ProcessId $p -Reason $r -TimeoutSec 30 -Message $m } $Reason $ScanPid $Msg }
+    $origDeadline4 = & $mod { $script:TcTreeItemCallDeadlineSec.Clone() }
+    $origDelay4 = & $mod { $script:TcComRetryDelayMs }
+    $fbx = 'TIPC^P^P Project^POUs^FB_X'
+    try {
+        & $mod { $script:TcTreeItemCallDeadlineSec = @{ 'Export-TcTreeItem' = 3; 'Remove-TcTreeItem' = 3 }; $script:TcComRetryDelayMs = 50 }
+        # 1. DeleteChild rejected as busy, the deadline passes before the retry: writeCalled, verified, verificationSkipped
+        #    and BUILD_REQUIRED say the same thing
+        Reset-Mock
+        $null = Add-MockNode $fbx 604
+        $global:T.DeleteMode = 'busy'; $global:T.DeleteSleepMs = 3300
+        $res = Remove-TcTreeItem -Path $fbx -ConfirmName 'FB_X' -DryRun $false
+        $d = $res.data
+        Check '327-1-busy-delete-deadline-contract' ((-not $res.success) -and $res.error.code -eq 'CALL_DEADLINE_EXCEEDED' -and @($global:T.Mods | Where-Object { $_ -like 'DeleteChild*' }).Count -eq 1 -and $d.writeCalled -eq $true -and $d.verified -eq $false -and $d.verificationSkipped -eq $true -and $d.buildRequired -match 'Remove-TcTreeItem' -and $null -ne $d.exportPath -and $global:T.Nodes.ContainsKey($fbx)) (Json $res)
+        # 2. slow Get-TcSysManager (2 s) + slow first lookup (2.5 s): the deadline counts from the start of the cmdlet,
+        #    nothing that goes through Invoke-TcComRetry starts after it
+        foreach ($what in 'Export', 'Remove') {
+            Reset-Mock
+            $global:T.SmSleepMs = 2000; $global:T.LookupSleep['TIRT^PlcTask'] = 2500
+            $global:T.Watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $res = if ($what -eq 'Export') { Export-TcTreeItem -Path 'TIRT^PlcTask' -FilePath (Join-Path $work 's327-2.xti') } else { Remove-TcTreeItem -Path 'TIRT^PlcTask' -ConfirmName 'PlcTask' -DryRun $false }
+            $late = @($global:T.ComStarts | Where-Object { $_.Ms -gt 3000 })
+            $left = & $mod { $null -eq $script:TcComCallDeadline }
+            Check "327-2-no-com-after-deadline-$what" ((-not $res.success) -and $res.error.code -eq 'CALL_DEADLINE_EXCEEDED' -and $late.Count -eq 0 -and $global:T.ComStarts.Count -eq 1 -and $left) "starts=$(($global:T.ComStarts | ForEach-Object { "$($_.Op)@$($_.Ms)" }) -join '; ') $(Json $res)"
+        }
+        # 3. the second scan only got what was left of the call deadline: the hint does not say 'raise ModalScanTimeoutSec'
+        & $mod { $script:TcTreeItemCallDeadlineSec = @{ 'Export-TcTreeItem' = 5; 'Remove-TcTreeItem' = 5 } }
+        foreach ($v in 30, 60) {
+            Reset-Mock
+            $null = Add-MockNode 'TIRT^Task 51' 19
+            $global:T.ExportSleepMs = 1500
+            $null = $global:T.DialogSeq.Add($null); $null = $global:T.DialogSeq.Add((New-Scan 'timeout'))
+            $res = Remove-TcTreeItem -Path 'TIRT^Task 51' -ConfirmName 'Task 51' -DryRun $false -ModalScanTimeoutSec $v
+            $h = [string]$res.error.hint
+            Check "327-3-cut-scan-hint-$v" ($res.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $res.data.modalScan.reason -eq 'timeout' -and $res.data.modalScan.timeoutSec -eq 1 -and $h -notmatch '-ModalScanTimeoutSec \d' -and $h.Contains('Remove-TcTreeItem') -and $h -match "\b1 s" -and $h -match "\b$v s" -and $h -notmatch '<cmd>|<sec>|<cut>') "timeoutSec=$($res.data.modalScan.timeoutSec) $h"
+        }
+    }
+    finally {
+        & $mod { param($d, $r) $script:TcTreeItemCallDeadlineSec = $d; $script:TcComRetryDelayMs = $r } $origDeadline4 $origDelay4
+    }
+    # 2b. Get-TcSysManager itself hits the deadline (it returns $null and keeps the message): not NO_PROJECT
+    $r = & $mod {
+        $old = $script:TcLastSysManagerError
+        try { $script:TcLastSysManagerError = "CALL_DEADLINE_EXCEEDED: 'Scan solution projects' not started (attempt 3) - the call deadline passed, previous attempt: RPC_E_CALL_REJECTED"; New-TcNoSysManagerResult }
+        finally { $script:TcLastSysManagerError = $old }
+    }
+    Check '327-2-sysmanager-scan-hits-deadline' ($r.error.code -eq 'CALL_DEADLINE_EXCEEDED' -and -not [string]::IsNullOrWhiteSpace($r.error.hint)) (Json $r)
+    # 4. reason error: a stop condition, and Get-TcIdeModalDialog (not strict) does not clear it; pid unknown -> Connect-TcIde
+    $stop = & $mod { $script:TcHintFragments['MODAL_SCAN_INCOMPLETE_TREEITEM_ERROR'] }
+    foreach ($case in @(@('pid-known', 4242), @('pid-unknown', 0))) {
+        foreach ($cmd in 'Export-TcTreeItem', 'Remove-TcTreeItem') {
+            Reset-Mock
+            $global:T.Dialog = New-Scan 'error' $case[1] 'window 0x1 could not be read'
+            $res = if ($cmd -eq 'Export-TcTreeItem') { Export-TcTreeItem -Path 'TIRT^PlcTask' -FilePath (Join-Path $work 's327-4.xti') -ModalScanTimeoutSec 60 } else { Remove-TcTreeItem -Path 'TIRT^PlcTask' -ConfirmName 'PlcTask' -DryRun $false }
+            $h = [string]$res.error.hint
+            Check "327-4-error-hint-$($case[0])-$cmd" ($res.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $res.data.modalScan.reason -eq 'error' -and -not [string]::IsNullOrEmpty($stop) -and $h.Contains($stop.Replace('<cmd>', $cmd)) -and $h.Contains('data.modalScan.message') -and $h.Contains('Connect-TcIde') -eq ($case[1] -eq 0) -and $h -notmatch '-ModalScanTimeoutSec \d') $h
+        }
+    }
+    # n4: every text that names the call deadline has the value of $script:TcTreeItemCallDeadlineSec
+    $root = Join-Path $PSScriptRoot '..\..'
+    $de = [int]$origDeadline4['Export-TcTreeItem']; $dr = [int]$origDeadline4['Remove-TcTreeItem']
+    $hintDl = [string](& $mod { Get-TcErrorHint -Code 'CALL_DEADLINE_EXCEEDED' })
+    Check '327-n4-hint-deadlines' ($hintDl.Contains("Export-TcTreeItem $de s") -and $hintDl.Contains("Remove-TcTreeItem $dr s")) $hintDl
+    foreach ($pair in @(@('Export-TcTreeItem', $de), @('Remove-TcTreeItem', $dr))) {
+        $help = (Get-Help $pair[0] -Full | Out-String -Width 4000) -replace '\s+', ' '
+        $nums = @([regex]::Matches($help, 'call deadline of (\d+) s') | ForEach-Object { [int]$_.Groups[1].Value })
+        Check "327-n4-help-deadline-$($pair[0])" ($nums.Count -ge 2 -and @($nums | Where-Object { $_ -ne $pair[1] }).Count -eq 0) ($nums -join ',')
+    }
+    $texts = @(
+        @('docs\troubleshooting.md', "``Export-TcTreeItem`` $de s"), @('docs\troubleshooting.md', "``Remove-TcTreeItem`` $dr s"),
+        @('docs\troubleshooting.md', "Export $de s"), @('docs\troubleshooting.md', "Remove $dr s"), @('docs\troubleshooting.md', "$de / $dr s"),
+        @('docs\known-limitations.md', "$de / $dr s"), @('adapters\claude-code\SKILL.md', "$de s"), @('adapters\claude-code\SKILL.md', "$dr s"),
+        @('mcp-server\tools.json', "$de s call deadline"), @('mcp-server\tools.json', "$dr s call"))
+    foreach ($x in $texts) {
+        $c = [System.IO.File]::ReadAllText((Join-Path $root $x[0]), [System.Text.Encoding]::UTF8)
+        Check "327-n4-text-$($x[0])-$($x[1])" ($c.Contains($x[1])) ''
+    }
 
     # --- 2.7 hint table and tools.json ---
     $codes = 'TREEITEM_NOT_FOUND', 'TREEITEM_PATH_INVALID', 'TREEITEM_READ_FAILED', 'TREEITEM_ALREADY_EXISTS', 'TREEITEM_CREATE_FAILED', 'TREEITEM_VERIFY_FAILED',

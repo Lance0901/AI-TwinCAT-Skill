@@ -24,8 +24,10 @@ $script:TcTreeItemMaxChildNames = 200
 # the cmdlet. Every modal-dialog gate only gets the time left until it (prepare + scan, Find-TcIdeModalDialogWithin);
 # with less than 2 s left the gate does not scan and the operation is refused (MODAL_SCAN_INCOMPLETE reason
 # no-budget). The same deadline is set for Invoke-TcComRetry ($script:TcComCallDeadline, review r2): no COM call
-# of the cmdlet - lookup, ProduceXml, ExportChild, DeleteChild, a busy retry, the readback - starts after it
-# (CALL_DEADLINE_EXCEEDED; after DeleteChild was sent: not verified, backups reported). The MCP tool timeout
+# that goes through it - the project scan of Get-TcSysManager, lookup, ProduceXml, ExportChild, DeleteChild, a busy
+# retry, the readback - starts after it (CALL_DEADLINE_EXCEEDED; after DeleteChild was called: not verified, backups
+# reported). Plain property reads of a tree item (Name, ItemType, ChildCount, Child(i)) do not go through
+# Invoke-TcComRetry and are not stopped by it (#327). The MCP tool timeout
 # (tools.json timeoutMs, Export-ToolSchema.ps1) runs over the WHOLE call: deadline + $script:TcTreeItemAfterDeadlineSec
 # (35 s), so the last COM call, started before the deadline, has the rest of that time to return (less what the
 # bridge spent before the cmdlet started); there is no separate timeout per COM call. ExportChild / DeleteChild
@@ -573,9 +575,9 @@ function Get-TcTreeItemDialogResult {
         prepare phase (UIA load, type compile) is NOT part of it: it has its own cap
         ($script:TcUiaScanPrepareTimeoutSec, default 60 s). A longer value only waits longer for a
         slow scan; a scan that does not finish in time is still MODAL_SCAN_INCOMPLETE (#321).
-    .PARAMETER ScanIncompleteHint
-        Appended to the MODAL_SCAN_INCOMPLETE hint when the scan did not complete (caller-specific
-        next step, e.g. which parameter raises the scan time). Not used for a dialog.
+    .PARAMETER HintCommand
+        Cmdlet with -ModalScanTimeoutSec to name in the MODAL_SCAN_INCOMPLETE hint when the scan did not
+        complete (Get-TcTreeItemScanHint: the next step depends on why). Not used for a dialog.
     .PARAMETER BudgetSec
         #321 review M1: seconds left until the caller's call deadline. Given: prepare + scan together stay within
         it (Find-TcIdeModalDialogWithin, scan at most -TimeoutSec); under 2 s nothing is scanned and the result is
@@ -589,7 +591,7 @@ function Get-TcTreeItemDialogResult {
         [Parameter(Mandatory)][string]$Operation,
         [Parameter()][object]$Data,
         [Parameter()][ValidateRange(1, 60)][int]$TimeoutSec = 5,
-        [Parameter()][string]$ScanIncompleteHint,
+        [Parameter()][string]$HintCommand,
         [Parameter()][double]$BudgetSec,
         [Parameter()][switch]$Strict
     )
@@ -605,8 +607,8 @@ function Get-TcTreeItemDialogResult {
     }
     if ($null -eq $dialog) { return $null }
     # Incomplete scan (#42): unknown, never "no dialog" -> MODAL_SCAN_INCOMPLETE, nothing attempted.
-    if ((Test-TcModalScanIncomplete $dialog) -and -not [string]::IsNullOrWhiteSpace($ScanIncompleteHint)) {
-        $p = @{ Scan = $dialog; Operation = $Operation; HintSuffix = $ScanIncompleteHint }
+    if ((Test-TcModalScanIncomplete $dialog) -and -not [string]::IsNullOrWhiteSpace($HintCommand)) {
+        $p = @{ Scan = $dialog; Operation = $Operation; HintSuffix = (Get-TcTreeItemScanHint -Command $HintCommand -TimeoutSec $TimeoutSec -Scan $dialog) }
         if ($null -ne $Data) { $p['Data'] = $Data }
         return New-TcModalScanIncompleteResult @p
     }
@@ -618,16 +620,18 @@ function Get-TcTreeItemDialogResult {
 function Set-TcComCallDeadline {
     <#
     .SYNOPSIS
-        Sets $script:TcComCallDeadline (checked by Invoke-TcComRetry) to now + the call deadline of -Command
-        (#321 review r2, M1) and returns the previous value for the caller's finally block. An earlier deadline
-        already set (an outer caller) is kept.
+        Sets $script:TcComCallDeadline (checked by Invoke-TcComRetry) to the start of -Watch + the call deadline
+        of -Command (#321 review r2, M1) and returns the previous value for the caller's finally block. An
+        earlier deadline already set (an outer caller) is kept.
+    .DESCRIPTION
+        #327: -Watch is the stopwatch Get-TcTreeItemCallBudgetSec uses for the dialog gates, so the gates and
+        the COM calls have the same deadline however late in the cmdlet this is called. Call it before the
+        first COM call (Get-TcSysManager may scan the projects, with busy retries).
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Command)
+    param([Parameter(Mandatory)][string]$Command, [Parameter(Mandatory)][System.Diagnostics.Stopwatch]$Watch)
     $prev = $script:TcComCallDeadline
-    $dl = 0
-    if ($null -ne $script:TcTreeItemCallDeadlineSec -and $script:TcTreeItemCallDeadlineSec.ContainsKey($Command)) { $dl = [double]$script:TcTreeItemCallDeadlineSec[$Command] }
-    $mine = [DateTime]::UtcNow.AddSeconds($dl)
+    $mine = (Get-TcComClockUtc).AddSeconds((Get-TcTreeItemCallBudgetSec -Command $Command -Watch $Watch))
     if ($null -eq $prev -or $mine -lt [DateTime]$prev) { $script:TcComCallDeadline = $mine }
     return $prev   # a DateTime or $null (not wrapped: @($null) would read as a deadline)
 }
@@ -639,7 +643,7 @@ function Test-TcComCallDeadlinePassed {
     #>
     [CmdletBinding()]
     param()
-    ($null -ne $script:TcComCallDeadline -and [DateTime]::UtcNow -ge [DateTime]$script:TcComCallDeadline)
+    ($null -ne $script:TcComCallDeadline -and (Get-TcComClockUtc) -ge [DateTime]$script:TcComCallDeadline)
 }
 
 function Get-TcTreeItemCallBudgetSec {
@@ -691,21 +695,38 @@ function Test-TcModalScanTimeoutArg {
     $true
 }
 
-function Get-TcTreeItemScanTimeoutHint {
+function Get-TcTreeItemScanHint {
     <#
     .SYNOPSIS
         MODAL_SCAN_INCOMPLETE hint suffix of the cmdlets with -ModalScanTimeoutSec (#321): the general
         hint says "rescan, then rerun"; the rerun scans again with this call's budget, so it names the
         parameter that raises it.
+    .DESCRIPTION
+        #327: two cases where raising it is the wrong advice have their own text:
+        - timeout, but the scan got less than -TimeoutSec (Find-TcIdeModalDialogWithin cut it to what was left
+          of the call deadline): rerun as it is.
+        - error (the strict scan could not look at every window): rerun once, the same message again -> stop and
+          tell the user. Get-TcIdeModalDialog is not strict, so its "no dialog" does not clear it. IDE process
+          id unknown -> Connect-TcIde first.
     .PARAMETER Command
         The cmdlet to rerun (the MCP server rewrites the name to the tool name).
     .PARAMETER TimeoutSec
         The ModalScanTimeoutSec of this call.
+    .PARAMETER Scan
+        The incomplete-scan record (New-TcModalScanIncomplete).
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Command, [Parameter(Mandatory)][int]$TimeoutSec)
-    $key = if ($TimeoutSec -lt 60) { 'MODAL_SCAN_INCOMPLETE_TREEITEM' } else { 'MODAL_SCAN_INCOMPLETE_TREEITEM_MAX' }
-    ([string]$script:TcHintFragments[$key]).Replace('<cmd>', $Command).Replace('<sec>', [string]$TimeoutSec)
+    param([Parameter(Mandatory)][string]$Command, [Parameter(Mandatory)][int]$TimeoutSec, [Parameter(Mandatory)][object]$Scan)
+    $info = ConvertTo-TcModalScanInfo -Scan $Scan
+    $keys = if ($info.reason -eq 'error') {
+        'MODAL_SCAN_INCOMPLETE_TREEITEM_ERROR'
+        if ($info.ideProcessId -le 0) { 'MODAL_SCAN_INCOMPLETE_TREEITEM_NO_PID' }
+    }
+    elseif ($info.reason -eq 'timeout' -and $info.timeoutSec -lt $TimeoutSec) { 'MODAL_SCAN_INCOMPLETE_TREEITEM_CUT' }
+    elseif ($TimeoutSec -lt 60) { 'MODAL_SCAN_INCOMPLETE_TREEITEM' }
+    else { 'MODAL_SCAN_INCOMPLETE_TREEITEM_MAX' }
+    $text = (@($keys) | ForEach-Object { [string]$script:TcHintFragments[$_] }) -join ' '
+    $text.Replace('<cmd>', $Command).Replace('<sec>', [string]$TimeoutSec).Replace('<cut>', [string]$info.timeoutSec)
 }
 
 function New-TcTreeItemErrorResult {

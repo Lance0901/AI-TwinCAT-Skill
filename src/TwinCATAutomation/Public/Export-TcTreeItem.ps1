@@ -76,15 +76,16 @@ function Export-TcTreeItem {
         return New-TcResult -Success $false -ErrorCode 'TREEITEM_EXPORT_FAILED' -Data $data -ErrorMessage "$($bad.Message); nothing was exported." -Hint (Get-TcErrorHint -Code 'TREEITEM_EXPORT_FAILED')
     }
 
-    try { Assert-TcConnection } catch {
-        return New-TcResult -Success $false -ErrorMessage $_.Exception.Message -ErrorCode 'NOT_CONNECTED'
-    }
-    $sm = Get-TcSysManager
-    if ($null -eq $sm) { return New-TcNoSysManagerResult }
-
-    # #321 review r2 (M1): no COM call of this cmdlet starts after the call deadline (Invoke-TcComRetry)
-    $prevComDeadline = Set-TcComCallDeadline -Command 'Export-TcTreeItem'
+    # #321 review r2 (M1): no Invoke-TcComRetry call of this cmdlet starts after the call deadline. Set before
+    # Get-TcSysManager (it may scan the projects) and counted from $callWatch, like the gate budget (#327)
+    $prevComDeadline = Set-TcComCallDeadline -Command 'Export-TcTreeItem' -Watch $callWatch
     try {
+        try { Assert-TcConnection } catch {
+            return New-TcResult -Success $false -ErrorMessage $_.Exception.Message -ErrorCode 'NOT_CONNECTED'
+        }
+        $sm = Get-TcSysManager
+        if ($null -eq $sm) { return New-TcNoSysManagerResult }
+
         $r = Resolve-TcTreeItem -SysManager $sm -Path $Path -Data $data
         if ($null -ne $r.Result) { return $r.Result }
         $item = $r.Item
@@ -115,7 +116,7 @@ function Export-TcTreeItem {
         # strict scan (#321 review B1), prepare + scan within the time left until the call deadline (M1)
         $dlg = Get-TcTreeItemDialogResult -Operation "ExportChild '$Path'" -Data $data -TimeoutSec $scanSec -Strict `
             -BudgetSec (Get-TcTreeItemCallBudgetSec -Command 'Export-TcTreeItem' -Watch $callWatch) `
-            -ScanIncompleteHint (Get-TcTreeItemScanTimeoutHint -Command 'Export-TcTreeItem' -TimeoutSec $scanSec)
+            -HintCommand 'Export-TcTreeItem'
         if ($null -ne $dlg) { return $dlg }
         # No deadline (CODING_STANDARDS.md section 1), same as CreateChild in New-TcPlcObject: an open
         # dialog was ruled out just above and Connect-TcIde turns on ITcAutomationSettings.SilentMode
