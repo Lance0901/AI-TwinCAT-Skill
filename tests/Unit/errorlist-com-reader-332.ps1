@@ -188,12 +188,12 @@ try {
     Reset-Fake
     $st.Exists = $false
     $st.Lag = 100000
-    $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 300, $null)
+    $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
     Check 'K3d created window gets the same defences: flags never reach the list -> flags-not-effective, flags back, hidden again' (-not $r.Ok -and $r.Reason -eq 'flags-not-effective' -and $r.Created -and $r.HiddenRestored -and $r.FlagsRestored -and $st.HideCalls -eq 1) (J @{ reason = $r.Reason; created = $r.Created; hidden = $r.HiddenRestored })
 
     Reset-Fake
     $st.Lag = 100000
-    $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 300, $null)
+    $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)   # not 300: 150 of them are kept for the restore, too little on a busy PC
     Check 'K4 the list never follows the flags (#336: no all-off step any more, the second severity shows the first one rows again): flags-not-effective, buttons back' (-not $r.Ok -and $r.Reason -eq 'flags-not-effective' -and $r.FlagsRestored -and $st.Flags[0] -and $st.Flags[2]) (J @{ reason = $r.Reason; flags = $st.Flags })
 
     Reset-Fake
