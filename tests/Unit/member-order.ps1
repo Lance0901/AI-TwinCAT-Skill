@@ -93,7 +93,7 @@ Check 'parse enum with base type' (($order -join ',') -eq 'eZulu,eAlpha,eMike') 
     $script:TcIdeProcessId = $null; $script:TcIdeConnected = $true; $script:TcDte = [PSCustomObject]@{}
     $script:TcSysManager = [PSCustomObject]@{}; $script:TcSolutionPath = 'C:\Demo\Unit.sln'
     function script:Resolve-TcPlcProjectFolder { param($SysManager, $FolderName) @{ Path = "TIPC^plc^plc Project^$FolderName" } }
-    function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What) @{ Saved = [PSCustomObject]@{ plcproj = 'mock.plcproj' }; Error = $null } }
+    function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What, [int]$ModalScanTimeoutSec, $Deadline) @{ Saved = [PSCustomObject]@{ plcproj = 'mock.plcproj' }; Error = $null } }
     function script:New-TcPlcObject {
         param($SysManager, $ParentPath, $Name, $SubType, $VInfo, $Declaration, $Progress)
         $Progress['CreateCalled'] = $true

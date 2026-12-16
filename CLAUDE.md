@@ -16,7 +16,7 @@ Set-TcTarget -AmsNetId <data.amsNetId> -Platform 'TwinCAT OS (x64)'
 #    -TimeoutSec default 600 -> BUILD_TIMEOUT; a modal dialog during the build -> IDE_MODAL_DIALOG
 Build-TcProject
 # 3. one step: Config → Activate → wait Run → Login+Download → wait port 851 → PLC Run (no Start-Sleep needed).
-#    -NoLogin skips download/Run; -TimeoutSec default 120; data has steps[], plcState, loggedIn, reconnected
+#    -NoLogin skips download/Run; -TimeoutSec default 300; data has steps[], dialogScans[], plcState, loggedIn, reconnected
 Enable-TcConfig -Force
 Connect-TcAds                     # 4. AmsNetId auto-detected from the IDE target
 Read-TcVariable -Path "MAIN.nCounter"   # 5. auto-reconnects after a later Enable-TcConfig (data.reconnected)

@@ -135,7 +135,7 @@ $extraActions = @{
             @{ Name = 'TargetAmsNetId'; Type = 'string'; Required = $false; Description = 'AmsNetId to select with SetTarget before the build. Omit to keep the target the IDE has.' },
             @{ Name = 'Platform'; Type = 'string'; Required = $false; Description = 'Solution platform for SetTarget and EnableConfig, e.g. "TwinCAT OS (x64)" (UmRT / TwinCAT/BSD) or "TwinCAT RT (x64)" (Windows RT). Needed only when the target does not report TARGETINFO (ADS 0x702).' },
             @{ Name = 'SkipBuild'; Type = 'boolean'; Required = $false; Description = 'Skip BuildProject.' },
-            @{ Name = 'TimeoutSec'; Type = 'integer'; Required = $false; Minimum = 10; Maximum = 3600; Default = 120; Description = 'EnableConfig timeout in seconds (10..3600, default 120).' },
+            @{ Name = 'TimeoutSec'; Type = 'integer'; Required = $false; Minimum = 10; Maximum = 3600; Default = 300; Description = 'EnableConfig timeout in seconds (10..3600, default 300).' },
             @{ Name = 'NoLogin'; Type = 'boolean'; Required = $false; Description = 'EnableConfig: activate only, no PLC login / download / Run; the readback only reports the PLC state.' },
             @{ Name = 'PlcProjectPath'; Type = 'array'; Items = 'string'; Required = $false; Description = 'EnableConfig PlcProjectPath: PLC project(s) to log into and start (name, e.g. "FrameworkUnitTest", or tree path). Default: every enabled PLC.' },
             @{ Name = 'ExpectedProject'; Type = 'array'; Items = 'string'; Required = $false; Description = 'BuildProject ExpectedProject: PLC project(s) that must be part of the build. Not derived from PlcProjectPath.' },

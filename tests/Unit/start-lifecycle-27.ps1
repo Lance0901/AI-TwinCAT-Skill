@@ -77,7 +77,7 @@ Check 'all-success: plcState Run, adsPort 851, loggedIn true' ($r.data.plcState 
 Check 'all-success: plcProjects = Enable data.plcs' (@($r.data.plcProjects).Count -eq 1 -and @($r.data.plcProjects)[0].name -eq 'PLC1') (J $r.data.plcProjects)
 Check 'all-success: lifecycleBlock null, no error' ($null -eq $r.data.lifecycleBlock -and $null -eq $r.PSObject.Properties['error']) (J $r)
 $e = Get-Call 'Enable-TcConfig'
-Check 'all-success: Enable-TcConfig -Force -TimeoutSec 120, nothing else' ($e.params.Force -eq $true -and $e.params.TimeoutSec -eq 120 -and $e.params.Count -eq 2) (J $e.params)
+Check 'all-success: Enable-TcConfig -Force -TimeoutSec 300 (default, #354), nothing else' ($e.params.Force -eq $true -and $e.params.TimeoutSec -eq 300 -and $e.params.Count -eq 2) (J $e.params)
 $a = Get-Call 'Connect-TcAds'
 Check 'all-success: Connect-TcAds -Port 851 (the one PLC port)' ($a.params.Port -eq 851) (J $a.params)
 $b = Get-Call 'Build-TcProject'

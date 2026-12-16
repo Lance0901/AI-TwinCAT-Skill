@@ -146,7 +146,7 @@ Reset-Mock
     function script:Get-TcSysManager { [CmdletBinding()] param([switch]$Refresh) , $global:T.Sm }
     function script:Find-TcIdeModalDialog { [CmdletBinding()] param([int]$ProcessId = 0, [int]$TimeoutSec = 5, [int]$PrepareTimeoutSec = 0) $global:T.Dialog }
     function script:Resolve-TcPlcProjectPath { [CmdletBinding()] param($SysManager, [string]$PlcProjectPath) 'TIPC^plc^plc Project' }
-    function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What) @{ Saved = [PSCustomObject]@{ verifiedFiles = @($ExpectFile) }; Error = $null } }
+    function script:Invoke-TcPlcObjectSave { [CmdletBinding()] param([string]$ObjectPath, [string]$ExpectFile, [string]$ExpectLibrary, [string]$What, [int]$ModalScanTimeoutSec, $Deadline) @{ Saved = [PSCustomObject]@{ verifiedFiles = @($ExpectFile) }; Error = $null } }
 }
 function Get-CodeChanged { & $mod { $e = Get-TcBuildRequired; if ($null -eq $e) { return $null }; (Get-TcBuildRequiredReasons $e)['code-changed'] } }
 function Reset-BuildRequired { & $mod { $null = Clear-TcBuildRequired } }

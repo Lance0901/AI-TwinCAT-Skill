@@ -1363,19 +1363,55 @@ function Find-TcIdeModalDialogColdRetry {
         #352: Build-TcProject passes its -ModalScanTimeoutSec (default 60) as -RetryTimeoutSec: a
         visible VS2022 with a large solution needed more than 15 s right after Set-TcTarget
         (2026-12-10, G16, UmRT AI2: Polar2 first scan 16.7 s, small solution 0.25-0.56 s).
+        #354: Enable-TcConfig (every gate and the final check) and Add-TcPou / Dut / Gvl / Interface /
+        PouMember (before CreateChild and before Project.Save) pass their -ModalScanTimeoutSec too, plus:
+        -Deadline: the end of the whole call. The retry gets at most the whole seconds left until then;
+        with less than 1 s left there is no retry and the incomplete first result stands.
+        -RetryAnyReason: also repeat a scan that ended with 'error' / 'prepare-timeout' (the final check
+        of Enable-TcConfig, which always did).
+        $script:TcLastModalScanInfo = { retried; complete; budgetSec (limit of the last scan made);
+        scanMs (the scan that finished, $null otherwise); elapsedMs (everything) }.
     #>
     [CmdletBinding()]
-    param([ValidateRange(1, 60)][int]$RetryTimeoutSec = 15, [int]$ProcessId = 0)
+    param(
+        [ValidateRange(1, 60)][int]$RetryTimeoutSec = 15,
+        [int]$ProcessId = 0,
+        [AllowNull()][Nullable[DateTime]]$Deadline = $null,
+        [switch]$RetryAnyReason
+    )
     $script:TcLastModalScanRetried = $false
+    $script:TcLastModalScanInfo = $null
+    $script:TcLastModalScanTiming = $null
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $budgetSec = 5
     $pidArg = @{}
     if ($ProcessId -gt 0) { $pidArg['ProcessId'] = $ProcessId }
     $d = Find-TcIdeModalDialog @pidArg
-    if ((Test-TcModalScanIncomplete $d) -and [string]$d.Reason -eq 'timeout') {
-        Write-Verbose "modal-dialog scan incomplete (timeout); scanning once more with $RetryTimeoutSec s (#230: first scan after an IDE start)"
+    $retrySec = 0
+    if ((Test-TcModalScanIncomplete $d) -and ($RetryAnyReason -or [string]$d.Reason -eq 'timeout')) {
+        $retrySec = $RetryTimeoutSec
+        if ($null -ne $Deadline) { $retrySec = [Math]::Min($RetryTimeoutSec, [int][Math]::Floor(($Deadline - (Get-Date)).TotalSeconds)) }
+    }
+    if ($retrySec -ge 1) {
+        Write-Verbose "modal-dialog scan incomplete ($($d.Reason)); scanning once more with $retrySec s (#230: first scan after an IDE start)"
         # phase 1 (UIA load, type compile) was done by the first scan: cap it at 5 s so the retry
         # takes at most RetryTimeoutSec + 5 s (the MCP budgets of ConnectIde / BuildProject keep room)
+        # (after 'error' / 'prepare-timeout' phase 1 may still have to run: up to 60 s, at most the time left)
+        $prepSec = 5
+        if ([string]$d.Reason -ne 'timeout') {
+            $prepSec = 60
+            if ($null -ne $Deadline) { $prepSec = [Math]::Max(1, [Math]::Min(60, [int][Math]::Floor(($Deadline - (Get-Date)).TotalSeconds))) }
+        }
         $script:TcLastModalScanRetried = $true
-        $d = Find-TcIdeModalDialog -TimeoutSec $RetryTimeoutSec -PrepareTimeoutSec 5 @pidArg
+        $budgetSec = $retrySec
+        $d = Find-TcIdeModalDialog -TimeoutSec $retrySec -PrepareTimeoutSec $prepSec @pidArg
+    }
+    $script:TcLastModalScanInfo = [PSCustomObject][ordered]@{
+        retried   = [bool]$script:TcLastModalScanRetried
+        complete  = (-not (Test-TcModalScanIncomplete $d))
+        budgetSec = $budgetSec
+        scanMs    = $(if ($null -ne $script:TcLastModalScanTiming) { [long]$script:TcLastModalScanTiming.ScanMs } else { $null })
+        elapsedMs = [long]$watch.ElapsedMilliseconds
     }
     $d
 }

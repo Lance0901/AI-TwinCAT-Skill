@@ -30,6 +30,11 @@
         A failing PLC Run (step Run) or PLC Stop (step Stop) ends the cycle with success = false and
         that step's error code / hint / data.lifecycleBlock; the steps that did not run are listed
         in data.steps with success = $false and status 'NOT RUN'.
+        #354: the login after Activate scans the IDE for a modal dialog like Enable-TcConfig does
+        (5 s, then once more up to 60 s); scan and Login() share 300 s. A failing login ends the
+        cycle too, but the PLC is NOT stopped: Enable-TcConfig -Force started it, data.plcState is
+        its state read after the failure (port 851, $null = not readable), and the hint says how to
+        go on without another TwinCAT restart.
     #>
     [CmdletBinding()]
     param(
@@ -114,21 +119,42 @@
 
     # Step 3: Login + Download (Login(1) under SilentMode, auto-downloads program)
     # This makes PLC port 851 available with symbols
-    $loginResult = Enter-TcPlcOnline
+    # #354: same dialog scan as the login inside Enable-TcConfig (its budget is gone by now): one retry, and the
+    # scans share one deadline with Login(). Counted in the RunTestCycle timeout (mcp-server/test/tools.test.js).
+    $loginBudgetSec = 300
+    $script:TcLoginModalScan = @{ RetrySec = 60; Deadline = (Get-Date).AddSeconds($loginBudgetSec); HintSuffix = ''; Info = $null }
+    try { $loginResult = Enter-TcPlcOnline }
+    finally { $script:TcLoginModalScan = $null }
     $steps += [PSCustomObject]@{ step = 'Login'; success = $loginResult.success }
     if (-not $loginResult.success) {
-        # keep the Enter-TcPlcOnline error code + hint (BUILD_REQUIRED, PLC_PROJECT_AMBIGUOUS, ...), like the Build step
-        $lcode = if ([string]::IsNullOrWhiteSpace([string]$loginResult.error.code)) { 'LOGIN_FAILED' } else { [string]$loginResult.error.code }
-        $lhp = $loginResult.error.PSObject.Properties['hint']
-        $loginHint = if ($null -ne $lhp -and -not [string]::IsNullOrWhiteSpace([string]$lhp.Value)) { [string]$lhp.Value } else { Get-TcErrorHint -Code $lcode }
-        $lParams = @{
-            Success      = $false
-            ErrorMessage = "Login failed: $($loginResult.error.message)"
-            ErrorCode    = $lcode
-            Data         = ([PSCustomObject]@{ steps = $steps })
+        # The Enter-TcPlcOnline error code + hint are kept (BUILD_REQUIRED, PLC_PROJECT_AMBIGUOUS, ...), like the Build step.
+        # #354: Enable-TcConfig left the PLC in Run. It is not stopped here (no tests ran, the user decides); the
+        # result says so, and the hint starts with how to go on: a new cycle would restart TwinCAT once more.
+        $steps += [PSCustomObject]@{ step = 'Tests'; success = $false; status = 'NOT RUN' }
+        if (-not $KeepRunning) { $steps += [PSCustomObject]@{ step = 'Stop'; success = $false; status = 'NOT RUN' } }
+        $plcNow = $null
+        if (-not [string]::IsNullOrWhiteSpace($cachedAmsNetId)) {
+            try {
+                $now = Wait-TcAdsState -AmsNetId $cachedAmsNetId -Port 851 -TargetState Any -TimeoutSec 5
+                if ($now.Reached) { $plcNow = [string]$now.State }
+            }
+            catch { Write-Verbose "Invoke-TcTestCycle: PLC state after the failed login not readable ($($_.Exception.Message))" }
         }
-        if (-not [string]::IsNullOrWhiteSpace($loginHint)) { $lParams['Hint'] = $loginHint }
-        return New-TcResult @lParams
+        $lData = [PSCustomObject]@{ plcState = $plcNow }
+        if ($null -ne $loginResult.data) {
+            foreach ($n in @('scanComplete', 'modalScan', 'dialogTitle', 'dialogText')) {
+                $dp = $loginResult.data.PSObject.Properties[$n]
+                if ($null -ne $dp) { $lData | Add-Member -NotePropertyName $n -NotePropertyValue $dp.Value }
+            }
+        }
+        $fail = New-TcCycleStepFailure -StepResult $loginResult -Prefix 'Login failed' -DefaultCode 'LOGIN_FAILED' -Steps $steps -Data $lData
+        $stateText = if ($plcNow -eq 'Run') { 'the PLC (port 851) is still in Run' }
+                     elseif ($null -ne $plcNow) { "the PLC (port 851) reads $plcNow now" }
+                     else { 'the PLC state (port 851) could not be read now, it was Run when Activate was verified' }
+        $fail.error.message = "$($fail.error.message) Activate had restarted TwinCAT before; $stateText. No test ran and this command did not stop the PLC."
+        $loginHint = ([string]$script:TcHintFragments['TESTCYCLE_LOGIN_FAILED'] + ' ' + [string]$fail.error.hint).Trim()
+        $fail.error | Add-Member -NotePropertyName 'hint' -NotePropertyValue $loginHint -Force
+        return $fail
     }
 
     # Step 4: Wait for PLC runtime port 851 to become reachable after Login+Download

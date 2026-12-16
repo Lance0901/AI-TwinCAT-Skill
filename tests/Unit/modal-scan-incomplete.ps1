@@ -142,7 +142,7 @@ Check 'D1 Test-TcModalScanIncomplete: null / dialog false, marker true' ($t[0] -
 $r = & $mod { param($m) New-TcModalDialogResult -Dialog $m -Operation 'SolutionBuild.Build' -Data ([PSCustomObject]@{ x = 1 }) } $marker
 Check 'D2 New-TcModalDialogResult(marker) -> MODAL_SCAN_INCOMPLETE, not IDE_MODAL_DIALOG' ((-not $r.success) -and $r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $r.error.message -match "'SolutionBuild.Build' not attempted") (J $r)
 Check 'D3 data: scanComplete false, dialog null, modalScan, caller data kept' ($r.data.scanComplete -eq $false -and $null -eq $r.data.dialog -and $r.data.modalScan.reason -eq 'timeout' -and $r.data.modalScan.prepareMs -eq 2100 -and $r.data.modalScan.ideProcessId -eq 77 -and $r.data.x -eq 1) (J $r.data)
-Check 'D4 hint names the next step' ($r.error.hint -match 'Get-TcIdeModalDialog -TimeoutSec 15' -and $r.error.hint -match 'GetIdeModalDialog') "$($r.error.hint)"
+Check 'D4 hint names the next step' ($r.error.hint -match 'Get-TcIdeModalDialog -TimeoutSec 60' -and $r.error.hint -match 'GetIdeModalDialog') "$($r.error.hint)"
 $r = & $mod { New-TcModalDialogResult -Dialog @{ Title = 'TcXaeShell'; Text = 'Assertion Failed' } -Operation 'op' }
 Check 'D5 a real dialog is still IDE_MODAL_DIALOG' ($r.error.code -eq 'IDE_MODAL_DIALOG') $r.error.code
 
@@ -190,7 +190,7 @@ try {
     $r = Disconnect-TcIde -Quit
     $still = & $mod { $null -ne $script:TcDte -and $script:TcIdeConnected }
     Check 'E3 Disconnect-TcIde -Quit, incomplete scan -> MODAL_SCAN_INCOMPLETE, nothing attempted, connection kept' ((-not $r.success) -and $r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and -not $global:M.Closed -and -not $global:M.Quit -and $r.data.disconnected -eq $false -and $r.data.modalScan.reason -eq 'timeout' -and $still) (J $r)
-    Check 'E3 hint names the Disconnect fallbacks' ($r.error.hint -match 'Get-TcIdeModalDialog -TimeoutSec 15' -and $r.error.hint -match 'data\.ownedBySession = true' -and $r.error.hint -match 'Disconnect-TcIde -Quit -Kill') "$($r.error.hint)"
+    Check 'E3 hint names the Disconnect fallbacks' ($r.error.hint -match 'Get-TcIdeModalDialog -TimeoutSec 60' -and $r.error.hint -match 'data\.ownedBySession = true' -and $r.error.hint -match 'Disconnect-TcIde -Quit -Kill') "$($r.error.hint)"
     # E3b #227: the same IDE NOT launched by this session -> IDE_NOT_OWNED before the scan, nothing attempted, connection kept
     $global:M.Scans = 0
     & $mod { param($d) $script:TcDte = $d; $script:TcIdeConnected = $true; $script:TcIdeProcessId = 4242; $script:TcIdeSelectedBy = 'solution-match' } $qdte

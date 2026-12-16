@@ -162,8 +162,19 @@ function Enable-TcConfig {
         to 10 s for a boot project to bring port 851 up; if it does not, the step is
         recorded as skipped and the cycle still succeeds (plcState = $null).
     .PARAMETER TimeoutSec
-        Overall time limit for the whole -Force cycle (single deadline). Default 120.
+        Overall time limit for the whole -Force cycle (single deadline). Default 300.
         The platform-fix / platform-fix-build steps run before the deadline starts.
+        #354: was 120; the modal-dialog scans (see -ModalScanTimeoutSec) share this time, and a large
+        solution in a visible IDE needs 12-21 s for each of them.
+    .PARAMETER ModalScanTimeoutSec
+        Upper bound in seconds (1..60, default 60) of the second modal-dialog scan at every gate (#354, same
+        name and default as Build-TcProject): before set-config, activate and login, before the Login() of
+        each PLC, and the final check (verify); without -Force before activate. The first scan has 5 s; only
+        when it runs out of time is the IDE scanned once more with this budget, with -Force at most the rest
+        of -TimeoutSec. Before #354 the gates had 5 s and the final check at most 15 s: Polar2 in a visible
+        IDE needs 12-21 s per scan (2026-12-10 / 12-11, G16, VS2022 and XAE 4026.22), so the call failed
+        after the PLC was already in Run and left a lifecycle block. Still incomplete ->
+        MODAL_SCAN_INCOMPLETE, the next step is not started. data.dialogScans shows every scan.
     .PARAMETER NoPlatformFix
         Do not switch the solution platform: a known mismatch returns PLATFORM_MISMATCH
         before anything is activated.
@@ -203,7 +214,10 @@ function Enable-TcConfig {
         none or Activate was not reached, at most 20 entries; the activate step detail then ends
         with "; dialogs seen during Activate: N ('<title>' <durationSec> s, ..., +M more)" (first 3
         titles); nothing is clicked), dialogsDropped (#231: dialogs not recorded in dialogsSeen
-        because of the 20-entry cap, int, 0 when none, also on failures), amsNetId,
+        because of the 20-entry cap, int, 0 when none, also on failures), dialogScans (#354: one entry per
+        modal-dialog gate reached: @{ step ('set-config' | 'activate' | 'login' | 'login:<PLC>' | 'verify');
+        retried; complete; budgetSec (limit of the last scan made); scanMs (the scan that finished);
+        elapsedMs }), amsNetId,
         ideMemoryMB, solutionPlatform (active solution platform
         at Activate time, after an automatic fix; $null when unreadable), projectPlatform
         (project platform of the ACTIVE .tsproj; $null without .tsproj), platformMap,
@@ -228,7 +242,7 @@ function Enable-TcConfig {
 
         [Parameter()]
         [ValidateRange(10, 3600)]
-        [int]$TimeoutSec = 120,
+        [int]$TimeoutSec = 300,
 
         [Parameter()]
         [switch]$NoPlatformFix,
@@ -241,7 +255,11 @@ function Enable-TcConfig {
 
         [Parameter()]
         [ValidateRange(10, 3600)]
-        [int]$ActivateTimeoutSec = 180
+        [int]$ActivateTimeoutSec = 180,
+
+        [Parameter()]
+        [ValidateRange(1, 60)]
+        [int]$ModalScanTimeoutSec = 60
     )
 
     # #236: the body below runs dot-sourced (same scope, its 'return's end the block) so that
@@ -339,6 +357,8 @@ function Enable-TcConfig {
     $finalCheck = $null
     $diagnostics = $null
     $dialogsSeen = @()            # #231: dialogs the Activate watchdog saw (Get-TcActivateDialogsSeen)
+    $dialogScans = New-Object System.Collections.ArrayList   # #354: every modal-dialog gate (data.dialogScans)
+    $deadline = $null             # end of -TimeoutSec, set right before set-config (-Force only)
     $dialogsDropped = 0           # #231: entries beyond the cap of 20 (Get-TcActivateDialogsDropped)
     # #68 postcondition facts (kept on failure, where activated / restarted / ... are always $false)
     $runtimeChangeSent = $false   # set-config (-Force) or ActivateConfiguration() was sent
@@ -409,6 +429,7 @@ function Enable-TcConfig {
             diagnostics = $diagnostics
             dialogsSeen = @($dialogsSeen)
             dialogsDropped = [int]$dialogsDropped
+            dialogScans = @($dialogScans.ToArray())
             steps       = @($steps.ToArray())
         }
     }
@@ -563,23 +584,54 @@ function Enable-TcConfig {
         $res
     }
 
+    # #354: data.dialogScans entry from $script:TcLastModalScanInfo ($null = the scan threw)
+    function Add-TcDialogScanRecord {
+        param([string]$Step, [AllowNull()][object]$Info)
+        $null = $dialogScans.Add([PSCustomObject][ordered]@{
+            step      = $Step
+            retried   = $(if ($null -ne $Info) { [bool]$Info.retried } else { $false })
+            complete  = $(if ($null -ne $Info) { [bool]$Info.complete } else { $false })
+            budgetSec = $(if ($null -ne $Info) { [int]$Info.budgetSec } else { $null })
+            scanMs    = $(if ($null -ne $Info) { $Info.scanMs } else { $null })
+            elapsedMs = $(if ($null -ne $Info) { $Info.elapsedMs } else { $null })
+        })
+    }
+
+    # #354: the dialog scan of every gate: 5 s, then once more up to min(-ModalScanTimeoutSec, rest of
+    # -TimeoutSec). Returns what Find-TcIdeModalDialog returns; a throw is an incomplete scan.
+    function Find-TcCycleModalDialog {
+        param([string]$Step, [switch]$RetryAnyReason)
+        $found = $null
+        try { $found = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $ModalScanTimeoutSec -Deadline $deadline -RetryAnyReason:$RetryAnyReason }
+        catch { $script:TcLastModalScanInfo = $null; $found = New-TcModalScanIncomplete -Reason 'error' -Message $_.Exception.Message }
+        Add-TcDialogScanRecord -Step $Step -Info $script:TcLastModalScanInfo
+        $found
+    }
+
+    function Get-TcCycleScanHintSuffix { ([string]$script:TcHintFragments['MODAL_SCAN_INCOMPLETE_ENABLE']).Replace('<sec>', [string]$ModalScanTimeoutSec) }
+
     # A modal dialog (Assertion Failed, fatal error ...) makes ActivateConfiguration()
     # block forever, so it is checked BEFORE each COM step. Returns a failure result
-    # (code IDE_MODAL_DIALOG, data.dialogTitle/dialogText) or $null.
+    # (code IDE_MODAL_DIALOG, data.dialogTitle/dialogText) or $null. #354: the scan may take long, so
+    # the -TimeoutSec deadline is checked again after it (CYCLE_TIMEOUT, the step is not started).
     function Test-TcStepModalDialog {
         param([string]$Name)
-        $dlg = Find-TcIdeModalDialog
-        if ($null -eq $dlg) { return $null }
+        $scanWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $dlg = Find-TcCycleModalDialog -Step $Name
+        if ($null -eq $dlg) {
+            if ($null -eq $deadline) { return $null }
+            return (Test-TcCycleDeadline -Name $Name)
+        }
         if (Test-TcModalScanIncomplete $dlg) {
             # #42: unknown is not "no dialog": the step is not attempted
             $info = ConvertTo-TcModalScanInfo -Scan $dlg
-            Add-TcStepRecord -Name $Name -Ok $false -Watch ([System.Diagnostics.Stopwatch]::StartNew()) -Detail "not started: modal dialog scan incomplete ($($info.reason))"
-            $res = New-TcStepFailure -Message "MODAL_SCAN_INCOMPLETE: step '$Name' not attempted - the modal-dialog scan of the IDE did not complete ($($info.reason): $($info.message)); it is unknown whether a dialog blocks the IDE." -Code 'MODAL_SCAN_INCOMPLETE'
+            Add-TcStepRecord -Name $Name -Ok $false -Watch $scanWatch -Detail "not started: modal dialog scan incomplete ($($info.reason))"
+            $res = New-TcStepFailure -Message "MODAL_SCAN_INCOMPLETE: step '$Name' not attempted - the modal-dialog scan of the IDE did not complete ($($info.reason): $($info.message)); it is unknown whether a dialog blocks the IDE." -Code 'MODAL_SCAN_INCOMPLETE' -Hint "$(Get-TcErrorHint -Code 'MODAL_SCAN_INCOMPLETE') $(Get-TcCycleScanHintSuffix)"
             $res.data | Add-Member -NotePropertyName 'scanComplete' -NotePropertyValue $false -Force
             $res.data | Add-Member -NotePropertyName 'modalScan' -NotePropertyValue $info -Force
             return $res
         }
-        Add-TcStepRecord -Name $Name -Ok $false -Watch ([System.Diagnostics.Stopwatch]::StartNew()) -Detail "not started: IDE shows modal dialog '$($dlg.Title)'"
+        Add-TcStepRecord -Name $Name -Ok $false -Watch $scanWatch -Detail "not started: IDE shows modal dialog '$($dlg.Title)'"
         $short = [string]$dlg.Text
         if ($short.Length -gt 200) { $short = $short.Substring(0, 200) }
         $res = New-TcStepFailure -Message "IDE_MODAL_DIALOG: step '$Name' not attempted - the IDE shows a modal dialog: $($dlg.Title) | $short" -Code 'IDE_MODAL_DIALOG' -Evidence @("$([string]$dlg.Title) | $([string]$dlg.Text)")
@@ -721,7 +773,7 @@ function Enable-TcConfig {
 
         # The PLC output of the old platform must not be activated: same build as Build-TcProject.
         $swBuild = [System.Diagnostics.Stopwatch]::StartNew()
-        $b = Build-TcProject
+        $b = Build-TcProject -ModalScanTimeoutSec $ModalScanTimeoutSec
         $bsw = if ($null -ne $b.data) { $b.data.PSObject.Properties['stateWarning'] } else { $null }
         if ($null -ne $bsw -and -not [string]::IsNullOrWhiteSpace([string]$bsw.Value)) {
             # keep both: the switch's and the build's state warning (review N6)
@@ -922,7 +974,6 @@ function Enable-TcConfig {
     # ------------------------------------------------------------------
     # One overall deadline (set after the platform check below): each wait gets the
     # remaining budget (min 1 s).
-    $deadline = $null
 
     function Get-TcRemainingSec {
         $left = [int][Math]::Ceiling(($deadline - (Get-Date)).TotalSeconds)
@@ -1130,10 +1181,20 @@ function Enable-TcConfig {
             $fail = Test-TcCycleDeadline -Name 'login'
             if ($null -ne $fail) { return $fail }
             $tLogin = Get-TcRemainingSec
-            $r = if ($null -ne $p.projectPath) { Enter-TcPlcOnline -LoginMode Regular -PlcProjectPath $p.projectPath -TimeoutSec $tLogin } else { Enter-TcPlcOnline -LoginMode Regular -TimeoutSec $tLogin }
+            # #354: the dialog scan right before Login() inside Enter-TcPlcOnline uses the same budget and deadline
+            $script:TcLoginModalScan = @{ RetrySec = $ModalScanTimeoutSec; Deadline = $deadline; HintSuffix = (Get-TcCycleScanHintSuffix); Info = $null }
+            $loginScan = $script:TcLoginModalScan
+            try { $r = if ($null -ne $p.projectPath) { Enter-TcPlcOnline -LoginMode Regular -PlcProjectPath $p.projectPath -TimeoutSec $tLogin } else { Enter-TcPlcOnline -LoginMode Regular -TimeoutSec $tLogin } }
+            finally { $script:TcLoginModalScan = $null }
+            if ($null -ne $loginScan.Info) { Add-TcDialogScanRecord -Step "login:$($p.name)" -Info $loginScan.Info }
             if (-not $r.success) {
                 Add-TcStepRecord -Name 'login' -Ok $false -Watch $sw -Detail "$($p.name): $([string]$r.error.message)"
-                return New-TcStepFailureFromResult -Result $r -Prefix "PLC login/download of '$($p.name)' (port $($p.adsPort)) failed" -DefaultCode 'LOGIN_FAILED'
+                $res = New-TcStepFailureFromResult -Result $r -Prefix "PLC login/download of '$($p.name)' (port $($p.adsPort)) failed" -DefaultCode 'LOGIN_FAILED'
+                if ([string]$r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $null -ne $r.data) {
+                    $res.data | Add-Member -NotePropertyName 'scanComplete' -NotePropertyValue $false -Force
+                    $res.data | Add-Member -NotePropertyName 'modalScan' -NotePropertyValue $r.data.modalScan -Force
+                }
+                return $res
             }
             # #232: loggedIn is the login state Enter-TcPlcOnline read back, never "Login() did not throw"
             $lp = if ($null -ne $r.data) { $r.data.PSObject.Properties['loggedIn'] } else { $null }
@@ -1262,48 +1323,56 @@ function Enable-TcConfig {
 
     # 6b. verify: final readback of the system and every PLC port + modal dialog check
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $sysState = $null
-    $sysErr = $null
-    $probe = $null
-    try {
-        $probe = New-TcAdsClient -AmsNetId $netId -Port 10000
-        $sysState = $probe.ReadState().AdsState.ToString()
-    }
-    catch { $sysErr = $_.Exception.Message }
-    finally { if ($null -ne $probe) { try { $probe.Dispose() } catch { } } }
-    # #114 N1: an unreachable port 10000 is not a read-back state (empty, the note says why)
-    $reachedState = $(if ($sysState) { $sysState } else { $null })
-    $reachedNote = $(if ($sysState) { $null } else { 'unreachable' })
-    $plcChecks = @()
-    $bad = @()
-    if ($sysState -ne 'Run') { $bad += "system (port 10000) $(if ($sysState) { $sysState } else { "unreachable: $sysErr" })" }
-    foreach ($p in $plcs) {
-        $st = $null
+    # One read of port 10000 and every PLC port: @{ System; Plcs; Bad }; sets the state of each entry of $plcs.
+    function Read-TcVerifyState {
+        $sysState = $null
+        $sysErr = $null
         $probe = $null
         try {
-            $probe = New-TcAdsClient -AmsNetId $netId -Port ([int]$p.adsPort)
-            $st = $probe.ReadState().AdsState.ToString()
+            $probe = New-TcAdsClient -AmsNetId $netId -Port 10000
+            $sysState = $probe.ReadState().AdsState.ToString()
         }
-        catch { $st = $null }
+        catch { $sysErr = $_.Exception.Message }
         finally { if ($null -ne $probe) { try { $probe.Dispose() } catch { } } }
-        $p.state = $st
-        $plcChecks += [PSCustomObject]@{ name = $p.name; adsPort = $p.adsPort; state = $st }
-        if (-not $NoLogin -and $st -ne 'Run') { $bad += "PLC '$($p.name)' port $($p.adsPort) $(if ($st) { $st } else { 'unreachable' })" }
+        $plcChecks = @()
+        $bad = @()
+        if ($sysState -ne 'Run') { $bad += "system (port 10000) $(if ($sysState) { $sysState } else { "unreachable: $sysErr" })" }
+        foreach ($p in $plcs) {
+            $st = $null
+            $probe = $null
+            try {
+                $probe = New-TcAdsClient -AmsNetId $netId -Port ([int]$p.adsPort)
+                $st = $probe.ReadState().AdsState.ToString()
+            }
+            catch { $st = $null }
+            finally { if ($null -ne $probe) { try { $probe.Dispose() } catch { } } }
+            $p.state = $st
+            $plcChecks += [PSCustomObject]@{ name = $p.name; adsPort = $p.adsPort; state = $st }
+            if (-not $NoLogin -and $st -ne 'Run') { $bad += "PLC '$($p.name)' port $($p.adsPort) $(if ($st) { $st } else { 'unreachable' })" }
+        }
+        @{ System = $sysState; Plcs = $plcChecks; Bad = $bad }
     }
+    $vs = Read-TcVerifyState
+    # #114 N1: an unreachable port 10000 is not a read-back state (empty, the note says why)
+    $reachedState = $(if ($vs.System) { $vs.System } else { $null })
+    $reachedNote = $(if ($vs.System) { $null } else { 'unreachable' })
     $plcState = $plcs[0].state
-    $dlg = $null
-    try { $dlg = Find-TcIdeModalDialog } catch { $dlg = New-TcModalScanIncomplete -Reason 'error' -Message $_.Exception.Message }
     # #42: success only after a COMPLETE scan found no dialog. One retry with a larger budget
     # before an incomplete scan fails the readback (the first scan may have paid a cold start).
-    # The retry shares the one -TimeoutSec of the whole call: Min(15, remaining); under 1 s left the
-    # first (incomplete) result stands.
-    if (Test-TcModalScanIncomplete $dlg) {
-        $leftSec = if ($null -ne $deadline) { [int][Math]::Floor(($deadline - (Get-Date)).TotalSeconds) } else { 15 }
-        $retrySec = [Math]::Min(15, $leftSec)
-        if ($retrySec -ge 1) {
-            try { $dlg = Find-TcIdeModalDialog -TimeoutSec $retrySec } catch { $dlg = New-TcModalScanIncomplete -Reason 'error' -TimeoutSec $retrySec -Message $_.Exception.Message }
-        }
+    # The retry shares the one -TimeoutSec of the whole call: Min(-ModalScanTimeoutSec, remaining)
+    # (#354: was Min(15, remaining)); under 1 s left the first (incomplete) result stands.
+    $dlg = Find-TcCycleModalDialog -Step 'verify' -RetryAnyReason
+    # #354: the scan can take more than a minute, so a good state is read once more after it and that read
+    # decides; a state that was already bad before the scan stays the failure.
+    if (@($vs.Bad).Count -eq 0) {
+        $vs = Read-TcVerifyState
+        $reachedState = $(if ($vs.System) { $vs.System } else { $null })
+        $reachedNote = $(if ($vs.System) { $null } else { 'unreachable' })
+        $plcState = $plcs[0].state
     }
+    $sysState = $vs.System
+    $plcChecks = @($vs.Plcs)
+    $bad = @($vs.Bad)
     $dlgScanIncomplete = Test-TcModalScanIncomplete $dlg
     $dlgInfo = if ($null -ne $dlg -and -not $dlgScanIncomplete) { [PSCustomObject]@{ title = [string]$dlg.Title; text = [string]$dlg.Text } } else { $null }
     $onlyScanBad = ($bad.Count -eq 0 -and $dlgScanIncomplete)
@@ -1316,7 +1385,8 @@ function Enable-TcConfig {
         Add-TcStepRecord -Name 'verify' -Ok $false -Watch $sw -Detail $detail
         $verifyCode = if ($onlyScanBad) { 'MODAL_SCAN_INCOMPLETE' } else { 'RUNTIME_STATE_MISMATCH' }
         # the verify scan result is reused: no second dialog scan on top of the -TimeoutSec budget
-        return New-TcRuntimeFailure -Message "Cycle steps reported success but the $detail." -Code $verifyCode -DialogScan $(if ($null -eq $dlg) { 'none' } else { $dlg })
+        $verifyHint = if ($onlyScanBad) { "$(Get-TcErrorHint -Code 'MODAL_SCAN_INCOMPLETE') $(Get-TcCycleScanHintSuffix)" } else { $null }
+        return New-TcRuntimeFailure -Message "Cycle steps reported success but the $detail." -Code $verifyCode -Hint $verifyHint -DialogScan $(if ($null -eq $dlg) { 'none' } else { $dlg })
     }
     Add-TcStepRecord -Name 'verify' -Ok $true -Watch $sw -Detail "system Run; $((($plcChecks | ForEach-Object { "port $($_.adsPort) $($_.state)" }) -join ', '))"
 

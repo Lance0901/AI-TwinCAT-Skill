@@ -87,7 +87,7 @@ zip 內含官方 Node.js 24.22.2 `node.exe`(win-x64,SHA256 固定在 `scripts/Bu
 
 - 只有目標狀態讀回確認後才會回 `success: true`。`success: false` 時 AI 要停下來,把 `data` 與 `error.hint` 回報給你,不能改走原始 ADS、COM 或 GUI。當機或 Activate 失敗後,模組會替該 target 記錄 lifecycle block,之後都回 `LIFECYCLE_BLOCKED`,直到你同意並用 `ClearLifecycleBlock` 附上原因清除。細節:[adapters/claude-code/SKILL.md](adapters/claude-code/SKILL.md)「Failure contract」。
 - 啟動組態(Activate)會重啟 target 的 runtime,輸出會歸零。請在可以接受的 target 上操作。
-- 長時間的呼叫(`ConnectIde`、`BuildProject`、`EnableConfig`、`RunLifecycle`)可能超過 client 自己的 request timeout(SDK 預設 60 秒),但 server 仍會繼續做完。Claude Code:設定環境變數 `MCP_TOOL_TIMEOUT`,單位是毫秒(例如 `900000`),設在啟動 `claude` 的環境,或 `settings.json` 的 `env`,設完重開 Claude Code。細節:[mcp-server/README.md](mcp-server/README.md#client-request-timeout)。
+- 長時間的呼叫(`ConnectIde`、`BuildProject`、`EnableConfig`、`RunLifecycle`)可能超過 client 自己的 request timeout(SDK 預設 60 秒),但 server 仍會繼續做完。Claude Code:設定環境變數 `MCP_TOOL_TIMEOUT`,單位是毫秒(例如 `3600000`),設在啟動 `claude` 的環境,或 `settings.json` 的 `env`,設完重開 Claude Code。細節:[mcp-server/README.md](mcp-server/README.md#client-request-timeout)。
 - Codex 預設每次呼叫 MCP tool 都會先問你是否核准(實測 2026-11-08,codex-cli 0.167.0)。要無人值守,在 `%USERPROFILE%\.codex\config.toml` 的 `[mcp_servers.tcauto]` table 裡加下面這行(或只核准個別 tool:`[mcp_servers.tcauto.tools.<ToolName>]` 加 `approval_mode = "approve"`):
 
   ```toml
@@ -135,7 +135,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-TcAuto.ps1 -Uninst
 | 你看到的 | 意思 | 怎麼做 |
 |---|---|---|
 | 安裝程式停在 `INSTALL_PACKAGED_CONTEXT` | 安裝程式跑在 MSIX 套件內,典型是 Claude Desktop 的「Code」分頁。什麼都沒寫。 | 從一般 PowerShell 視窗重跑同一個指令,再重開 client。錯誤碼說明:[docs/troubleshooting.md](docs/troubleshooting.md)「安裝器錯誤碼」。 |
-| client 約 60 秒後回報逾時,server 沒有給 `error.code` | client 自己的 request timeout 比呼叫短;server 仍會做完。 | Claude Code:設定 `MCP_TOOL_TIMEOUT=900000`(毫秒;設在啟動 `claude` 的環境或 `settings.json` 的 `env`,設完重開 Claude Code),再用 `GetStatus` 確認。[mcp-server/README.md](mcp-server/README.md#client-request-timeout) |
+| client 約 60 秒後回報逾時,server 沒有給 `error.code` | client 自己的 request timeout 比呼叫短;server 仍會做完。 | Claude Code:設定 `MCP_TOOL_TIMEOUT=3600000`(毫秒;設在啟動 `claude` 的環境或 `settings.json` 的 `env`,設完重開 Claude Code),再用 `GetStatus` 確認。[mcp-server/README.md](mcp-server/README.md#client-request-timeout) |
 | `PLATFORM_UNKNOWN`,或 `ACTIVATE_FAILED`(「Check config failed」) | solution platform 和 target platform 不同,或 target 回報不出自己的 platform。 | 對 `SetTarget`、`EnableConfig` 或 `RunLifecycle` 帶 `Platform`(4026 的 UmRT 用 `TwinCAT OS (x64)`),再建置、Activate。細節:[docs/troubleshooting.md](docs/troubleshooting.md)「環境矩陣」「PLATFORM_UNKNOWN」「ACTIVATE_FAILED」。 |
 | [`IDE_MODAL_DIALOG`](docs/troubleshooting.md#ide_modal_dialog--ide_modal_dialog_reload) | XAE 裡有對話框擋住呼叫。 | 用 `GetIdeModalDialog` 讀內容,在 IDE 裡處理或照 hint 做,再重試。不要盲目重試。 |
 | [`RUNTIME_CRASHED`](docs/troubleshooting.md#runtime_crashed) 或 [`LIFECYCLE_BLOCKED`](docs/troubleshooting.md#lifecycle_blocked) | 本機 UmRT 的 `TcSystemServiceUm` 在 Config 或 Activate 期間消失(#21),或前一次失敗留下 block。 | 停下來,請 AI 回報 `data`。自己重啟 UmRT,同意後再 `ClearLifecycleBlock`,然後重跑 `EnableConfig Force=true`。 |
