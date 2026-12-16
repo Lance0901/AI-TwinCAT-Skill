@@ -68,16 +68,16 @@ Generated from the module (`scripts/Update-GeneratedDocs.ps1`); the table is the
 |---|---|---|
 | `Add-TcAdsRoute` | `AddAdsRoute` | `-Name <string> -NetId <string> [-Address <string>] [-HostName <string>] [-UserName <string>] [-PasswordEnv <string>] [-Password <securestring>] [-LocalName <string>] [-ProjectRoute] [-DryRun <bool>]` |
 | `Add-TcComModule` | `AddTcComModule` | `-Name <string> [-ClassId <string>] [-TypeName <string>] [-DryRun <bool>]` |
-| `Add-TcDut` | `AddDut` | `-Name <string> -DutType <string> [-Fields <obj>] [-AliasType <string>]` |
-| `Add-TcGvl` | `AddGvl` | `-Name <string> [-Variables <obj>]` |
-| `Add-TcInterface` | `AddInterface` | `-Name <string> [-Extends <string>] [-PlcProjectPath <string>]` |
+| `Add-TcDut` | `AddDut` | `-Name <string> -DutType <string> [-Fields <obj>] [-AliasType <string>] [-ModalScanTimeoutSec <int>]` |
+| `Add-TcGvl` | `AddGvl` | `-Name <string> [-Variables <obj>] [-ModalScanTimeoutSec <int>]` |
+| `Add-TcInterface` | `AddInterface` | `-Name <string> [-Extends <string>] [-PlcProjectPath <string>] [-ModalScanTimeoutSec <int>]` |
 | `Add-TcLibrary` | `AddLibrary` | `-Name <string> [-Version <string>] [-Vendor <string>] [-PlcProjectPath <string>]` |
 | `Add-TcLibraryPlaceholder` | `AddPlaceholder` | `-Placeholder <string> [-LibraryName <string>] [-Version <string>] [-Distributor <string>] [-PlcProjectPath <string>]` |
 | `Add-TcNcAxis` | `AddNcAxis` | `-Name <string> [-Task <string>] [-AxisType <string>] [-DryRun <bool>]` |
 | `Add-TcNcTask` | `AddNcTask` | `[-Name <string>] [-DryRun <bool>]` |
 | `Add-TcPlcTask` | `AddPlcTask` | `-Name <string> -CycleTimeUs <int> [-Priority <int>] [-PlcProjectPath <string>] [-DryRun <bool>]` |
-| `Add-TcPou` | `AddPou` | `-Name <string> -Type <string> [-ReturnType <string>] [-PlcProjectPath <string>]` |
-| `Add-TcPouMember` | `AddPouMember` | `-ParentPath <string> -Kind <string> [-Name <string>] [-ReturnType <string>] [-Access <string>] [-Language <string>]` |
+| `Add-TcPou` | `AddPou` | `-Name <string> -Type <string> [-ReturnType <string>] [-PlcProjectPath <string>] [-ModalScanTimeoutSec <int>]` |
+| `Add-TcPouMember` | `AddPouMember` | `-ParentPath <string> -Kind <string> [-Name <string>] [-ReturnType <string>] [-Access <string>] [-Language <string>] [-ModalScanTimeoutSec <int>]` |
 | `Add-TcTaskProgram` | `LinkProgramToTask` | `-ProgramName <string> [-PlcTask <string>] [-PlcProjectPath <string>] [-DryRun <bool>]` |
 | `Build-TcProject` | `BuildProject` | `[-TimeoutSec <int>] [-ExpectedProject <string[]>] [-AllowUnresolvedLibrary] [-ModalScanTimeoutSec <int>]` |
 | `Clear-TcLifecycleBlock` | `ClearLifecycleBlock` | `[-AmsNetId <string>] [-Reason <string>] [-FallbackMethod <string>] [-AllowedSideEffects <string[]>] [-MaxVerifyLevel <string>]` |
@@ -87,7 +87,7 @@ Generated from the module (`scripts/Update-GeneratedDocs.ps1`); the table is the
 | `Connect-TcNcAxisToPlc` | `LinkNcAxis` | `-Axis <string> -PlcVariable <string> [-PlcProjectPath <string>] [-DryRun <bool>]` |
 | `Disconnect-TcAds` | `DisconnectAds` | - |
 | `Disconnect-TcIde` | `DisconnectIde` | `[-Quit] [-Kill] [-ForgetPendingLaunch] [-ModalScanTimeoutSec <int>]` |
-| `Enable-TcConfig` | `EnableConfig` | `[-Force] [-NoLogin] [-TimeoutSec <int>] [-NoPlatformFix] [-Platform <string>] [-PlcProjectPath <string[]>] [-ActivateTimeoutSec <int>]` |
+| `Enable-TcConfig` | `EnableConfig` | `[-Force] [-NoLogin] [-TimeoutSec <int>] [-NoPlatformFix] [-Platform <string>] [-PlcProjectPath <string[]>] [-ActivateTimeoutSec <int>] [-ModalScanTimeoutSec <int>]` |
 | `Enter-TcPlcOnline` | `PlcLogin` | `[-PlcProjectPath <string>] [-LoginMode <string>] [-SilentFlag] [-TimeoutSec <int>]` |
 | `Exit-TcPlcOnline` | `PlcLogout` | `[-PlcProjectPath <string>]` |
 | `Export-TcPlcOpen` | `ExportPlcOpen` | `[-Selection <string[]>] -FilePath <string> [-PlcProjectPath <string>] [-Overwrite]` |

@@ -128,6 +128,13 @@ describe('validateParams', () => {
 });
 
 describe('computeTimeoutMs', () => {
+  // #354: what EnableConfig does outside TimeoutSec (platform switch + rebuild, checks, diagnostics) keeps 480 s
+  test('#354 EnableConfig: TimeoutSec + 480 s, also when TimeoutSec is given', () => {
+    const t = { name: 'EnableConfig', timeoutMs: 780000 };
+    assert.equal(computeTimeoutMs(t, {}), 780000);
+    assert.equal(computeTimeoutMs(t, { TimeoutSec: 120 }), 780000);
+    assert.equal(computeTimeoutMs(t, { TimeoutSec: 900 }), 1380000);
+  });
   test('BuildProject gets a 135 s grace after TimeoutSec (Error List read after the build #107 / #138, pre-build modal gate #352)', () => {
     assert.equal(computeTimeoutMs({ name: 'BuildProject', timeoutMs: 735000 }, { TimeoutSec: 900 }), 1035000);
     assert.equal(computeTimeoutMs({ name: 'BuildProject', timeoutMs: 735000 }, {}), 735000);
@@ -312,6 +319,26 @@ describe('cmdlet name rewriting in hints', () => {
         assert.equal(computeTimeoutMs(t, { ModalScanTimeoutSec: 60 }), t.timeoutMs);
         assert.equal(computeTimeoutMs(t, {}), t.timeoutMs);
       }
+    });
+
+    // #354: timeouts cover the default budgets of the module (read from its source)
+    test('#354 EnableConfig / RunTestCycle / Add* timeoutMs cover the module budgets', () => {
+      const pub = path.join(__dirname, '..', '..', 'src', 'TwinCATAutomation', 'Public');
+      const enable = fs.readFileSync(path.join(pub, 'Enable-TcConfig.ps1'), 'utf8');
+      const def = Number(/\[int\]\$TimeoutSec = (\d+)/.exec(enable)?.[1]);
+      const e = catalogReal.get('EnableConfig');
+      assert.equal(def, 300);
+      assert.equal(e.inputSchema.properties.TimeoutSec.default, def);
+      assert.equal(e.timeoutMs, computeTimeoutMs({ name: 'EnableConfig', timeoutMs: 1000 }, { TimeoutSec: def }));
+      assert.ok(catalogReal.get('RunTestCycle').timeoutMs >= 1080000);
+      const src = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'TwinCATAutomation', 'Private', 'New-TcPlcObject.ps1'), 'utf8');
+      const deadline = Number(/\$script:TcPlcObjectCallDeadlineSec\s*=\s*(\d+)/.exec(src)?.[1]);
+      for (const name of ['AddPou', 'AddDut', 'AddGvl', 'AddInterface', 'AddPouMember']) {
+        const t = catalogReal.get(name);
+        assert.deepEqual([t.inputSchema.properties.ModalScanTimeoutSec.minimum, t.inputSchema.properties.ModalScanTimeoutSec.maximum], [1, 60], name);
+        assert.equal(t.timeoutMs, (deadline + 60 + 30) * 1000, name); // + Project.Save 60 s + margin 30 s
+      }
+      assert.deepEqual([e.inputSchema.properties.ModalScanTimeoutSec.minimum, e.inputSchema.properties.ModalScanTimeoutSec.maximum], [1, 60]);
     });
 
     // #321 review M1: the module stops starting dialog scans and COM calls at its own call deadline

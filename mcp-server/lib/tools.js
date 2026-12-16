@@ -17,7 +17,11 @@ const GRACE_MS = 30000;
 // #229: GetPackageInfo runs up to 6 tcpkg calls of TimeoutSec each (list -i + list -a per id, at
 // most 5 ids, TimeoutSec <= 120: 6 x 120 = 720 s = 120 s + 600 s, + 30 s margin); InstallPackage runs 3 tcpkg list
 // calls of 120 s around the install of TimeoutSec (<= 6600 s, so the total stays under the 7200 s cap).
-export const TOOL_GRACE_MS = Object.freeze({ BuildProject: 135000, CleanProject: 60000, GetPackageInfo: 630000, InstallPackage: 400000 });
+// #354: EnableConfig works outside its TimeoutSec too: checks, the platform switch and the rebuild before the
+// deadline starts, diagnostics after it. It had 600 - 120 = 480 s for that with the old default TimeoutSec; 480 s
+// now count on top of any TimeoutSec (the modal scans of the gates are inside TimeoutSec, only a first scan of
+// 5 s or a warm 5 s preparation can run past it).
+export const TOOL_GRACE_MS = Object.freeze({ BuildProject: 135000, EnableConfig: 480000, CleanProject: 60000, GetPackageInfo: 630000, InstallPackage: 400000 });
 export { MAX_CALL_TIMEOUT_MS, MIN_CALL_TIMEOUT_MS };
 
 /** Read tools.json and return Map<name, tool>. */
@@ -175,7 +179,7 @@ function num(v) {
 /**
  * Node-side timeout for one call. When the caller passes the cmdlet's own
  * TimeoutSec / TimeoutMs / DurationMs, that budget plus a 30 s grace (TOOL_GRACE_MS for the
- * tools listed there: BuildProject 90 s, CleanProject 60 s) wins when larger,
+ * tools listed there: BuildProject 135 s, EnableConfig 480 s, CleanProject 60 s) wins when larger,
  * so the bridge is only killed when the cmdlet itself is stuck.
  * The result is clamped to [MIN_CALL_TIMEOUT_MS, MAX_CALL_TIMEOUT_MS] (1 s .. 2 h): a value
  * above 2^31-1 ms would make setTimeout fire immediately and report BRIDGE_TIMEOUT at once.

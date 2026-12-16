@@ -56,6 +56,13 @@ function Add-TcPouMember {
         returns POU_MEMBER_INVALID. Interface members and actions take none; Get / Set only PUBLIC.
     .PARAMETER Language
         Implementation language of a method / action / accessor: ST (default), IL, SFC, FBD, CFC or LD.
+    .PARAMETER ModalScanTimeoutSec
+        Upper bound in seconds (1..60, default 60) of the second modal-dialog scan (#354, same name and
+        default as Build-TcProject) before CreateChild. The first scan has 5 s; only when
+        it runs out of time is the IDE scanned once more with this budget: a large solution in a visible IDE
+        needs 12-21 s per scan (Polar2, 2026-12-10 / 12-11, G16, VS2022 and XAE 4026.22). The scan is part of
+        the 240 s of the call. Still incomplete before CreateChild -> MODAL_SCAN_INCOMPLETE, nothing created. data.dialogScan: retried, complete,
+        budgetSec, scanMs, elapsedMs.
     .OUTPUTS
         data.path is the full tree path of the new member: pass it as -PouPath to
         Get-TcPouCode / Write-TcPouCode. data: name, kind, parentPath, parentKind, subType,
@@ -93,7 +100,11 @@ function Add-TcPouMember {
 
         [Parameter()]
         [ValidateSet('ST', 'IL', 'SFC', 'FBD', 'CFC', 'LD')]
-        [string]$Language = 'ST'
+        [string]$Language = 'ST',
+
+        [Parameter()]
+        [ValidateRange(1, 60)]
+        [int]$ModalScanTimeoutSec = 60
     )
 
     $data = [PSCustomObject]@{ parentPath = $ParentPath; kind = $Kind; name = $Name }
@@ -106,6 +117,7 @@ function Add-TcPouMember {
     $sm = Get-TcSysManager
     if ($null -eq $sm) { return New-TcNoSysManagerResult }
 
+    $deadline = Get-TcPlcObjectDeadline   # #354
     $createProgress = @{}   # CreateCalled / CreateFailed: set by New-TcPlcObject (#65)
     $changeName = "Add-TcPouMember $ParentPath $Kind $Name".TrimEnd()
     try {
@@ -155,13 +167,14 @@ function Add-TcPouMember {
         $np = @{
             SysManager = $sm; ParentPath = $parentPathFull; Name = $memberName; SubType = $spec.SubType; VInfo = $spec.VInfo
             SkipProjectNameCheck = $true; NoDeclaration = [bool]$spec.NoDeclaration; Progress = $createProgress
+            ModalScanTimeoutSec = $ModalScanTimeoutSec; Deadline = $deadline
         }
         if (-not [string]::IsNullOrWhiteSpace($spec.ExpectedLanguage)) { $np['ExpectedLanguage'] = $spec.ExpectedLanguage }
         if (-not [string]::IsNullOrWhiteSpace($spec.DeclarationPattern)) { $np['DeclarationPattern'] = $spec.DeclarationPattern }
         # dialog check, CreateChild, lookup, ItemType, language, declaration readback
         $created = New-TcPlcObject @np
         if ($created.ContainsKey('ModalDialog')) {
-            return New-TcModalDialogResult -Dialog $created.ModalDialog -Operation "CreateChild $parentPathFull^$memberName"
+            return New-TcPlcObjectDialogResult -Created $created -Operation "CreateChild $parentPathFull^$memberName" -Command 'Add-TcPouMember' -ModalScanTimeoutSec $ModalScanTimeoutSec
         }
         $kindInfo = Get-TcPlcObjectKind -ItemType $created.ItemType
         $itemTypeName = $null
@@ -190,6 +203,7 @@ function Add-TcPouMember {
             returnType   = $(if ([string]::IsNullOrWhiteSpace($ReturnType)) { $null } else { $ReturnType.Trim() })
             vInfo        = $(if ($null -eq $spec.VInfo) { $null } else { [string[]]$spec.VInfo })
             declaration  = $created.Declaration
+            dialogScan   = $created.DialogScan
         })
         Register-TcCodeChange -Result $ok -Change $changeName
     }

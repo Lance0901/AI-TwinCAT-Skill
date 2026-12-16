@@ -16,6 +16,15 @@ function Add-TcDut {
         the input order); a single-member hashtable is accepted.
     .PARAMETER AliasType
         Base type for Alias DUT.
+    .PARAMETER ModalScanTimeoutSec
+        Upper bound in seconds (1..60, default 60) of the second modal-dialog scan (#354, same name and
+        default as Build-TcProject) before CreateChild and again before Project.Save. The first scan has 5 s; only when
+        it runs out of time is the IDE scanned once more with this budget: a large solution in a visible IDE
+        needs 12-21 s per scan (Polar2, 2026-12-10 / 12-11, G16, VS2022 and XAE 4026.22). Both scans share
+        the 240 s of the call. Still incomplete before CreateChild -> MODAL_SCAN_INCOMPLETE, nothing created;
+        before Project.Save -> MODAL_SCAN_INCOMPLETE with data.createdInMemory = $true: the object exists in
+        XAE, the .plcproj is not saved, do not add it again. data.dialogScan / data.projectSaved.dialogScan: retried, complete,
+        budgetSec, scanMs, elapsedMs.
     .NOTES
         Member order (#47): after the project file is saved the declaration read back from XAE is
         parsed (Get-TcDeclarationMemberOrder) and its member order compared with the input order
@@ -53,7 +62,11 @@ function Add-TcDut {
         [object]$Fields,
 
         [Parameter()]
-        [string]$AliasType
+        [string]$AliasType,
+
+        [Parameter()]
+        [ValidateRange(1, 60)]
+        [int]$ModalScanTimeoutSec = 60
     )
 
     # #47: ordered member input, checked before anything touches the IDE
@@ -95,6 +108,7 @@ function Add-TcDut {
         'Alias'  = 623   # TREEITEMTYPE_PLCDUTALIAS
     }
 
+    $deadline = Get-TcPlcObjectDeadline   # #354: shared by the dialog scans before CreateChild and Project.Save
     $createProgress = @{}   # CreateCalled: set by New-TcPlcObject (#65)
     try {
         # TIPC^<Plc>^<Plc> Project^DUTs (falls back to the <Plc> Project node)
@@ -138,14 +152,14 @@ function Add-TcDut {
         # not specified! Parameter name: baseClass" (measured 2026-10-25 on 4024).
         $vInfo = $null
         if ($DutType -eq 'Alias') { $vInfo = $baseType }
-        $created = New-TcPlcObject -SysManager $sm -ParentPath $folderInfo.Path -Name $Name -SubType $dutSubTypes[$DutType] -VInfo $vInfo -Declaration $decl -Progress $createProgress
+        $created = New-TcPlcObject -SysManager $sm -ParentPath $folderInfo.Path -Name $Name -SubType $dutSubTypes[$DutType] -VInfo $vInfo -Declaration $decl -Progress $createProgress -ModalScanTimeoutSec $ModalScanTimeoutSec -Deadline $deadline
         if ($created.ContainsKey('ModalDialog')) {
-            return New-TcModalDialogResult -Dialog $created.ModalDialog -Operation "CreateChild $Name"
+            return New-TcPlcObjectDialogResult -Created $created -Operation "CreateChild $Name" -Command 'Add-TcDut' -ModalScanTimeoutSec $ModalScanTimeoutSec
         }
         $kind = Get-TcPlcObjectKind -ItemType $created.ItemType
 
         # #76: save the project file and read the new <Compile Include> back from disk
-        $save = Invoke-TcPlcObjectSave -ObjectPath $created.Path -ExpectFile "$Name.TcDUT" -What "DUT '$Name'"
+        $save = Invoke-TcPlcObjectSave -ObjectPath $created.Path -ExpectFile "$Name.TcDUT" -What "DUT '$Name'" -ModalScanTimeoutSec $ModalScanTimeoutSec -Deadline $deadline
         if ($null -ne $save.Error) { return Register-TcCodeChange -Result $save.Error -Change "Add-TcDut $Name [created, project file not saved]" }
 
         # #47: the member order read back must be the input order
@@ -168,6 +182,7 @@ function Add-TcDut {
             duplicateCheckScope        = $created.DuplicateCheckScope
             duplicateCheckSkippedNodes = $created.DuplicateCheckSkippedNodes
             duplicateCheckNote         = $created.DuplicateCheckNote
+            dialogScan                 = $created.DialogScan
             projectSaved               = $save.Saved
             memberOrder                = $order.Actual
         })

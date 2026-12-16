@@ -202,6 +202,38 @@ try {
     $global:Mock.SaveThrows = $null
     Check 'save-timeout-result' ($r.Error.error.code -eq 'PROJECT_SAVE_TIMEOUT' -and $null -ne $r.Error.data.saveDiagnostics -and $r.Error.data.savedToDisk -eq $false) "code=$($r.Error.error.code)"
 
+    # #354: the dialog gate before Project.Save. With -ModalScanTimeoutSec (Add-TcPou / Dut / Gvl / Interface) 5 s, then
+    # once more; without it (library / task / import tools) the single 5 s scan as before.
+    $origFind354 = & $mod { ${function:Find-TcIdeModalDialog} }
+    & $mod {
+        function script:Find-TcIdeModalDialog {
+            [CmdletBinding()] param([int]$ProcessId = 0, [int]$TimeoutSec = 5, [int]$PrepareTimeoutSec = 0)
+            $o = $global:ScanPlan[[Math]::Min($global:ScanBudgets.Count, $global:ScanPlan.Count - 1)]
+            $global:ScanBudgets += $TimeoutSec
+            if ($o -eq 'none') { return $null }
+            if ($o -eq 'dialog') { return @{ Title = 'TcXaeShell'; Text = 'mock'; Kind = 'unknown'; Hwnd = 1; Buttons = @() } }
+            New-TcModalScanIncomplete -ProcessId 4242 -Reason 'timeout' -TimeoutSec $TimeoutSec -Message 'mock'
+        }
+    }
+    $global:Mock.OnSave = { Write-Plcproj -Compile @('POUs\MAIN.TcPOU', 'POUs\FB_G.TcPOU') }
+    function RunSave([string[]]$Plan, [hashtable]$P) {
+        $global:ScanPlan = $Plan; $global:ScanBudgets = @(); $global:SavesBefore = $global:Mock.Saves
+        & $mod { param($a) Invoke-TcPlcObjectSave -ObjectPath 'TIPC^Plc^Plc Project^POUs^FB_G' -ExpectFile 'FB_G.TcPOU' -What "POU 'FB_G'" @a } $P
+    }
+    $r = RunSave @('timeout', 'none') @{ ModalScanTimeoutSec = 60; Deadline = (Get-Date).AddSeconds(200) }
+    Check '354-save-retry-ok' ($null -eq $r.Error -and ($global:ScanBudgets -join ',') -eq '5,60' -and $r.Saved.dialogScan.retried -eq $true) "budgets=$($global:ScanBudgets -join ',') error=$($r.Error.error.code)"
+    $r = RunSave @('timeout', 'timeout') @{ ModalScanTimeoutSec = 60; Deadline = (Get-Date).AddSeconds(200) }
+    Check '354-save-incomplete' ($r.Error.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $global:Mock.Saves -eq $global:SavesBefore -and $r.Error.data.createdInMemory -eq $true -and $r.Error.data.savedToDisk -eq $false) "code=$($r.Error.error.code)"
+    Check '354-save-incomplete-hint' ([string]$r.Error.error.hint -match '不要重跑' -and [string]$r.Error.error.hint -match 'Save') ([string]$r.Error.error.hint)
+    $r = RunSave @('timeout', 'dialog') @{ ModalScanTimeoutSec = 60; Deadline = (Get-Date).AddSeconds(200) }
+    Check '354-save-dialog' ($r.Error.error.code -eq 'IDE_MODAL_DIALOG' -and $global:Mock.Saves -eq $global:SavesBefore) "code=$($r.Error.error.code)"
+    $r = RunSave @('timeout', 'none') @{ ModalScanTimeoutSec = 60; Deadline = (Get-Date).AddSeconds(-1) }
+    Check '354-save-no-time-left' ($r.Error.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $global:ScanBudgets.Count -eq 1 -and $global:Mock.Saves -eq $global:SavesBefore) "budgets=$($global:ScanBudgets -join ',') code=$($r.Error.error.code)"
+    $r = RunSave @('timeout', 'none') @{}
+    Check '354-save-other-tools-unchanged' ($r.Error.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and ($global:ScanBudgets -join ',') -eq '5') "budgets=$($global:ScanBudgets -join ',')"
+    $global:Mock.OnSave = $null
+    & $mod { param($f) Set-Item -Path function:script:Find-TcIdeModalDialog -Value $f } $origFind354
+
     # N1: two .tsproj list PLC 'Plc' -> the first is used, warning
     $global:Mock.SecondTsproj = $true
     $f = & $mod { Get-TcPlcProjectFile -PlcName 'Plc' }

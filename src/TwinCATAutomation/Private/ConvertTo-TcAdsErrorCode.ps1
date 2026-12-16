@@ -138,6 +138,10 @@ $script:TcHintFragments = @{
     'MODAL_SCAN_INCOMPLETE_TREEITEM'     = '這次的掃描上限是 -ModalScanTimeoutSec <sec>:data.modalScan.reason = timeout 而重掃確認沒有 dialog 時，用同樣參數加 -ModalScanTimeoutSec 60(上限)重跑 <cmd>;reason 是 prepare-timeout / error 時調高沒有用;reason = no-budget 是這次呼叫的時間上限用完了(前面的步驟太慢),什麼都沒做，重掃確認沒有 dialog 後直接重跑 <cmd>。'
     # #352: Build-TcProject (-ModalScanTimeoutSec, the retry of the pre-build scan); <sec> is replaced by the caller
     'MODAL_SCAN_INCOMPLETE_BUILD'        = '編譯前第二次掃描的上限是 -ModalScanTimeoutSec <sec>(1..60,預設 60),沒有編譯。data.modalScan.reason = timeout 而 Get-TcIdeModalDialog -TimeoutSec 60 確認沒有 dialog 時:<sec> 小於 60 就加 -ModalScanTimeoutSec 60 重跑 Build-TcProject;已經是 60 就是 IDE 正忙(剛 Set-TcTarget、剛開大專案),等它忙完再重跑。reason 是 prepare-timeout / error 時調高沒有用。'
+    # #354: Enable-TcConfig (-ModalScanTimeoutSec, the retry of the scan at every gate); <sec> is replaced by the caller
+    'MODAL_SCAN_INCOMPLETE_ENABLE'       = 'Enable-TcConfig 每個檢查點第二次掃描的上限是 -ModalScanTimeoutSec <sec>(1..60,預設 60),而且共用整個呼叫的 -TimeoutSec。data.modalScan.reason = timeout 而重掃確認沒有 dialog 時看 data.modalScan.timeoutSec:小於 <sec> 是總時間快用完，加大 -TimeoutSec;等於 <sec> 且 <sec> 小於 60 就加 -ModalScanTimeoutSec 60;已經是 60 就是 IDE 正忙，等它忙完。data.lifecycleBlock 有值時不要直接重跑：先把 data.steps 和重掃結果給使用者看，同意後才 Clear-TcLifecycleBlock。'
+    # #354: Add-TcPou / Add-TcDut / Add-TcGvl / Add-TcInterface, the scan before Project.Save (the object exists already)
+    'MODAL_SCAN_INCOMPLETE_SAVE'         = '這裡不要重跑原本的指令：物件已建在 XAE 記憶體(data.objectPath),只有專案檔(.plcproj)還沒存，重跑會回「已存在」。重掃確認沒有 dialog 後，請使用者在 XAE 對該 PLC 專案按右鍵 Save,再用 Get-TcProjectTree -PlcOnly 確認物件還在，最後 Build-TcProject;存檔前不要關 solution、不要 Reset-TcSolution,會丟掉這個物件。'
     'MODAL_SCAN_INCOMPLETE_TREEITEM_MAX' = '這次的掃描已經用上限 -ModalScanTimeoutSec 60:重掃確認沒有 dialog 卻仍逾時(或 reason = no-budget),先等機器負載降下來再重跑 <cmd>。'
     'IDE_BLOCKED_SCAN_INCOMPLETE'   = '先重掃:Get-TcIdeModalDialog -ProcessId <pid> -TimeoutSec 15(這個 IDE 的 dialog 掃描沒有完成,data.modalScan)。'
     # #196: other-session with hostState gone

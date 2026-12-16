@@ -24,6 +24,15 @@ function Add-TcInterface {
         Tree path of the folder the interface is created in, e.g. TIPC^<Plc>^<Plc> Project^POUs
         (alias -Folder; same as Add-TcPou -PlcProjectPath). Auto-detected if omitted: <Plc>
         Project^POUs, or the <Plc> Project node itself when it has no POUs folder (data.folderPath).
+    .PARAMETER ModalScanTimeoutSec
+        Upper bound in seconds (1..60, default 60) of the second modal-dialog scan (#354, same name and
+        default as Build-TcProject) before CreateChild and again before Project.Save. The first scan has 5 s; only when
+        it runs out of time is the IDE scanned once more with this budget: a large solution in a visible IDE
+        needs 12-21 s per scan (Polar2, 2026-12-10 / 12-11, G16, VS2022 and XAE 4026.22). Both scans share
+        the 240 s of the call. Still incomplete before CreateChild -> MODAL_SCAN_INCOMPLETE, nothing created;
+        before Project.Save -> MODAL_SCAN_INCOMPLETE with data.createdInMemory = $true: the object exists in
+        XAE, the .plcproj is not saved, do not add it again. data.dialogScan / data.projectSaved.dialogScan: retried, complete,
+        budgetSec, scanMs, elapsedMs.
     .NOTES
         BUILD_REQUIRED (#65), project file save (#76), PLC_LOGGED_IN and the failure codes
         (POU_CREATE_FAILED with the step, PROJECT_SAVE_FAILED / PROJECT_SAVE_TIMEOUT) are the same
@@ -42,7 +51,11 @@ function Add-TcInterface {
 
         [Parameter()]
         [Alias('Folder')]
-        [string]$PlcProjectPath
+        [string]$PlcProjectPath,
+
+        [Parameter()]
+        [ValidateRange(1, 60)]
+        [int]$ModalScanTimeoutSec = 60
     )
 
     $ext = if ($null -eq $Extends) { '' } else { $Extends.Trim() }
@@ -63,6 +76,7 @@ function Add-TcInterface {
     $sm = Get-TcSysManager
     if ($null -eq $sm) { return New-TcNoSysManagerResult }
 
+    $deadline = Get-TcPlcObjectDeadline   # #354: shared by the dialog scans before CreateChild and Project.Save
     $createProgress = @{}   # CreateCalled / CreateFailed: set by New-TcPlcObject (#65)
     try {
         $folderInfo = Resolve-TcPlcProjectFolder -SysManager $sm -FolderName 'POUs' -ExplicitPath $PlcProjectPath
@@ -76,14 +90,14 @@ function Add-TcInterface {
             $declPattern = '(?im)^\s*INTERFACE\s+' + [regex]::Escape($Name) + '\s+EXTENDS\s+' + $extPat + '\s*$'
         }
 
-        $created = New-TcPlcObject -SysManager $sm -ParentPath $folderInfo.Path -Name $Name -SubType 618 -VInfo $vInfo -DeclarationPattern $declPattern -Progress $createProgress
+        $created = New-TcPlcObject -SysManager $sm -ParentPath $folderInfo.Path -Name $Name -SubType 618 -VInfo $vInfo -DeclarationPattern $declPattern -Progress $createProgress -ModalScanTimeoutSec $ModalScanTimeoutSec -Deadline $deadline
         if ($created.ContainsKey('ModalDialog')) {
-            return New-TcModalDialogResult -Dialog $created.ModalDialog -Operation "CreateChild $Name"
+            return New-TcPlcObjectDialogResult -Created $created -Operation "CreateChild $Name" -Command 'Add-TcInterface' -ModalScanTimeoutSec $ModalScanTimeoutSec
         }
         $kind = Get-TcPlcObjectKind -ItemType $created.ItemType
 
         # #76: CreateChild only changes the .plcproj in XAE memory (an interface file is .TcIO)
-        $save = Invoke-TcPlcObjectSave -ObjectPath $created.Path -ExpectFile "$Name.TcIO" -What "interface '$Name'"
+        $save = Invoke-TcPlcObjectSave -ObjectPath $created.Path -ExpectFile "$Name.TcIO" -What "interface '$Name'" -ModalScanTimeoutSec $ModalScanTimeoutSec -Deadline $deadline
         if ($null -ne $save.Error) { return Register-TcCodeChange -Result $save.Error -Change "Add-TcInterface $Name [created, project file not saved]" }
 
         $ok = New-TcResult -Success $true -Data ([PSCustomObject]@{
@@ -97,6 +111,7 @@ function Add-TcInterface {
             duplicateCheckScope        = $created.DuplicateCheckScope
             duplicateCheckSkippedNodes = $created.DuplicateCheckSkippedNodes
             duplicateCheckNote         = $created.DuplicateCheckNote
+            dialogScan                 = $created.DialogScan
             projectSaved               = $save.Saved
         })
         Register-TcCodeChange -Result $ok -Change "Add-TcInterface $Name"

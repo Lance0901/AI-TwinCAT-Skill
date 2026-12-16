@@ -452,7 +452,8 @@ function Save-TcPlcProject {
         Legacy Mode! ...".
         Steps (each failure throws a message starting with 'save:', or PROJECT_SAVE_TIMEOUT /
         IDE_*):
-          1. dialog   Find-TcIdeModalDialog: returns @{ ModalDialog = <dialog> } without saving
+          1. dialog   Find-TcIdeModalDialog: returns @{ ModalDialog = <dialog> } without saving;
+                      with -ModalScanTimeoutSec Find-TcIdeModalDialogColdRetry (#354)
           2. locate   Get-TcPlcProjectFile ('save: locate: ...')
           3. before   the .plcproj on disk is read once: SHA256, LastWriteTimeUtc and which
                       -ExpectFile entries are already there (preExisting)
@@ -463,7 +464,7 @@ function Save-TcPlcProject {
                       that did not change (hash) give a warning, not a failure.
         Returns @{ plc; tsproj; plcproj; dteProject; resolvedVia; savedFiles; verifiedFiles
         [{ file; preExisting }]; verifiedLibraries; plcprojChanged; lastWriteBefore;
-        lastWriteAfter; saveSec; warning } (or @{ ModalDialog }).
+        lastWriteAfter; saveSec; warning } (or @{ ModalDialog }); with -ModalScanTimeoutSec also dialogScan.
     .PARAMETER PlcName
         PLC name (TIPC^<Plc>).
     .PARAMETER ExpectFile
@@ -473,6 +474,11 @@ function Save-TcPlcProject {
         Library names that must appear as a library reference after the save.
     .PARAMETER TimeoutSec
         Deadline of the save call (PROJECT_SAVE_TIMEOUT). Default 60.
+    .PARAMETER ModalScanTimeoutSec
+        #354 (Add-TcPou / Dut / Gvl / Interface): repeat the dialog scan once with up to this many seconds when
+        the first one (5 s) ran out of time. 0 (default) = one 5 s scan, as the library / task / import tools.
+    .PARAMETER Deadline
+        With -ModalScanTimeoutSec: end of the calling cmdlet's scans; the retry gets at most the time left.
     #>
     [CmdletBinding()]
     param(
@@ -487,10 +493,23 @@ function Save-TcPlcProject {
 
         [Parameter()]
         [ValidateRange(5, 600)]
-        [int]$TimeoutSec = 60
+        [int]$TimeoutSec = 60,
+
+        [Parameter()]
+        [ValidateRange(0, 60)]
+        [int]$ModalScanTimeoutSec = 0,
+
+        [Parameter()]
+        [AllowNull()]
+        [Nullable[DateTime]]$Deadline = $null
     )
 
-    $dialog = Find-TcIdeModalDialog
+    $dialogScan = $null
+    if ($ModalScanTimeoutSec -gt 0) {
+        $dialog = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $ModalScanTimeoutSec -Deadline $Deadline
+        $dialogScan = $script:TcLastModalScanInfo
+    }
+    else { $dialog = Find-TcIdeModalDialog }
     if ($null -ne $dialog) { return @{ ModalDialog = $dialog } }
 
     $info = Get-TcPlcProjectFile -PlcName $PlcName
@@ -539,7 +558,7 @@ function Save-TcPlcProject {
         if ($changed -eq $false) { $note += ' and the file did not change (same SHA256): the save is not what put it there' }
         $warnings.Add("$note.")
     }
-    [ordered]@{
+    $out = [ordered]@{
         plc               = $PlcName
         tsproj            = $info.TsProjFile
         plcproj           = $info.PlcProjFile
@@ -554,6 +573,8 @@ function Save-TcPlcProject {
         saveSec           = $saveSec
         warning           = $(if ($warnings.Count -gt 0) { $warnings -join ' ' } else { $null })
     }
+    if ($null -ne $dialogScan) { $out['dialogScan'] = $dialogScan }
+    $out
 }
 
 function Get-TcUnsavedPlcObject {
@@ -720,6 +741,11 @@ function Invoke-TcPlcObjectSave {
     .PARAMETER Done
         What happened to -What in XAE, for the messages: 'created' (default), or e.g. 'removed' /
         'changed' for the Library Manager cmdlets.
+    .PARAMETER ModalScanTimeoutSec
+        Passed to Save-TcPlcProject (#354); 0 (default) = one 5 s dialog scan. When set, an incomplete scan gets
+        the hint for an object that exists in XAE but is not in the .plcproj yet (do not rerun the cmdlet).
+    .PARAMETER Deadline
+        Passed to Save-TcPlcProject (#354).
     #>
     [CmdletBinding()]
     param(
@@ -740,7 +766,15 @@ function Invoke-TcPlcObjectSave {
         [string]$What,
 
         [Parameter()]
-        [string]$Done = 'created'
+        [string]$Done = 'created',
+
+        [Parameter()]
+        [ValidateRange(0, 60)]
+        [int]$ModalScanTimeoutSec = 0,
+
+        [Parameter()]
+        [AllowNull()]
+        [Nullable[DateTime]]$Deadline = $null
     )
 
     $plc = Get-TcPlcNameFromPath -TreePath $ObjectPath
@@ -764,6 +798,7 @@ function Invoke-TcPlcObjectSave {
     $more = @($ExpectFiles | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($more.Count -gt 0) { $saveParams['ExpectFile'] = @(@($saveParams['ExpectFile'] | Where-Object { $null -ne $_ }) + $more) }
     if (-not [string]::IsNullOrWhiteSpace($ExpectLibrary)) { $saveParams['ExpectLibrary'] = @($ExpectLibrary) }
+    if ($ModalScanTimeoutSec -gt 0) { $saveParams['ModalScanTimeoutSec'] = $ModalScanTimeoutSec; $saveParams['Deadline'] = $Deadline }
     # PR #209 review B1: never Project.Save while reset-required applies (the callers refuse before
     # changing XAE already; this covers a record written meanwhile). Error data as for a failed save.
     $resetRefusal = Get-TcResetRequiredSaveRefusal -Operation "Project.Save after $What" -Data $errData `
@@ -772,6 +807,9 @@ function Invoke-TcPlcObjectSave {
     try {
         $saved = Save-TcPlcProject @saveParams
         if ($saved.Contains('ModalDialog')) {
+            if ($ModalScanTimeoutSec -gt 0 -and (Test-TcModalScanIncomplete $saved.ModalDialog)) {
+                return @{ Saved = $null; Error = (New-TcModalScanIncompleteResult -Scan $saved.ModalDialog -Operation "Project.Save after $What ($Done in XAE, project file NOT saved)" -Data $errData -HintSuffix ([string]$script:TcHintFragments['MODAL_SCAN_INCOMPLETE_SAVE'])) }
+            }
             return @{ Saved = $null; Error = (New-TcModalDialogResult -Dialog $saved.ModalDialog -Operation "Project.Save after $What ($Done in XAE, project file NOT saved)" -Data $errData) }
         }
         return @{ Saved = [PSCustomObject]$saved; Error = $null }
