@@ -437,7 +437,8 @@ try {
     $s = Reset-Rows -Errors 3 -Warnings 10
     $s.Enter = '3:W,5:W'
     $r = [TcAutomation.Fakes]::Read((New-BuildOptions))
-    $k = 0; foreach ($x in $r.Stages) { $k += $x.Counts; if ($x.Name -eq 'confirm-errors') { break } }
+    # the 4th Count of the second look: 2 for a stable count, 1 after the rows, then the last one (a fixed number: not taken from the code under test)
+    $k = 4; foreach ($x in $r.Stages) { if ($x.Name -eq 'confirm-errors') { break }; $k += $x.Counts }
     $s = Reset-Rows -Errors 3 -Warnings 10
     $s.Enter = '3:W,5:W'; $s.ErrorAtCount = $k
     $r = [TcAutomation.Fakes]::Read((New-BuildOptions))
@@ -699,10 +700,10 @@ try {
     & $mod { $script:UtCountBefore = $null }
     $g = Build-TcProject -WarningAction SilentlyContinue
     Check 'E1f the same for a list that did settle changes nothing: read, success' ($g.success -and (Get-Calls) -eq 1) (J $g.error)
-    $shrunk = $ns.PSObject.Copy(); $shrunk | Add-Member -NotePropertyName decreased -NotePropertyValue $true
+    $shrunk = $grew.PSObject.Copy(); $shrunk.decreased = $true
     Set-Scenario @() @() 0 $null $shrunk
     $g = Build-TcProject -WarningAction SilentlyContinue
-    Check 'E1d the count also went down (XAE still writes the list itself): not read' ($g.error.code -eq 'ERRORLIST_NOT_SETTLED' -and (Get-Calls) -eq 0) (J $g.error)
+    Check 'E1d the count also went down (XAE still writes the list itself): not read' ($g.error.code -eq 'ERRORLIST_NOT_SETTLED' -and (Get-Calls) -eq 0 -and $g.data.errorListFallbackReason -match '^not-read: count-decreased') (J $g)
     Set-Scenario @() @() 0
     $null = Build-TcProject -WarningAction SilentlyContinue
     Check 'E1d a settled list is read without the second look in time' ((Get-Seen).Stable -eq 0) (J (Get-Seen))
