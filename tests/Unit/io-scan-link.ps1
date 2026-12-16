@@ -94,6 +94,43 @@ try {
     Check 'tsm-mismatch' ((& $mod { ConvertTo-TcTsmErrorCode -InputObject $args[0] } (New-Object System.Exception 'TSM_E_MISMATCHINGITEMS')) -eq 'LINK_TYPE_MISMATCH') ''
     Check 'tsm-default' ((& $mod { ConvertTo-TcTsmErrorCode -InputObject $args[0] -DefaultCode 'UNLINK_FAILED' } (New-Object System.Exception 'E_FAIL')) -eq 'UNLINK_FAILED') ''
 
+    # --- #325: 'not found' only from XAE itself (HRESULT 0x98510001, or its whole message), never from text the module quotes ---
+    $tsm = { param($o) & $mod { ConvertTo-TcTsmErrorCode -InputObject $args[0] -DefaultCode 'OTHER' } $o }
+    $busy = "IDE_BUSY: 'LookupTreeItem TIRT^Task not found' failed after 5 attempts - the IDE rejected the call"
+    $own = @(
+        $busy,
+        "CALL_DEADLINE_EXCEEDED: 'LookupTreeItem TIRT^Task not found' not started (attempt 2) - the call deadline passed",
+        "CALL_DEADLINE_EXCEEDED: 'LookupTreeItem TIRT^Task 2' not started (attempt 2) - the call deadline passed",
+        "IDE_TIMEOUT: 'LookupTreeItem TIRT^X' did not return within 120 s (took 121 s, original error: Item 'TIRT^X' not found)",
+        "IDE_MODAL_DIALOG: TcXaeShell | Item 'x' not found (operation 'LookupTreeItem TIRT^X', original error: E_FAIL)",
+        "IDE_CRASHED: the IDE process (pid 1) no longer exists after 'LookupTreeItem TIRT^Task not found' failed",
+        "MODAL_SCAN_INCOMPLETE: 'LookupTreeItem TIRT^Task not found' not attempted",
+        "IDE_BUSY: 'LookupTreeItem TIRT^type mismatch' failed after 5 attempts")
+    $i = 0
+    foreach ($ownText in $own) {   # not $m: that is $global:M here
+        $i++
+        $rec = try { throw $ownText } catch { $_ }
+        $got = @((& $tsm $ownText), (& $tsm ([System.Exception]::new($ownText))), (& $tsm $rec))
+        Check "325-own-error-is-not-notfound-$i" (($got -join ',') -eq 'OTHER,OTHER,OTHER') "$($got -join ',') $ownText"
+    }
+    # another COM error that quotes the path is no 'not found' either
+    Check '325-other-com-error-quoting-the-name' ((& $tsm ([System.Runtime.InteropServices.COMException]::new("Item 'TIRT^Task not found' is locked", -2147467259))) -eq 'OTHER') ''
+    # every real 'not found' shape: HRESULT with a localized text, wrapped exceptions, text without the HRESULT
+    $zh = -join [char[]](0x627E, 0x4E0D, 0x5230, 0x9805, 0x76EE)
+    $com = [System.Runtime.InteropServices.COMException]::new($zh, [int]0x98510001)
+    $o = New-Object PSObject; $o | Add-Member ScriptMethod F { throw (New-NotFound 'TIRT^Task not found') }
+    $mie = try { $o.F() } catch { $_ }
+    $real = [ordered]@{
+        'localized-text'     = $com
+        'method-invocation'  = [System.Management.Automation.MethodInvocationException]::new('wrapped', $com)
+        'target-invocation'  = [System.Reflection.TargetInvocationException]::new('wrapped', $com)
+        'errorrecord'        = $mie
+        'text-only'          = [System.Exception]::new("Item 'TIRT^Task not found' not found")
+        'text-only-suffix'   = [System.Exception]::new("Item 'x' not found! (ITcSysManager:LookupTreeItem)")
+        'tsm-name'           = [System.Exception]::new('TSM_E_ITEMNOTFOUND')
+    }
+    foreach ($k in $real.Keys) { $got = & $tsm $real[$k]; Check "325-real-notfound-$k" ($got -eq 'TREEITEM_NOT_FOUND') "$got" }
+
     # --- Invoke-TcIoScan ---
     New-MockSm
     $global:M.State = $run

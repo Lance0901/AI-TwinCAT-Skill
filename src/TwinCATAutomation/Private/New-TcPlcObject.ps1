@@ -32,7 +32,7 @@ function New-TcPlcObjectDialogResult {
     )
     $data = [PSCustomObject]@{ dialogScan = $Created.DialogScan }
     if (Test-TcModalScanIncomplete $Created.ModalDialog) {
-        return New-TcModalScanIncompleteResult -Scan $Created.ModalDialog -Operation $Operation -Data $data -HintSuffix (Get-TcTreeItemScanTimeoutHint -Command $Command -TimeoutSec $ModalScanTimeoutSec)
+        return New-TcModalScanIncompleteResult -Scan $Created.ModalDialog -Operation $Operation -Data $data -HintSuffix (Get-TcTreeItemScanHint -Command $Command -TimeoutSec $ModalScanTimeoutSec -Scan $Created.ModalDialog)
     }
     New-TcModalDialogResult -Dialog $Created.ModalDialog -Operation $Operation -Data $data
 }

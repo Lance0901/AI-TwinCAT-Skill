@@ -57,6 +57,7 @@ function Add-MockNode([string]$Path, [int]$ItemType = 0) {
         $global:T.Order.Add("ExportChild $($this.PathName)^$cname") | Out-Null
         if ($global:T.ExportChildMode -eq 'throw') { throw [System.Runtime.InteropServices.COMException]::new('Cannot export child (mock)', -2147467259) }
         if ($global:T.ExportChildMode -eq 'nofile') { return }
+        if ($global:T.ExportChildMode -eq 'empty') { [System.IO.File]::WriteAllBytes($file, [byte[]]@()); return }   # [inference] 0-byte export, as in tree-item-tools.ps1
         [System.IO.File]::WriteAllText($file, "zip of $cname")
     }
     $global:T.Nodes[$Path] = $n
@@ -373,6 +374,9 @@ try {
     Reset-Mock; $global:T.ExportChildMode = 'nofile'
     $r = Import-TcPlcOpen -FilePath $imp -Option Replace -DryRun $false
     Check 'Import live Replace, .zip not written -> only a warning, imported' ($r.success -and $global:T.ImportCalls.Count -eq 1 -and @($r.data.warnings | Where-Object { $_ -match 'ExportChild \.zip backup' }).Count -eq 2) (J $r.data.warnings)
+    Reset-Mock; $global:T.ExportChildMode = 'empty'
+    $r = Import-TcPlcOpen -FilePath $imp -Option Replace -DryRun $false
+    Check 'Import live Replace, .zip is 0 bytes -> no backup: warning, no exportPath (#327 n1)' ($r.success -and @($r.data.backup.objectBackups | Where-Object { $null -ne $_.exportPath }).Count -eq 0 -and @($r.data.warnings | Where-Object { $_ -match 'ExportChild \.zip backup' -and $_ -match '0 bytes' }).Count -eq 2) (J $r.data.warnings)
 
     # ===== B2: the disk backup of an object with children the XML lacks is required
     Reset-Mock; Reset-BuildRequired

@@ -11,6 +11,8 @@ function New-TcNoSysManagerResult {
             IDE_CRASHED      -> code IDE_CRASHED
             IDE_BUSY         -> code IDE_BUSY
             IDE_TIMEOUT      -> code IDE_TIMEOUT
+            CALL_DEADLINE_EXCEEDED -> the same code (#327: the call deadline of ExportChild /
+                                DeleteChild passed while the scan was retried)
             otherwise        -> NO_PROJECT 'No TwinCAT project loaded.'
         Hints come from the central table (Get-TcErrorHint).
         Usage in a public cmdlet:
@@ -30,7 +32,8 @@ function New-TcNoSysManagerResult {
     if (-not [string]::IsNullOrWhiteSpace($lastError)) {
         # Order matters: a modal-dialog message also carries the original busy text.
         $code = $null
-        if ($lastError -match 'IDE_MODAL_DIALOG') { $code = 'IDE_MODAL_DIALOG' }
+        if ($lastError -match '^CALL_DEADLINE_EXCEEDED:') { $code = 'CALL_DEADLINE_EXCEEDED' }
+        elseif ($lastError -match 'IDE_MODAL_DIALOG') { $code = 'IDE_MODAL_DIALOG' }
         elseif ($lastError -match 'IDE_CRASHED') { $code = 'IDE_CRASHED' }
         elseif ($lastError -match 'IDE_TIMEOUT') { $code = 'IDE_TIMEOUT' }
         elseif ($lastError -match 'IDE_BUSY') { $code = 'IDE_BUSY' }

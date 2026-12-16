@@ -703,7 +703,7 @@ function Read-TcErrorListCom {
     $opts.MaxRowsPerSeverity = [Math]::Max(0, $MaxRowsPerSeverity)
     $ctx = @{ orig = $null; last = $null; created = $false; hiddenOk = $true }
     $prevDeadline = $script:TcComCallDeadline
-    $mine = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(1000, $cap * 2))
+    $mine = (Get-TcComClockUtc).AddMilliseconds([Math]::Max(1000, $cap * 2))
     if ($null -eq $prevDeadline -or $mine -lt [DateTime]$prevDeadline) { $script:TcComCallDeadline = $mine }
     $r = $null
     $thrown = $null
@@ -1054,7 +1054,7 @@ function Wait-TcErrorListSettled {
     $o.PollMs = $PollMs; $o.StableMs = $StableMs; $o.MaxWaitMs = $MaxWaitMs; $o.SampleRows = $SampleRows
     $dte = $script:TcDte
     $prevDeadline = $script:TcComCallDeadline
-    $mine = [DateTime]::UtcNow.AddMilliseconds($MaxWaitMs + 15000)
+    $mine = (Get-TcComClockUtc).AddMilliseconds($MaxWaitMs + 15000)
     if ($null -eq $prevDeadline -or $mine -lt [DateTime]$prevDeadline) { $script:TcComCallDeadline = $mine }
     $r = $null
     try { $r = [TcAutomation.ErrorListComReader]::WaitSettled($dte, $o) }
