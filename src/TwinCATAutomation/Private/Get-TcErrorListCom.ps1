@@ -394,7 +394,11 @@ function Get-TcErrorListComVerdict {
           - isolation (severity by one Show* flag at a time) does not add up: sum of the three reads != all-flags count.
             Exception (re #340 / #345, Polar2): with -RequireBuildSummary, an end summary of THIS build whose error count equals the
             error rows read, and an error read that was complete (not capped), the read is accepted with warningsIncomplete = $true
-            and warningsIncompleteReason: the error rows are proven by the summary, only warnings / messages are in doubt
+            and warningsIncompleteReason: the error rows are proven by the summary, only warnings / messages are in doubt.
+            Second exception (re #345, a PLC that keeps writing log rows): with -RequireBuildSummary and Com.errorsConfirmed (the reader
+            read the Error rows twice with the same result) old runtime Error rows no longer block; the error rows that have a file and are
+            no log rows must be at least as many as the summary of THIS build has errors (a compile error that was not read fails here)
+          - -RequireErrorsConfirmed (the list never stood still before the read) and the reader did not confirm the Error rows
           - the host's ErrorLevel table (DTE 15) disagrees with the flag a row was read under (error-level-mismatch)
           - the caller knows the build / check failed (-ExpectErrors) and no error row was read
           - -RequireBuildSummary and the pane of THIS build has no end summary (build-summary-missing), or the summary says
@@ -437,6 +441,8 @@ function Get-TcErrorListComVerdict {
         ConvertFrom-TcBuildPaneSummary -LastOnly of the pane as it is now (it may belong to an earlier build).
     .PARAMETER ZeroErrorsKnown
         The caller knows there is no error (CheckAllObjects returned True): 0 error rows are consistent, not unverified.
+    .PARAMETER RequireErrorsConfirmed
+        Accept only a read whose Error rows were read twice (Com.errorsConfirmed).
     #>
     [CmdletBinding()]
     param(
@@ -452,7 +458,8 @@ function Get-TcErrorListComVerdict {
         [AllowNull()][object]$PaneSummary = $null,
         [switch]$Standalone,
         [AllowNull()][object]$StaleSummary = $null,
-        [switch]$ZeroErrorsKnown
+        [switch]$ZeroErrorsKnown,
+        [switch]$RequireErrorsConfirmed
     )
     $notes = [System.Collections.Generic.List[string]]::new()
     $flagsOk = $true
@@ -475,7 +482,22 @@ function Get-TcErrorListComVerdict {
     $scope = ConvertFrom-TcErrorListScopeCaption -Caption ([string]$Com.caption)
     if ($scope.kind -eq 'partial') { return (& $verdict $false "scope-not-entire: the Error List caption is '$([string]$Com.caption)' (scope '$($scope.scope)'), the list is filtered") }
     if ($scope.kind -eq 'unknown') { return (& $verdict $false "scope-unknown: the Error List caption '$([string]$Com.caption)' is not a known Entire Solution caption") }
-    if ($IsolatedTotal -ne [int]$Com.allCount) {
+    $confirmed = ($RequireBuildSummary -and $null -ne $Com.PSObject.Properties['errorsConfirmed'] -and [bool]$Com.errorsConfirmed)
+    if ($RequireErrorsConfirmed -and -not $confirmed) { return (& $verdict $false 'errors-not-confirmed: the Error List never stood still before the read, and the Error rows were not read twice with the same result') }
+    if ($confirmed) {
+        # re #345: rows came in during the read, the Error rows were read twice and did not change. Runtime log rows are no build errors (#66), so
+        # they are not held against the summary; a compile error the summary knows must be among the rows.
+        $known = $null
+        if ($null -ne $PaneSummary -and [bool]$PaneSummary.found -and $null -ne $PaneSummary.errors) { $known = [int]$PaneSummary.errors }
+        if ($null -eq $known) { return (& $verdict $false 'build-summary-missing: rows came in during the read and the build pane of this build gives no error count to hold the Error rows against') }
+        $buildRows = @($ErrorItems | Where-Object { $null -ne $_ -and (Get-TcRuntimeLogKind $_) -ne 'runtime' -and -not [string]::IsNullOrWhiteSpace([string]$_.file) }).Count
+        if ($known -gt $buildRows) {
+            return (& $verdict $false "fewer-errors-than-build-summary: the build summary says $known error(s), only $buildRows of the $ErrorRows error row(s) read can be one (a file, no runtime log row)")
+        }
+        $warnWhy = "rows came in while the Error List was read (one flag at a time = $IsolatedTotal, all flags on = $([int]$Com.allCount)); the $ErrorRows error row(s) were read twice and did not change, so only the warning / message rows are in doubt"
+        $notes.Add("warning / message rows not verified: $warnWhy")
+    }
+    elseif ($IsolatedTotal -ne [int]$Com.allCount) {
         $isoText = "severity-isolation-mismatch: errors+warnings+messages read one flag at a time = $IsolatedTotal, all flags on = $([int]$Com.allCount)"
         # Polar2 (re #340 / #345): 0 errors / 147 warnings read one flag at a time, 0 with all flags on, on every build. The error
         # rows stand on their own when the summary of THIS build gives the same error count and the error read was complete: the
@@ -572,7 +594,7 @@ function Get-TcErrorListComHint {
     if ($r -match '^scope-(not-entire|unknown)') { return "Error List 的範圍不是「整個方案」(Entire Solution,data.comReason 有視窗標題):請使用者在 IDE 的 Error List 把範圍選回整個方案再重跑,tcAuto 不會自己切。$uia" }
     if ($r -match '^(fewer-errors-than-last-build-summary|errors-zero-unverified)') { return "單獨讀 Error List 時證明不了是整份清單(搜尋框有字、欄位篩選，或窗格沒有 build 摘要):先跑 BuildProject(用這次 build 的摘要驗證),或請使用者清空 Error List 搜尋框與篩選後重跑 GetBuildErrors。不要把這次結果當成 0 個錯誤。$uia" }
     if ($r -match '^(build-summary-missing|fewer-errors-than-build-summary|fewer-errors-than-build-pane|build-pane-error-not-in-list|expected-errors-none-read)') { return "Error List 的列和這次 build 窗格對不上(data.comReason 有數字):多半是 Error List 搜尋框或欄位篩選藏了列。請使用者清空後重跑 BuildProject;持續出現就把 data.comReason 回報。$uia" }
-    if ($r -match '^(severity-isolation-mismatch|error-level-mismatch)') { return 'Error List 在讀取途中變了(build 或 Check 還在寫入?):等 IDE 閒下來再重跑 GetBuildErrors;持續出現就回報 data.comReason。' }
+    if ($r -match '^(severity-isolation-mismatch|error-level-mismatch|errors-not-confirmed)') { return 'Error List 在讀取途中變了(build 或 Check 還在寫入?):等 IDE 閒下來再重跑 GetBuildErrors;持續出現就回報 data.comReason。' }
     if ($r -match '^(com-read-failed:timeout|com-budget-exceeded|com-read-failed:count-)') { return "COM 讀取在時限內沒讀完(清單大或 IDE 忙):加大 TimeoutSec(預設 30)或 IncludeWarnings=false 再重跑。data.partial = true 時 data.errors 是已讀到的列，不是整份清單。" }
     if ($r -match '^com-helper-unavailable') { return "COM 讀取元件編譯失敗(找不到 IDE 的 EnvDTE.dll,見 data.comReason):回報這段訊息。$uia" }
     if ($r -match '^errorlist-create-failed') { return "IDE 沒有 Error List 視窗，背景也建不出來：請使用者在 IDE 開一次「檢視 > 錯誤清單」(View > Error List)再重跑。" }
@@ -727,6 +749,8 @@ function Read-TcErrorListCom {
         it has (partial = $true, errors / warnings / messages hold them), it never answers with an empty list.
         -FetchWarnings:$false / -FetchMessages:$false: those rows are only counted (the count still enters the isolation sum).
         -ReadLevel:$false: ErrorItem.ErrorLevel is not read (hosts without a level table, one COM call less per row).
+        -ConfirmErrors / -ConfirmMinMs (re #345, a build): rows that arrive during the read cost a second look at the Error rows instead of a
+        whole second round (result errorsConfirmed, warningsChanged); see the header of ErrorListComCore.cs.
     #>
     [CmdletBinding()]
     param(
@@ -735,7 +759,9 @@ function Read-TcErrorListCom {
         [bool]$FetchWarnings = $true,
         [bool]$FetchMessages = $true,
         [bool]$ReadLevel = $true,
-        [int]$MaxRowsPerSeverity = 0
+        [int]$MaxRowsPerSeverity = 0,
+        [bool]$ConfirmErrors = $false,
+        [int]$ConfirmMinMs = 0
     )
     $dte = $script:TcDte
     $settle = [int]$script:TcErrorListComSettleMs
@@ -750,6 +776,8 @@ function Read-TcErrorListCom {
     $opts.FetchMessages = $FetchMessages
     $opts.ReadLevel = $ReadLevel
     $opts.MaxRowsPerSeverity = [Math]::Max(0, $MaxRowsPerSeverity)
+    $opts.ConfirmErrors = $ConfirmErrors
+    $opts.ConfirmMinMs = [Math]::Max(0, $ConfirmMinMs)
     $ctx = @{ orig = $null; last = $null; created = $false; hiddenOk = $true; attempts = 0 }
     $callWatch = [System.Diagnostics.Stopwatch]::StartNew()
     $prevDeadline = $script:TcComCallDeadline
@@ -799,6 +827,7 @@ function Read-TcErrorListCom {
             flagsRestored = $restored; flagsChanged = $changed; flagsBefore = @(if ($null -ne $ctx.orig) { $ctx.orig }); flagsAfter = @(); restoreNote = ''
             ms = $lastMs; budgetMs = $cap; timing = $lastTiming; stage = $lastStage; stages = $lastStages; attempts = [int]$ctx.attempts; callMs = $callMs
             errorsTruncated = $false; warningsTruncated = $false; messagesTruncated = $false
+            errorsConfirmed = $false; warningsChanged = $false
             created = [bool]$ctx.created; hiddenRestored = [bool]$ctx.hiddenOk
             errors = @(); warnings = @(); messages = @()
         }
@@ -816,6 +845,8 @@ function Read-TcErrorListCom {
         errorsComplete   = [bool]$r.ErrorsComplete
         warningsComplete = [bool]$r.WarningsComplete
         messagesComplete = [bool]$r.MessagesComplete
+        errorsConfirmed  = [bool]$r.ErrorsConfirmed
+        warningsChanged  = [bool]$r.WarningsChanged
         flagsRestored = [bool]$r.FlagsRestored
         flagsChanged  = [bool]$r.FlagsChanged
         flagsBefore   = @($r.FlagsBefore)
@@ -863,6 +894,9 @@ function Get-TcErrorListViaCom {
         Budget of the fixed work of the COM path (compile of the helper, flags, polls, pane); checked between steps.
     .PARAMETER CapMs
         Hard cap of the whole COM path including the time each fetched row adds (default = MaxMs: no extension).
+    .PARAMETER ErrorsStableMs
+        > 0 (with -RequireBuildSummary): the list never stood still before this read; accepted only when the Error rows were read twice,
+        at least this long apart, with the same result.
     #>
     [CmdletBinding()]
     param(
@@ -874,7 +908,8 @@ function Get-TcErrorListViaCom {
         [switch]$ZeroErrorsKnown,
         [AllowNull()][string]$BuildPaneText = $null,
         [switch]$RequireBuildSummary,
-        [int]$MaxRowsPerSeverity = 0
+        [int]$MaxRowsPerSeverity = 0,
+        [int]$ErrorsStableMs = 0
     )
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $flagsRestored = $true
@@ -936,6 +971,7 @@ function Get-TcErrorListViaCom {
         $readArgs = @{ MaxMs = [Math]::Max(500, $MaxMs - [int]$sw.ElapsedMilliseconds); CapMs = [Math]::Max(500, $capEff - [int]$sw.ElapsedMilliseconds)
             FetchWarnings = $IncludeWarnings; FetchMessages = $IncludeMessages; ReadLevel = $readLevel }
         if ($MaxRowsPerSeverity -gt 0) { $readArgs['MaxRowsPerSeverity'] = $MaxRowsPerSeverity }
+        if ($RequireBuildSummary) { $readArgs['ConfirmErrors'] = $true; if ($ErrorsStableMs -gt 0) { $readArgs['ConfirmMinMs'] = $ErrorsStableMs } }
         $prepareMs = [int]$sw.ElapsedMilliseconds
         $com = Read-TcErrorListCom @readArgs
         if ($null -eq $com) { return (& $reject 'com-read-failed:no result') }
@@ -1015,7 +1051,7 @@ function Get-TcErrorListViaCom {
         $verdict = Get-TcErrorListComVerdict -Com $com -ErrorRows ([int]$com.errorCount) -LevelMismatchRows $levelMismatch -IsolatedTotal $isolatedTotal `
             -ExpectErrors:$ExpectErrors -PaneLines $(if ($freshPane) { $paneLines } else { $null }) -ErrorItems $items.Error.ToArray() `
             -RequireBuildSummary:$RequireBuildSummary -PaneSummary $paneSummary -RowsTruncated:$errorsTruncated `
-            -Standalone:$standalone -StaleSummary $staleSummary -ZeroErrorsKnown:$ZeroErrorsKnown
+            -Standalone:$standalone -StaleSummary $staleSummary -ZeroErrorsKnown:$ZeroErrorsKnown -RequireErrorsConfirmed:($ErrorsStableMs -gt 0)
         if (-not $verdict.accept) { return (& $reject ([string]$verdict.reason)) }
 
         $unresolvedCodes = @($items.Error | Where-Object { [string]::IsNullOrWhiteSpace([string]$_.code) }).Count
@@ -1104,7 +1140,7 @@ function Wait-TcErrorListSettled {
     .SYNOPSIS
         Waits until the row count of the Error List of the connected IDE has not changed for StableMs (a Count read every PollMs, no
         flag is written, no window is touched). Returns { ok; skipped; settled; reason; error; startCount; endCount; polls; waitedMs;
-        counts; flagsBefore { errors; warnings; messages } (the buttons of the counted view: a severity that is switched off is not seen by the wait); newRows }. newRows (only when it never settled): the first rows after the first Count as { category; description; file; line },
+        counts; decreased (a count was lower than the one before: XAE rewrote the list, it did not only grow); flagsBefore { errors; warnings; messages } (the buttons of the counted view: a severity that is switched off is not seen by the wait); newRows }. newRows (only when it never settled): the first rows after the first Count as { category; description; file; line },
         category 'runtime' (log row "'<source>' (<n>): ...") / 'ambiguous' / 'build'.
         Never throws: ok = $false (COM error, helper not compiled) is not a reason to stop, the read after it reports its own failure.
         Mocked in unit tests.
@@ -1148,7 +1184,7 @@ function Wait-TcErrorListSettled {
     [PSCustomObject]@{
         ok = [bool]$r.Ok; skipped = [bool]$r.Skipped; settled = [bool]$r.Settled; reason = [string]$r.Reason; error = [string]$r.Error
         startCount = [int]$r.StartCount; endCount = [int]$r.EndCount; polls = [int]$r.Polls
-        waitedMs = [Math]::Round([double]$r.WaitedMs, 0); counts = [string]$r.Counts; newRows = $rows.ToArray()
+        waitedMs = [Math]::Round([double]$r.WaitedMs, 0); counts = [string]$r.Counts; decreased = [bool]$r.Decreased; newRows = $rows.ToArray()
         # Errors / Warnings / Messages buttons of the view that was counted ($null when they could not be read)
         flagsBefore = $(if ($r.FlagsRead) { [PSCustomObject]@{ errors = [bool]$r.FlagsBefore[0]; warnings = [bool]$r.FlagsBefore[1]; messages = [bool]$r.FlagsBefore[2] } } else { $null })
     }

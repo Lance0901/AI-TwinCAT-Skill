@@ -82,6 +82,9 @@
         (Save-TcArchive, New-TcBootProject, Clear-TcProject) use it: the UIA readback compares the rows with the button totals.
     .PARAMETER MaxRowsPerSeverity
         Fetch at most this many Error rows and this many Warning rows over COM (Build-TcProject: 500, re #345); 0 = every row.
+    .PARAMETER ErrorsStableMs
+        > 0 (Build-TcProject, with -RequireBuildSummary, re #345): the list never stood still before this read; it counts only when the
+        Error rows were read twice, at least this long apart, with the same result.
     .PARAMETER FallbackErrorCount
         errorCount when the Error List cannot be read (Build-TcProject: LastBuildInfo).
     .PARAMETER FallbackWarningCount
@@ -98,7 +101,8 @@
         [Parameter()][AllowNull()][string]$BuildPaneText = $null,
         [Parameter()][switch]$RequireBuildSummary,
         [Parameter()][ValidateSet('COM', 'Auto', 'UIA')][string]$Source = 'COM',
-        [Parameter()][int]$MaxRowsPerSeverity = 0
+        [Parameter()][int]$MaxRowsPerSeverity = 0,
+        [Parameter()][int]$ErrorsStableMs = 0
     )
     $errorCount = $FallbackErrorCount
     $warningCount = $FallbackWarningCount
@@ -122,8 +126,9 @@
     # the callers that decide success or compare rows keep their own fallbacks. A script flag, not a parameter: it is no part of the tool contract.
     $script:TcBuildErrorsNoPaneFallback = $true
     $script:TcBuildErrorsRowCap = [Math]::Max(0, $MaxRowsPerSeverity)   # re #345: the COM read fetches at most this many rows per severity
+    $script:TcBuildErrorsStableMs = [Math]::Max(0, $ErrorsStableMs)    # re #345: the list never stood still; the Error rows must read the same twice, this long apart
     try { $el = Get-TcBuildErrors @elArgs }
-    finally { $script:TcBuildErrorsNoPaneFallback = $false; $script:TcBuildErrorsRowCap = 0 }
+    finally { $script:TcBuildErrorsNoPaneFallback = $false; $script:TcBuildErrorsRowCap = 0; $script:TcBuildErrorsStableMs = 0 }
     $rs = Get-TcErrorListReadState -Result $el
     $errorListNote = $null
     $rowCap = $null

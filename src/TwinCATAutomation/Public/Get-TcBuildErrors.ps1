@@ -301,6 +301,7 @@
         # re #345: a script flag like TcBuildErrorsNoPaneFallback, not a parameter (no part of the tool contract): fetch at most this many rows per severity
         $viaArgs = @{}
         if ([int]$script:TcBuildErrorsRowCap -gt 0) { $viaArgs['MaxRowsPerSeverity'] = [int]$script:TcBuildErrorsRowCap }
+        if ([int]$script:TcBuildErrorsStableMs -gt 0) { $viaArgs['ErrorsStableMs'] = [int]$script:TcBuildErrorsStableMs }
         $com = Get-TcErrorListViaCom -IncludeWarnings ([bool]$IncludeWarnings) -IncludeMessages ([bool]$IncludeMessages) -MaxMs $comMaxMs -CapMs $comCapMs `
             -ExpectErrors:$ExpectErrors -ZeroErrorsKnown:$ZeroErrorsKnown -BuildPaneText $BuildPaneText -RequireBuildSummary:$RequireBuildSummary @viaArgs
         if ($com.accepted) { return (New-TcResult -Success $true -Data $com.data) }

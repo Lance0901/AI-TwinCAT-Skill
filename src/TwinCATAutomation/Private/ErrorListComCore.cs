@@ -34,6 +34,23 @@
 // reads once before the caller sees severity-isolation-mismatch. 實測 the lag exists: one read in 21 returned Errors = 0 while 7 error
 // rows existed (the all-off Count = 0 itself was the stale value).
 //
+// Rows that arrive during the read (re #345, measured 2026-12-16 on UmRT, one log row per 7.7 s, about 448 rows: 9 of 10 builds ended in
+// severity-isolation-mismatch by ONE row after two full rounds of 8-10 s each). What each check is for:
+//   StableCount, SameRows   a Count / list that has not followed the flag change yet
+//   Count after the rows    the list changed while its rows were read
+//   sum == all-on count     a lag that stayed hidden (a list too short, e.g. empty), and rows that arrived between two reads
+// The last one cannot tell a lag from a new row. So when the sum does not fit, the all-on count is read AGAIN:
+//   (1) it grew and the sum fits it now: every row that arrived was seen by the read of its severity, nothing is missing. A missed row makes
+//       the sum smaller than the new count and cannot be made up by rows that arrive (they raise both). Taken for every caller.
+//   (2) ConfirmErrors (a build: success hangs on the Error rows only): the sum lies between the two all-on counts, or the warnings changed
+//       while they were read: the Error view is entered a second time, from the all-on view. Same Count and the same rows = the filter
+//       was in effect both times and no error row came in between; the difference belongs to the warnings / messages.
+//       Not the same: one more round, then count-unstable (a log that writes Error rows ends here).
+//   (3) anything else: one more round, as before. But an all-on count that is LOWER than the one before ends the read (count-unstable): either
+//       the list was cleared / cut, or the count is still the one of the view before (messages only, mostly 0); the next three reads could then
+//       all be 0 as well, and 0 + 0 + 0 == 0 would look like a clean list.
+// No step relies on WHERE in the list a new row goes.
+//
 // Deadline (CODING_STANDARDS 1): maxMs is checked BETWEEN source calls (before every row, every poll). One call that
 // blocks inside the IDE (modal dialog) cannot be interrupted from here, the same limit as Invoke-TcComRetry; the
 // PowerShell caller (Read-TcErrorListCom) runs it inside Invoke-TcComRetry (modal-dialog watchdog, IDE_* classification)
@@ -65,6 +82,8 @@ namespace TcAutomation
         public bool FetchWarnings = true; // false: warnings are only counted (the count still enters the isolation sum)
         public bool FetchMessages = true; // false: messages are only counted
         public bool ReadLevel = true;     // false: ErrorItem.ErrorLevel is not read (Level = 0); true for hosts with a level table
+        public bool ConfirmErrors = false; // true (a build): when rows arrive during the read the Error rows are read twice and may stand without the sum check; see the header
+        public int ConfirmMinMs = 0;       // > 0: the second Error read is always done, at least this long after the first one (the list never stood still before the read)
         public int MaxRowsPerSeverity = 0; // > 0: at most this many rows are fetched per severity (the first ones); the COUNT stays the full one, *Truncated says rows were left (re #345: 500)
     }
 
@@ -72,7 +91,7 @@ namespace TcAutomation
     // A repeated step (the three reads are repeated once after a sum mismatch) is a second entry with the same name.
     public sealed class ErrorListComStage
     {
-        public string Name;          // 'open' / 'all-count' / 'errors' / 'warnings' / 'messages' / 'recount' / 'restore'
+        public string Name;          // 'open' / 'all-count' / 'errors' / 'warnings' / 'messages' / 'recount' / 'confirm-errors' / 'restore'
         public bool Complete;        // false: the read ended in this step (timeout, count-unstable, COM error)
         public double Ms;
         public int Count = -1;       // the last ErrorItems.Count read in this step, also when the step did not end (-1 = none)
@@ -111,6 +130,8 @@ namespace TcAutomation
         public bool ErrorsComplete;  // every error row was fetched
         public bool WarningsComplete;// every warning row was fetched, or warnings were not asked for (counted only)
         public bool MessagesComplete;// same for messages
+        public bool ErrorsConfirmed; // the Error rows were read twice, from two button changes, with the same result (ConfirmErrors); the sum need not fit AllCount then
+        public bool WarningsChanged; // rows arrived during every pass over the warnings (ConfirmErrors only): Warnings is what the last pass read, WarningCount the count after it
         public bool ErrorsTruncated;   // the error rows were capped (MaxRowsPerSeverity): ErrorCount is the full count, Errors holds the first rows
         public bool WarningsTruncated; // same for warnings
         public bool MessagesTruncated; // same for messages
@@ -147,6 +168,7 @@ namespace TcAutomation
         public string Caption;
         public bool[] FlagsBefore = new bool[3];   // ShowErrors / ShowWarnings / ShowMessages of the user's view while it was counted (read only, never written)
         public bool FlagsRead;
+        public bool Decreased;       // a Count was lower than the one before: the list was cleared or rewritten, not only appended to
         public string Counts;        // the distinct counts seen, in order (at most 40)
         public List<ErrorListComRow> NewRows = new List<ErrorListComRow>();   // not settled: the first rows after StartCount (at most SampleRows)
     }
@@ -333,9 +355,12 @@ namespace TcAutomation
         // the count still enters the isolation sum check). 'previous' = the rows of the isolated read before this one (null for
         // the first): a non-empty list equal to it is the previous severity's Count that has not followed the flags yet.
         // A count that is not fetched gets no row proof (the sum check is its proof).
-        static int ReadWithFlags(TimedSource s, bool e, bool w, bool m, bool fetch, List<ErrorListComRow> into, List<ErrorListComRow> previous, int previousCount, ErrorListComOptions o, Budget b, out bool truncated)
+        // 'mayGrow' (warnings of a build): rows that arrive during the second pass too do not start a third one; the rows read so far and the
+        // new count are returned with changed = true.
+        static int ReadWithFlags(TimedSource s, bool e, bool w, bool m, bool fetch, List<ErrorListComRow> into, List<ErrorListComRow> previous, int previousCount, ErrorListComOptions o, Budget b, bool mayGrow, out bool truncated, out bool changed)
         {
             truncated = false;
+            changed = false;
             SetFlags(s, e, w, m);
             int laggedPolls = 0;
             for (int attempt = 0; attempt < 3; attempt++)
@@ -349,7 +374,15 @@ namespace TcAutomation
                 }
                 into.Clear();
                 try { truncated = ReadRows(s, c, into, o, b); }
-                catch (ReasonException ex) { if (ex.Reason != "count-changed") throw; continue; }
+                catch (ReasonException ex)
+                {
+                    if (ex.Reason != "count-changed") throw;
+                    if (!mayGrow || attempt < 1 || s.LastCount <= c) continue;
+                    if (previous != null && c > 0 && SameRows(into, previous)) continue;   // the list of the severity before: no reading of this one
+                    changed = true;
+                    truncated = o.MaxRowsPerSeverity > 0 && s.LastCount > o.MaxRowsPerSeverity;
+                    return s.LastCount;
+                }
                 if (previous != null && c > 0 && into.Count == previous.Count && SameRows(into, previous))
                 {
                     if (laggedPolls++ >= 3) throw new ReasonException("flags-not-effective");
@@ -360,6 +393,42 @@ namespace TcAutomation
                 return c;
             }
             throw new ReasonException("count-unstable");
+        }
+
+        // The all-on count after the isolated reads. Lower than 'before': polled a few times more (it may still be the view before), then count-unstable.
+        static int AllCountAgain(TimedSource s, int before, ErrorListComOptions o, Budget b)
+        {
+            int c = StableCount(s, o.SettleMs, b);
+            for (int poll = 0; c < before; poll++)
+            {
+                if (poll >= 3) throw new ReasonException("count-unstable");
+                s.Sleep(o.SettleMs);
+                c = StableCount(s, o.SettleMs, b);
+            }
+            return c;
+        }
+
+        // The second look at the Error rows: from the all-on view back to errors only, same stable Count and the same rows as before, and the Count
+        // still the same one settle interval later. 'readAt' = when the first read ended (clock of s); the second one starts ConfirmMinMs after it.
+        static bool ErrorsAreTheSame(TimedSource s, List<ErrorListComRow> first, int count, double readAt, ErrorListComOptions o, Budget b)
+        {
+            SetFlags(s, true, false, false);
+            while (s.Clock.Elapsed.TotalMilliseconds - readAt < o.ConfirmMinMs)
+            {
+                if (b.Over) throw new ReasonException("timeout");
+                s.Sleep((int)Math.Max(1.0, Math.Min(500.0, o.ConfirmMinMs - (s.Clock.Elapsed.TotalMilliseconds - readAt))));
+            }
+            for (int poll = 0; StableCount(s, o.SettleMs, b) != count; poll++)   // the view before may still be shown
+            {
+                if (poll >= 3) return false;
+                s.Sleep(o.SettleMs);
+            }
+            var again = new List<ErrorListComRow>();
+            try { ReadRows(s, count, again, o, b); }
+            catch (ReasonException ex) { if (ex.Reason != "count-changed") throw; return false; }
+            if (!SameRows(first, again)) return false;
+            s.Sleep(o.SettleMs);
+            return s.Count() == count;
         }
 
         // Waits until the row count of the Error List (as the user's view shows it: no flag is touched, so no refilter) has not changed
@@ -396,6 +465,7 @@ namespace TcAutomation
                     if (sleep > 0) System.Threading.Thread.Sleep((int)sleep);
                     int c = source.Count();
                     r.Polls++;
+                    if (c < last) r.Decreased = true;
                     if (c != last) { last = c; lastChange = sw.ElapsedMilliseconds; if (hist.Count < 40) hist.Add(c); }
                 }
                 r.EndCount = last;
@@ -482,25 +552,52 @@ namespace TcAutomation
 
                 res.FlagsChanged = true;
                 // three isolated reads, one severity each, no all-off step between them (#336). When the three counts do not add up
-                // to the all-on count (a Count that lagged, or a row that arrived during the read) the reads are repeated once
-                // from a fresh all-on count; a second mismatch is left to the caller (severity-isolation-mismatch).
+                // to the all-on count (a Count that lagged, or a row that arrived during the read) see the header: second all-on count,
+                // second look at the Error rows (build), else one more round; a second mismatch is left to the caller (severity-isolation-mismatch).
                 for (int pass = 0; pass < 2; pass++)
                 {
                     res.Errors.Clear(); res.Warnings.Clear(); res.Messages.Clear();
                     res.ErrorsComplete = false; res.WarningsComplete = false; res.MessagesComplete = false;
                     res.Stage = "errors"; s.BeginStage(res.Stage);
-                    res.ErrorCount = ReadWithFlags(s, true, false, false, true, res.Errors, null, -1, o, budget, out res.ErrorsTruncated);
+                    bool ignored, messagesChanged;
+                    res.ErrorCount = ReadWithFlags(s, true, false, false, true, res.Errors, null, -1, o, budget, false, out res.ErrorsTruncated, out ignored);
                     res.ErrorsComplete = !res.ErrorsTruncated;
+                    double errorsReadAt = s.Clock.Elapsed.TotalMilliseconds;
                     res.Stage = "warnings"; s.BeginStage(res.Stage);
-                    res.WarningCount = ReadWithFlags(s, false, true, false, o.FetchWarnings, res.Warnings, res.Errors, res.ErrorCount, o, budget, out res.WarningsTruncated);
-                    res.WarningsComplete = !res.WarningsTruncated;
+                    res.WarningCount = ReadWithFlags(s, false, true, false, o.FetchWarnings, res.Warnings, res.Errors, res.ErrorCount, o, budget, o.ConfirmErrors, out res.WarningsTruncated, out res.WarningsChanged);
+                    res.WarningsComplete = !res.WarningsTruncated && !res.WarningsChanged;
                     res.Stage = "messages"; s.BeginStage(res.Stage);
-                    res.MessageCount = ReadWithFlags(s, false, false, true, o.FetchMessages, res.Messages, o.FetchWarnings ? res.Warnings : null, res.WarningCount, o, budget, out res.MessagesTruncated);
-                    res.MessagesComplete = !res.MessagesTruncated;
-                    if (res.ErrorCount + res.WarningCount + res.MessageCount == res.AllCount || pass == 1) break;
+                    res.MessageCount = ReadWithFlags(s, false, false, true, o.FetchMessages, res.Messages, o.FetchWarnings ? res.Warnings : null, res.WarningCount, o, budget, o.ConfirmErrors, out res.MessagesTruncated, out messagesChanged);
+                    res.MessagesComplete = !res.MessagesTruncated && !messagesChanged;
+                    int sum = res.ErrorCount + res.WarningCount + res.MessageCount;
+                    // false: the sum alone is no proof (rows arrived while the warnings were read, or the list never stood still before)
+                    bool sumDecides = !res.WarningsChanged && !messagesChanged && o.ConfirmMinMs <= 0;
+                    if (sumDecides && sum == res.AllCount) break;
                     res.Stage = "recount"; s.BeginStage(res.Stage);
                     SetFlags(s, true, true, true);
-                    res.AllCount = StableCount(s, o.SettleMs, budget);
+                    int all = AllCountAgain(s, res.AllCount, o, budget);
+                    // as many Error rows as the all-on view had before: that can be the all-on list itself (the filter was late), not taken by the sum
+                    bool errorsMayBeAll = res.ErrorCount > 0 && res.ErrorCount == res.AllCount;
+                    if (sumDecides && !errorsMayBeAll && all > res.AllCount && sum == all) { res.AllCount = all; break; }
+                    bool looked = o.ConfirmErrors && !res.ErrorsTruncated && res.AllCount <= sum && sum <= all;
+                    if (looked)
+                    {
+                        res.Stage = "confirm-errors"; s.BeginStage(res.Stage);
+                        if (ErrorsAreTheSame(s, res.Errors, res.ErrorCount, errorsReadAt, o, budget)) { res.ErrorsConfirmed = true; res.AllCount = all; break; }
+                    }
+                    if (pass == 1)
+                    {
+                        // a sum that fits by chance must not look like a proof to the caller
+                        if (looked || !sumDecides) throw new ReasonException("count-unstable");
+                        break;   // AllCount stays the count before this round: the caller sees the mismatch
+                    }
+                    if (looked)
+                    {
+                        res.Stage = "recount"; s.BeginStage(res.Stage);
+                        SetFlags(s, true, true, true);
+                        all = AllCountAgain(s, all, o, budget);
+                    }
+                    res.AllCount = all;
                 }
                 res.Ok = true;
                 res.Stage = "done";

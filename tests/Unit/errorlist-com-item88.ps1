@@ -290,7 +290,7 @@ try {
             if ($OperationName -eq 'View.ErrorList') { $global:ViewErrorListCalls++ }
             & $ScriptBlock
         }
-        function script:Read-TcErrorListCom { [CmdletBinding()] param([int]$MaxMs, [int]$CapMs, [bool]$FetchWarnings = $true, [bool]$FetchMessages = $true, [bool]$ReadLevel = $true, [int]$MaxRowsPerSeverity = 0) $global:ReadCalls.Add($MaxMs) | Out-Null; $global:ReadArgs = @{ MaxMs = $MaxMs; CapMs = $CapMs; W = $FetchWarnings; M = $FetchMessages; L = $ReadLevel }; $global:ComRead }
+        function script:Read-TcErrorListCom { [CmdletBinding()] param([int]$MaxMs, [int]$CapMs, [bool]$FetchWarnings = $true, [bool]$FetchMessages = $true, [bool]$ReadLevel = $true, [int]$MaxRowsPerSeverity = 0, [bool]$ConfirmErrors = $false, [int]$ConfirmMinMs = 0) $global:ReadCalls.Add($MaxMs) | Out-Null; $global:ReadArgs = @{ MaxMs = $MaxMs; CapMs = $CapMs; W = $FetchWarnings; M = $FetchMessages; L = $ReadLevel }; $global:ComRead }
         function script:Get-TcBuildOutputPane { [CmdletBinding()] param($Dte) $global:PaneRead }
     }
     $global:ReadCalls = [System.Collections.ArrayList]::new()

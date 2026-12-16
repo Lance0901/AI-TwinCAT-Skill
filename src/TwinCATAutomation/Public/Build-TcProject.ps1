@@ -657,7 +657,17 @@
         # re #345: wait until the row count of the Error List stands still (5 s without a change, 30 s at most), then read. A PLC / target that
         # keeps writing log rows after the build keeps the list growing, and the row-by-row read of such a list had not ended 36 s after the build (number of rows unknown).
         $settle = Wait-TcErrorListSettled
-        if ($settle.ok -and -not $settle.skipped -and -not $settle.settled) {
+        # Not settled, but the count only ever went up (a log that appends, nothing XAE rewrites): the result of a build hangs on the Error rows, so
+        # the list is read all the same, 30 s after the build, and counts only when the Error rows read the same twice, 5 s apart
+        # (-ErrorsStableMs). Every other outcome of that read is ERRORLIST_NOT_SETTLED as before.
+        $neverSettled = ($settle.ok -and -not $settle.skipped -and -not $settle.settled)
+        $onlyGrew = ($neverSettled -and $null -ne $settle.PSObject.Properties['decreased'] -and $settle.decreased -eq $false -and [int]$settle.endCount -gt [int]$settle.startCount)
+        $els = $null
+        if (-not $neverSettled -or $onlyGrew) {
+            $els = Get-TcErrorListSummary -TimeoutSec $script:TcBuildErrorListReadTimeoutSec -SplitRuntimeLog -FallbackErrorCount $fallbackErrors -FallbackWarningCount $fallbackWarnings `
+                -ExpectErrors:$elExpectErrors -BuildPaneText $elPaneText -RequireBuildSummary -MaxRowsPerSeverity $script:TcErrorListRowCap -ErrorsStableMs $(if ($onlyGrew) { [int]$script:TcErrorListSettleStableMs } else { 0 })
+        }
+        if ($neverSettled -and ($null -eq $els -or $null -ne $els.errorListError)) {
             $waitedSec = [math]::Round([double]$settle.waitedMs / 1000, 1)
             $nsData = [PSCustomObject]@{
                 buildSucceeded = $null
@@ -671,13 +681,15 @@
                 waitedSec      = $waitedSec
                 errorListSettle = [PSCustomObject]@{ settled = $false; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore; stableMs = [int]$script:TcErrorListSettleStableMs; maxWaitMs = [int]$script:TcErrorListSettleMaxMs }
             }
+            if ($null -ne $els) {
+                $nsData | Add-Member -NotePropertyName 'errorListFallbackReason' -NotePropertyValue ([string]$els.errorListFallbackReason)
+                if ($null -ne $els.comRead) { $nsData | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
+            }
             & $recordUnverified 'ERRORLIST_NOT_SETTLED' $nsData
             $newText = @($nsData.newRows | Select-Object -First 3 | ForEach-Object { "[$($_.category)] $($_.text)" }) -join ' | '
             return New-TcResult -Success $false -ErrorCode 'ERRORLIST_NOT_SETTLED' -Hint (Get-TcErrorHint -Code 'ERRORLIST_NOT_SETTLED') -Data $nsData `
-                -ErrorMessage "ERRORLIST_NOT_SETTLED: the build is over, but the Error List kept getting rows for $waitedSec s ($($nsData.startCount) -> $($nsData.endCount) rows), so it was not read and the PLC code is not verified (codeVerified = null, completeBuild = false). First new rows: $newText"
+                -ErrorMessage "ERRORLIST_NOT_SETTLED: the build is over, but the Error List kept getting rows for $waitedSec s ($($nsData.startCount) -> $($nsData.endCount) rows)$(if ($null -ne $els) { " and the Error rows could not be confirmed ($([string]$els.errorListFallbackReason))" } else { ', so it was not read' }); the PLC code is not verified (codeVerified = null, completeBuild = false). First new rows: $newText"
         }
-        $els = Get-TcErrorListSummary -TimeoutSec $script:TcBuildErrorListReadTimeoutSec -SplitRuntimeLog -FallbackErrorCount $fallbackErrors -FallbackWarningCount $fallbackWarnings `
-            -ExpectErrors:$elExpectErrors -BuildPaneText $elPaneText -RequireBuildSummary -MaxRowsPerSeverity $script:TcErrorListRowCap
         # the build is over and its windows decision is made: the user's options back now (read back, data.buildAutoShow)
         $autoShowRestore = Restore-TcBuildAutoShow -Dte $script:TcDte -State $autoShow
         $autoShowChanged = @(if ($null -ne $autoShow) { @($autoShow.changed) })

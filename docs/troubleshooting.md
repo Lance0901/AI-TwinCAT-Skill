@@ -1059,7 +1059,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **下一步**:看 XAE 的 Error List;Error List 讀不到時照 `ERRORLIST_UNAVAILABLE` 處理、讀不完整時照 `ERRORLIST_INCOMPLETE` 處理後重跑 `Build-TcProject`;project 被跳過時照 `PROJECT_SKIPPED_BY_CONFIGURATION` 處理;有 runtime / system log 列時先 `Exit-TcPlcOnline`,在 XAE 清掉 Error List 的舊 log 列，再 `Build-TcProject`(#66 實測過 Logout 後舊 TcUnit 列仍留在 Error List,所以只 Logout 不夠)。在確認之前不要把它當成「程式沒問題」。
 - **`Test-TcPlcProject`(MCP `CheckAllObjects`)也會回這個碼(#279)**:`CheckAllObjects()` 回 True,但 Error List 讀不到、證明不了是整份、或 Error 列只讀到一部分(`data.errorListError`)。載入時就壞掉、又沒被引用的物件只會出現在 Error List,所以這時 True 不代表通過。結果照 `Build-TcProject` 的慣例:`success = true`、`data.warningCodes = ["CODE_NOT_VERIFIED"]`、`data.codeVerified = null`,加上 `data.passed = null`、`data.errors = null`,`data.warning` 寫原因和下一步,`data.errorListComRead` 是 COM 讀取的耗時。**判斷通過要看 `data.passed -eq $true`,不能只看 `success`,也不能用「不是 false」**。`CheckAllObjects()` 回 False 時照舊是 `CHECK_FAILED`(`passed = false`);Error 列已經讀完、裡面有這個 PLC 的載入錯誤列,之後讀警告時才逾時,回 `PROJECT_LOAD_ERRORS`(Error 列本身沒讀完時不採用,仍是未驗證)。
 - **`CheckAllObjects` 的 `passed` 和 `checkReturned`**:`data.checkReturned` 是 `CheckAllObjects()` 的原始回傳值,不是判定結果;判定只看 `data.passed`。`passed` 在所有判斷做完才寫,中途失敗(例如讀 PLC 清單時 `IDE_CRASHED`)一律是 `null`。
-- **PLC 在寫 log 時 `CheckAllObjects` 很容易變成未驗證**:讀清單時有新列進來就要重讀,重讀幾次還在變就放棄,不必等到清單很長。**先停掉 log(`PlcLogout`、target 切到 Config,或關掉寫 log 的程式;target 是實機時先問使用者),再重跑 `CheckAllObjects`**。log 多密、清單多長會讀不到,還沒有在實機量過。
+- **PLC 在寫 log 時 `CheckAllObjects` 很容易變成未驗證**:讀清單時有新列進來就要重讀,重讀幾次還在變就放棄,不必等到清單很長。**先停掉 log(`PlcLogout`、target 切到 Config,或關掉寫 log 的程式;target 是實機時先問使用者),再重跑 `CheckAllObjects`**。實測 2026-12-16(UmRT,清單約 450～500 列,各 10 次,**改版前**):約 7.7 s 一筆 log 有 4 次未驗證,約 3.3 s 一筆和 1 s 一筆 10 次都未驗證;沒有任何一次誤報失敗。之後讀取少了一輪(見 `ERRORLIST_NOT_SETTLED` 的「讀取途中有新列」第 1 點),改善多少還沒量。`CheckAllObjects` 沒有這次 build 的摘要可對照,所以不套用 Build 那條放寬。
 - **XAE 自己截斷清單**:Error List 有 `Message truncated due to maximum output task items reached.` 這一列時(實測 2026-12-01,4026 VS2022,PLC 大量寫 log),清單少了哪些列不知道,`CheckAllObjects` 回未驗證,`data.errorListTruncatedByIde = true`;已讀到載入錯誤列時仍是 `PROJECT_LOAD_ERRORS`。**`Reset-TcSolution` 清不掉這一列**(實測 2026-12-16,4026 VS2022:Reset 成功後那一列還在,`CheckAllObjects` 仍是 `passed = null`)。重開 IDE、`PlcLogout`、切 Config 能不能清掉都沒試過。碰到時把結果回報使用者,不要當成通過;不要只清空 Error List,載入錯誤列也會一起不見。
 - **通過之前會掃專案樹(#279)**:其他判定都通過時,`Test-TcPlcProject` 再掃一次**這個 PLC** 的專案樹,讀每個節點的 item type。已經失敗或未驗證時不掃。
   - 有 item type 0(XAE 載入不了的物件)→ `PROJECT_LOAD_ERRORS`、`passed = false`,`data.unloadedObjects` 列樹路徑。實測 2026-12-16(4026 VS2022)五種壞檔掃樹都抓得到,其中兩種(刪掉 `<Declaration>` 元素、少 `</Declaration>` 結束標籤)`CheckAllObjects()` 回 True、Error List 沒有任何列,只有掃樹抓得到。
@@ -1220,14 +1220,21 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### ERRORLIST_NOT_SETTLED
 
 - **現象**:`BuildProject` 回 `success = false`、`error.code = ERRORLIST_NOT_SETTLED`、`data.codeVerified = null`、`data.completeBuild = false`。`data.startCount` / `data.endCount` 是等待開始和結束時的 Error List 列數,`data.newRows[]` 是新增的前幾列(最多 5 列;`category` = `runtime`(`'<source>' (<n>): ...` 格式的 log 列)/ `ambiguous` / `build`,`text` 是內容),另有 `data.waitedSec`、`data.errorListSettle`(polls、看到的筆數變化)。
-- **為什麼**:Build 完成後,`Build-TcProject` 每 1 s 讀一次 Error List 的 `Count`(不逐列讀、不切按鈕),連續 5 s 沒變才開始讀(re #345:清單一直長的時候逐列讀不完,實測有一次 build 完成後 36 s 還沒讀完,清單列數沒有紀錄)。等了 30 s 還在變就不讀,多半是 PLC 或 target 一直在寫 log 到 Error List。
+- **為什麼**:Build 完成後,`Build-TcProject` 每 1 s 讀一次 Error List 的 `Count`(不逐列讀、不切按鈕),連續 5 s 沒變才開始讀(re #345:清單一直長的時候逐列讀不完,實測有一次 build 完成後 36 s 還沒讀完,清單列數沒有紀錄)。等了 30 s 還在變,多半是 PLC 或 target 一直在寫 log 到 Error List:這 30 s 內列數曾經變少(XAE 自己在重寫清單)就不讀;只增不減就照下面「讀取途中有新列」讀一次,證明不了 Error 列沒變時才回這個碼。
 - **等到穩定之後又長(真機 2b,3 Hz log,re #345)**:等待判定穩定(5 s 沒變),逐列讀的時候又有新列,讀取以 `com-read-failed:count-unstable` / `count-changed` 放棄。`BuildProject` 同樣回 `ERRORLIST_NOT_SETTLED`(`data.startCount` = 等待開始的筆數,`data.endCount` = 讀取時全部 severity 的筆數,`data.errorListFallbackReason`)。其他讀取失敗(逾時、COM 錯誤)照舊:成功 + `CODE_NOT_VERIFIED`、`completeBuild = false`、`data.errorListError = ERRORLIST_UNAVAILABLE`。
+- **讀取途中有新列時怎麼判(re #345;實測 2026-12-16 改版前:約 7.7 s 一筆 log、448 列,10 次 Build 只過 1 次,9 次都是讀完兩輪後三類加總比全開多 1 列;新做法還沒上機複測)**:Build 有沒有過只看 Error 列,所以途中多出的 log 列只讓 warnings 不完整。
+  1. 三類加總對不上全開列數時,先重讀一次全開列數。列數變多而且加總剛好等於新的數字 → 採用,不重讀整份(所有呼叫端都一樣)。
+  2. 還是對不上(加總介於前後兩次全開列數之間),或讀兩遍 warnings 都有新列進來 → **只有 Build** 再切回 Errors 讀第二遍(`stages` 的 `confirm-errors`)。列數和每一列都和第一遍相同,才把差異算在 warnings:`warningsIncomplete = true`、`WARNINGS_INCOMPLETE`,`completeBuild` 照 Error 列判定。
+  3. 等了 30 s 都沒穩定、但列數只增不減時,第 2 點一定要做,而且兩遍 Error 列至少隔 5 s。
+  4. 第二遍不同就整輪重來一次,還是不同 → `ERRORLIST_NOT_SETTLED`。log 以 Error 等級寫入時就會停在這裡。
+  5. Error 列兩遍相同之後,仍要通過 build 摘要:摘要說有 N 個 error,讀到的列裡「有檔名、不是 log」的列少於 N → `fewer-errors-than-build-summary`,不會是通過。
+  6. 重讀的全開列數比前一次**少** → 放棄(`count-unstable`):清單被清掉、被截斷,或畫面還停在切換前。
 - **等待看得到什麼**:等待只讀使用者目前畫面的 `Count`(不寫旗標)。`data.errorListSettle.flagsBefore` 是那時 Errors / Warnings / Messages 三顆按鈕的狀態;被關掉的 severity 變多時等待看不到,所以 `errorListComRead.expected.all` 可能和 `errorListSettle.endCount` 不同。間隔超過 5 s 的 log 也會被當成穩定。
 - **下一步(照 `error.hint`)**:先讓 log 停下來(`PlcLogout`、把 target 切到 Config,或關掉寫 log 的程式;target 是實機時先問使用者),再重跑 `BuildProject`。`newRows` 的 `category` 都是 `build` 時,等幾秒再重跑。`newRows` 是空的表示讀取途中才變動(上一點),沒有新增列可看,改看 `data.errorListFallbackReason` 和 `data.errorListComRead.stages`(哪一步 `complete = false`)。
 - **讀取失敗時看時間花在哪(re #345)**:`GetBuildErrors` 失敗看 `data.comRead`,`BuildProject` / `CheckAllObjects` 失敗看 `data.errorListComRead`(成功的 `GetBuildErrors` 的 `data.comRead` 也有同樣的時間欄位,可以對照)。
   - `stage` = 讀取結束在哪一步,`reason` = 為什麼(`timeout` / `count-unstable` / `com-error` ...)。`stage = prepare` 表示還沒開始讀,時限就在準備工作(編譯 helper、`DTE.Version`、讀 Build 窗格)用完。
   - `prepareMs` = 開始讀之前的時間,`readMs` = 最後一次讀取,`callMs` = 整個讀取呼叫(含 busy 重試和等待),`attempts` = 讀了幾次。`callMs` 比 `readMs` 大很多 = 時間在重試。
-  - `stages[]` = 最後一次讀取的每一步:`open` → `all-count`(全開的總列數)→ `errors` → `warnings` → `messages` →(三類加起來對不上總數時 `recount`,再讀一輪)→ `restore`(還原按鈕)。各步 `ms` 加起來就是 `readMs`。`complete = false` 的那一步就是沒讀完的那一步。
+  - `stages[]` = 最後一次讀取的每一步:`open` → `all-count`(全開的總列數)→ `errors` → `warnings` → `messages` →(三類加起來對不上總數時 `recount`,Build 可能再加 `confirm-errors`,都不行才再讀一輪)→ `restore`(還原按鈕)。各步 `ms` 加起來就是 `readMs`。`complete = false` 的那一步就是沒讀完的那一步。
   - 每一步:`count` = 最後看到的列數(沒讀完也有,`null` = 沒讀到),`rowsRead` = 逐列讀了幾列(重讀的也算),`rowPasses` = 從第一列開始讀了幾遍,`rowMs` = 逐列讀的時間,`countMs` = 讀 `Count` 的時間(其中 `refilterMs` 是切按鈕後 IDE 重新篩選),`flagSetMs` = 寫按鈕,`sleepMs` = 輪詢之間的等待。
 
     | 看到 | 意思 |
@@ -1303,6 +1310,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **現象**:`Build-TcProject` 回 success,`data.warningCodes` 含 `WARNINGS_INCOMPLETE`;`Test-TcPlcProject`(CheckAllObjects)沒有 warningCodes,只在 `data.warningTexts` 加一筆帶 `(WARNINGS_INCOMPLETE)` 的說明。`data.missingRows` 只列出 `warnings`(或 `messages`),`data.errorListNote` 寫著讀到幾列、總數幾列。
 - **為什麼(#138)**:Error List 的 error 列完整(Errors 總數對得上，可隔離 severity),只有 warnings 讀得比按鈕總數少。`data.warningItems` 因此不是整份清單，但程式碼有沒有編譯是看 error 列，所以不影響 `codeVerified` / `completeBuild`,也不會留下 `BUILD_REQUIRED`。`Get-TcBuildErrors` 本身遇到同樣情況仍回 `ERRORLIST_INCOMPLETE`。
 - **另一種情況(re #340 / #345,Polar2)**:COM 一次開一個 severity 讀到的列數加起來，和三個按鈕全開讀到的列數對不上(`severity-isolation-mismatch`;Polar2 每次都是 0 error + 147 warning,全開讀到 0)。只要這次 build 的窗格摘要(`Build complete -- N errors`)的 error 數等於讀到的 error 列、error 列沒被截斷,`Build-TcProject` 就接受 error 列，回 `data.warningsIncomplete = true`、`data.warningsIncompleteReason`(兩種讀法的數字)和 `WARNINGS_INCOMPLETE`,`completeBuild` 照 error 列判定。摘要缺、摘要沒有 error 數、摘要的 error 數和讀到的不同，或 error 列被截斷：照舊 `ERRORLIST_UNVERIFIED`,`completeBuild = false`。單獨的 `Get-TcBuildErrors`(沒有這次 build 的摘要)也照舊擋。
+- **PLC 一直在寫 log(re #345)**:讀的時候有新的 log 列進來,Error 列讀了兩遍都一樣時,`Build-TcProject` 也是這個結果(`data.warningsIncompleteReason` 寫 `rows came in while the Error List was read`)。清單上的舊 runtime Error 列(`data.runtimeMessages`)不影響。規則見 `ERRORLIST_NOT_SETTLED`。
 - **下一步**:需要完整的 warning 清單時，照 `ERRORLIST_INCOMPLETE` 的下一步(scope 切 `整個方案`、清空搜尋框)後重跑 `Get-TcBuildErrors`。
 
 ### PROJECT_LOAD_ERRORS
