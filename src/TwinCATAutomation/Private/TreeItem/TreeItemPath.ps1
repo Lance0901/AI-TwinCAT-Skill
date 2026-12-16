@@ -608,7 +608,7 @@ function Get-TcTreeItemDialogResult {
     if ($null -eq $dialog) { return $null }
     # Incomplete scan (#42): unknown, never "no dialog" -> MODAL_SCAN_INCOMPLETE, nothing attempted.
     if ((Test-TcModalScanIncomplete $dialog) -and -not [string]::IsNullOrWhiteSpace($HintCommand)) {
-        $p = @{ Scan = $dialog; Operation = $Operation; HintSuffix = (Get-TcTreeItemScanHint -Command $HintCommand -TimeoutSec $TimeoutSec -Scan $dialog) }
+        $p = @{ Scan = $dialog; Operation = $Operation; HintSuffix = (Get-TcTreeItemScanHint -Command $HintCommand -TimeoutSec $TimeoutSec -Scan $dialog -Strict:$Strict) }
         if ($null -ne $Data) { $p['Data'] = $Data }
         return New-TcModalScanIncompleteResult @p
     }
@@ -708,17 +708,22 @@ function Get-TcTreeItemScanHint {
         - error (the strict scan could not look at every window): rerun once, the same message again -> stop and
           tell the user. Get-TcIdeModalDialog is not strict, so its "no dialog" does not clear it. IDE process
           id unknown -> Connect-TcIde first.
+          Without -Strict (Add-TcPou / Add-TcDut / Add-TcGvl / Add-TcInterface / Add-TcPouMember, #354) the text does
+          not say "strict" and does not advise a longer scan either.
     .PARAMETER Command
         The cmdlet to rerun (the MCP server rewrites the name to the tool name).
     .PARAMETER TimeoutSec
         The ModalScanTimeoutSec of this call.
     .PARAMETER Scan
         The incomplete-scan record (New-TcModalScanIncomplete).
+    .PARAMETER Strict
+        The scan was a strict one (Find-TcIdeModalDialog -Strict); only the text for reason error depends on it.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Command, [Parameter(Mandatory)][int]$TimeoutSec, [Parameter(Mandatory)][object]$Scan)
+    param([Parameter(Mandatory)][string]$Command, [Parameter(Mandatory)][int]$TimeoutSec, [Parameter(Mandatory)][object]$Scan, [Parameter()][switch]$Strict)
     $info = ConvertTo-TcModalScanInfo -Scan $Scan
-    $keys = if ($info.reason -eq 'error') {
+    $keys = if ($info.reason -eq 'error' -and -not $Strict) { 'MODAL_SCAN_INCOMPLETE_OBJECT_ERROR' }
+    elseif ($info.reason -eq 'error') {
         'MODAL_SCAN_INCOMPLETE_TREEITEM_ERROR'
         if ($info.ideProcessId -le 0) { 'MODAL_SCAN_INCOMPLETE_TREEITEM_NO_PID' }
     }

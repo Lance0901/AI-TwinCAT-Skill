@@ -320,6 +320,7 @@ Check 'modal dialog -> IDE_MODAL_DIALOG, CreateChild not called' ((-not $r.succe
         switch ($o) {
             'none' { return $null }
             'dialog' { return @{ Title = 'TcXaeShell'; Text = 'mock dialog'; Kind = 'unknown'; ReloadTarget = $null; Hwnd = 0; Buttons = @() } }
+            'error' { return (New-TcModalScanIncomplete -ProcessId 4242 -Reason 'error' -TimeoutSec $TimeoutSec -Message 'mock: scan failed') }
             default { return (New-TcModalScanIncomplete -ProcessId 4242 -Reason 'timeout' -TimeoutSec $TimeoutSec -Message 'mock: did not finish') }
         }
     }
@@ -346,6 +347,22 @@ foreach ($c in $shared) {
     $r = RunAdd @('timeout', 'timeout') { & $global:SharedCall 'X_S5' 25 }
     Check "#354 $($c[0]): same gate (5 s, then -ModalScanTimeoutSec), nothing created" ($r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and ($global:ScanBudgets -join ',') -eq '5,25' -and $global:MockCreateCalls.Count -eq $global:CallsBefore -and [string]$r.error.hint -match $c[0]) "budgets=$($global:ScanBudgets -join ',') code=$($r.error.code) $($r.error.message)"
 }
+# These scans are not strict: the hint says neither "strict" nor, for reason error, to raise the budget.
+$stopText = 'data\.modalScan\.message'
+$addPou = @('Add-TcPou', { param($n, $s) Add-TcPou -Name $n -Type FunctionBlock -ModalScanTimeoutSec $s })
+foreach ($c in @(, $addPou) + $shared) {
+    $global:SharedCall = $c[1]
+    $r = RunAdd @('timeout', 'timeout') { & $global:SharedCall 'X_S8' 25 }
+    $h = [string]$r.error.hint
+    Check "#354 $($c[0]): not strict, reason timeout -> hint raises the budget to 60, no 'strict'" ($r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $r.data.modalScan.reason -eq 'timeout' -and $h -match '-ModalScanTimeoutSec 60' -and $h -match $c[0] -and $h -notmatch 'strict' -and $h -notmatch $stopText) "code=$($r.error.code) $h"
+    $r = RunAdd @('error') { & $global:SharedCall 'X_S9' 25 }
+    $h = [string]$r.error.hint
+    Check "#354 $($c[0]): not strict, reason error -> MODAL_SCAN_INCOMPLETE, rerun once then stop, no 'strict', no larger budget, nothing created" ($r.error.code -eq 'MODAL_SCAN_INCOMPLETE' -and $r.data.modalScan.reason -eq 'error' -and $global:MockCreateCalls.Count -eq $global:CallsBefore -and $null -eq (Get-CodeChanged) -and $h -match $c[0] -and $h -match $stopText -and $h -notmatch 'strict' -and $h -notmatch '-ModalScanTimeoutSec \d' -and $h -notmatch '<cmd>|<sec>|<cut>') "code=$($r.error.code) $h"
+}
+# strict scan (ExportChild / DeleteChild gates): its own text stays
+$strictHint = & $mod { Get-TcTreeItemScanHint -Command 'Export-TcTreeItem' -TimeoutSec 30 -Scan (New-TcModalScanIncomplete -ProcessId 4242 -Reason 'error' -TimeoutSec 30 -Message 'mock') -Strict }
+$strictText = & $mod { ([string]$script:TcHintFragments['MODAL_SCAN_INCOMPLETE_TREEITEM_ERROR']).Replace('<cmd>', 'Export-TcTreeItem') }
+Check '#327 strict scan, reason error -> the strict text, unchanged' ($strictHint -ceq $strictText -and $strictHint -match 'strict') $strictHint
 # time left: the create gate leaves $script:TcPlcObjectSaveReserveSec for the save gate after it
 $origDl = & $mod { $script:TcPlcObjectCallDeadlineSec }
 & $mod { $script:TcPlcObjectCallDeadlineSec = $script:TcPlcObjectSaveReserveSec + 12 }
