@@ -45,6 +45,7 @@ namespace TcAutomation
         public int Lag;                 // Count() answers with the previous list this many times after a flag change
         public bool NeverZero;          // flags have no effect on the list
         public int BusyOnCount;         // the Count() call with this number (per Read call 1) throws RPC_E_CALL_REJECTED once
+        public bool BusyEveryRun;       // BusyOnCount applies to every Read call, not only to the first
         public bool FailSetsAfterBusy;  // after that busy error every SetFlag throws RPC_E_CALL_REJECTED (the restore fails)
         public int Runs;
         public int SetCalls;
@@ -63,6 +64,7 @@ namespace TcAutomation
         readonly int run;
         List<ErrorListComRow> shown;
         int lagLeft;
+        int lastRun;
         public FakeSource(FakeState s, int run) { st = s; this.run = run; }
         List<ErrorListComRow> Current()
         {
@@ -92,8 +94,9 @@ namespace TcAutomation
         }
         public int Count()
         {
-            if (run == 1)
+            if (run == 1 || st.BusyEveryRun)
             {
+                if (run != lastRun) { lastRun = run; st.CountCallsRun1 = 0; }
                 st.CountCallsRun1++;
                 if (st.BusyOnCount > 0 && st.CountCallsRun1 == st.BusyOnCount) { st.BusyThrown = true; throw Busy(); }
             }
@@ -278,6 +281,7 @@ try {
     $st.BusyOnCount = 3
     $c = & $mod { Read-TcErrorListCom -MaxMs 5000 }
     Check 'L1 busy once, buttons restored: retried, the second attempt got the FIRST attempt flags (T,F,T), read ok' ($c.ok -and $st.Runs -eq 2 -and $st.Orig[0] -eq 'null' -and $st.Orig[1] -eq 'True,False,True' -and $c.flagsRestored -and $c.errors.Count -eq 2) (J @{ runs = $st.Runs; orig = $st.Orig; ok = $c.ok; reason = $c.reason })
+    Check 'L1 re #345: attempts = 2, callMs covers both attempts, stages are those of the attempt that counted' ($c.attempts -eq 2 -and $c.callMs -ge $c.ms -and @($c.stages).Count -ge 5 -and $c.stages[0].name -eq 'open' -and @($c.stages | Where-Object { $_.name -eq 'errors' })[0].count -eq 2) (J @{ a = $c.attempts; call = $c.callMs; st = $c.stages })
     Check 'L1 the user flags are back after the retry' ($st.Flags[0] -and -not $st.Flags[1] -and $st.Flags[2]) (J $st.Flags)
 
     Reset-Fake
@@ -287,6 +291,13 @@ try {
     Check 'L2 busy and the buttons could NOT be restored: no retry (one run), ok = $false, flagsRestored = $false is returned, not lost' (-not $c.ok -and $st.Runs -eq 1 -and -not $c.flagsRestored -and $c.flagsChanged -and $c.reason -eq 'com-error') (J @{ runs = $st.Runs; ok = $c.ok; restored = $c.flagsRestored; reason = $c.reason })
     $v = & $mod { param($x) Get-TcErrorListComVerdict -Com $x } $c
     Check 'L2 the verdict names it and carries flagsRestored $false up to the caller' (-not $v.accept -and $v.flagsRestored -eq $false -and $v.reason -match 'could not be set back') (J $v)
+
+    # re #345: busy on both attempts ends in an exception of Invoke-TcComRetry: the timing of the last attempt is not thrown away
+    Reset-Fake
+    $st.BusyOnCount = 3
+    $st.BusyEveryRun = $true
+    $c = & $mod { Read-TcErrorListCom -MaxMs 5000 }
+    Check 'L8 busy on every attempt: com-error, attempts 2, the stage and the timing of the last attempt are kept' (-not $c.ok -and $c.reason -eq 'com-error' -and $c.attempts -eq 2 -and $c.stage -eq 'errors' -and $c.timing -match 'counts=' -and $c.ms -gt 0 -and @($c.stages | Where-Object { $_.name -eq 'errors' -and -not $_.complete }).Count -eq 1) (J @{ a = $c.attempts; stage = $c.stage; t = $c.timing; st = $c.stages; e = $c.error })
 
     Reset-Slow
     $c = & $mod { Read-TcErrorListCom -MaxMs 80 }

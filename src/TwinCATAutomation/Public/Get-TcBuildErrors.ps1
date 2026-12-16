@@ -137,7 +137,14 @@
                          (the step the read was in: 'all-count' / 'errors' / 'warnings' / 'messages' / 'recount'); readMs; budgetMs; timing (the text of
                          the success comRead.timing: refilters / refilterMs = the refilter after a button write, already counted inside counts / countMs;
                          rows / rowMs = the per-row reads; sleeps / sleepMs = the waits between polls); expected { all; errors; warnings; messages }
-                         (the counts it had reached); rowsRead }. Absent when the read did not start (helper missing, no DTE)
+                         (the counts it had reached); rowsRead; and the time fields below }. Absent when the read did not start (helper
+                         missing, no DTE); stage = 'prepare' when the limit was used up before the read
+        data.comRead time fields (re #345, success and failure): prepareMs (before the read: helper, DTE.Version, build pane); readMs (the
+                         last attempt); callMs (all attempts and the waits between them); attempts; stages = the steps of the last attempt in
+                         order ('open' / 'all-count' / 'errors' / 'warnings' / 'messages' / 'recount' / 'restore'), their ms add up to readMs:
+                         { name; complete ($false = the read ended there); ms; count (last row count seen, also of an unfinished step,
+                         $null = none); rowsRead (repeated passes included); rowPasses; rowMs; countMs (refilterMs is part of it);
+                         refilterMs; flagSetMs; sleepMs }
         data.partial     $true on a FAILED result (never on success) when the COM read stopped before the end and its rows are
                          shown here: data.errors / warnings / messages hold the rows read so far, data.truncated = $true,
                          data.source = 'ErrorList(COM)', data.partialRead = @{ reason; errorsComplete; warningsComplete;

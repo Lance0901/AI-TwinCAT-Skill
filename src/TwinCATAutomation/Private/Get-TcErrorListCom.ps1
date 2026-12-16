@@ -660,13 +660,41 @@ function Initialize-TcErrorListComTypes {
     return $state
 }
 
+function ConvertTo-TcErrorListComStage {
+    <#
+    .SYNOPSIS
+        The steps of a COM Error List read (TcAutomation.ErrorListComStage) as data.comRead.stages (re #345): name, complete ($false = the
+        read ended there), ms, count (last row count seen, $null = none read), rowsRead / rowPasses / rowMs, countMs (refilterMs is part
+        of it), flagSetMs, sleepMs.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()]$Stages)
+    foreach ($s in @($Stages)) {
+        if ($null -eq $s) { continue }
+        [PSCustomObject]@{
+            name       = [string]$s.Name
+            complete   = [bool]$s.Complete
+            ms         = [Math]::Round([double]$s.Ms, 1)
+            count      = $(if ([int]$s.Count -ge 0) { [int]$s.Count } else { $null })
+            rowsRead   = [int]$s.RowsRead
+            rowPasses  = [int]$s.RowPasses
+            rowMs      = [Math]::Round([double]$s.RowMs, 1)
+            countMs    = [Math]::Round([double]$s.CountMs, 1)
+            refilterMs = [Math]::Round([double]$s.RefilterMs, 1)
+            flagSetMs  = [Math]::Round([double]$s.FlagSetMs, 1)
+            sleepMs    = [Math]::Round([double]$s.SleepMs, 1)
+        }
+    }
+}
+
 function Read-TcErrorListCom {
     <#
     .SYNOPSIS
         Calls the C# reader on the connected DTE (through Invoke-TcComRetry: busy / dead RPC retried once, IDE_* classified).
         Returns { ok; reason; error; caption; allCount; errorCount; warningCount; messageCount; partial; errorsComplete;
         warningsComplete; messagesComplete; flagsRestored; flagsChanged; flagsBefore; flagsAfter; restoreNote; created;
-        hiddenRestored; ms; budgetMs; timing; errors; warnings; messages }.
+        hiddenRestored; ms; budgetMs; timing; stages; attempts; callMs; errors; warnings; messages }.
+        ms / timing / stages belong to the last attempt, callMs to the whole call (all attempts and the waits between them), re #345.
         Never throws: an exception of Invoke-TcComRetry (IDE_BUSY, IDE_CRASHED, IDE_MODAL_DIALOG, CALL_DEADLINE_EXCEEDED)
         becomes ok = $false with the text in error, and flagsRestored of the last attempt is kept (review #332 S1).
         Mocked in unit tests.
@@ -701,7 +729,8 @@ function Read-TcErrorListCom {
     $opts.FetchMessages = $FetchMessages
     $opts.ReadLevel = $ReadLevel
     $opts.MaxRowsPerSeverity = [Math]::Max(0, $MaxRowsPerSeverity)
-    $ctx = @{ orig = $null; last = $null; created = $false; hiddenOk = $true }
+    $ctx = @{ orig = $null; last = $null; created = $false; hiddenOk = $true; attempts = 0 }
+    $callWatch = [System.Diagnostics.Stopwatch]::StartNew()
     $prevDeadline = $script:TcComCallDeadline
     $mine = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(1000, $cap * 2))
     if ($null -eq $prevDeadline -or $mine -lt [DateTime]$prevDeadline) { $script:TcComCallDeadline = $mine }
@@ -709,6 +738,7 @@ function Read-TcErrorListCom {
     $thrown = $null
     try {
         $r = Invoke-TcComRetry -MaxRetries 2 -OperationName 'ErrorList.ErrorItems' -ScriptBlock {
+            $ctx.attempts++
             $res = [TcAutomation.ErrorListComReader]::Read($dte, $opts, [bool[]]$ctx.orig)
             $ctx.last = $res
             # a retry finds the window the first attempt created (hidden again): the creation is not lost
@@ -727,19 +757,26 @@ function Read-TcErrorListCom {
     }
     catch { $thrown = $_ }
     finally { $script:TcComCallDeadline = $prevDeadline }
+    $callMs = [Math]::Round($callWatch.Elapsed.TotalMilliseconds, 1)
     $rowsOf = { param($list) @(@($list) | Where-Object { $null -ne $_ }) }
     if ($null -eq $r) {
         $last = $ctx.last
         $msg = if ($null -ne $thrown) { [string]$thrown.Exception.Message } else { 'no result' }
         $restored = $true
         $changed = $false
-        if ($null -ne $last) { $restored = [bool]$last.FlagsRestored; $changed = [bool]$last.FlagsChanged }
+        # re #345: the numbers of the last attempt are kept (its rows are not: the caller gets no list from a read that was given up)
+        $lastMs = 0; $lastTiming = ''; $lastStage = ''; $lastStages = @(); $lastAll = 0
+        if ($null -ne $last) {
+            $restored = [bool]$last.FlagsRestored; $changed = [bool]$last.FlagsChanged
+            $lastMs = [Math]::Round([double]$last.Ms, 1); $lastTiming = [string]$last.Timing; $lastStage = [string]$last.Stage; $lastAll = [int]$last.AllCount
+            $lastStages = @(ConvertTo-TcErrorListComStage -Stages $last.Stages)
+        }
         return [PSCustomObject]@{
-            ok = $false; reason = 'com-error'; error = $msg; caption = ''; allCount = 0
+            ok = $false; reason = 'com-error'; error = $msg; caption = ''; allCount = $lastAll
             errorCount = -1; warningCount = -1; messageCount = -1
             partial = $false; errorsComplete = $false; warningsComplete = $false; messagesComplete = $false
             flagsRestored = $restored; flagsChanged = $changed; flagsBefore = @(if ($null -ne $ctx.orig) { $ctx.orig }); flagsAfter = @(); restoreNote = ''
-            ms = 0; budgetMs = $cap; timing = ''; stage = ''
+            ms = $lastMs; budgetMs = $cap; timing = $lastTiming; stage = $lastStage; stages = $lastStages; attempts = [int]$ctx.attempts; callMs = $callMs
             errorsTruncated = $false; warningsTruncated = $false; messagesTruncated = $false
             created = [bool]$ctx.created; hiddenRestored = [bool]$ctx.hiddenOk
             errors = @(); warnings = @(); messages = @()
@@ -769,6 +806,9 @@ function Read-TcErrorListCom {
         budgetMs      = [int]$r.BudgetMs
         timing        = [string]$r.Timing
         stage         = [string]$r.Stage
+        stages        = @(ConvertTo-TcErrorListComStage -Stages $r.Stages)
+        attempts      = [int]$ctx.attempts
+        callMs        = $callMs
         errorsTruncated   = [bool]$r.ErrorsTruncated
         warningsTruncated = [bool]$r.WarningsTruncated
         messagesTruncated = [bool]$r.MessagesTruncated
@@ -838,7 +878,15 @@ function Get-TcErrorListViaCom {
         if ($null -ne $script:TcIdeProcessId) { try { $idePid = [int]$script:TcIdeProcessId } catch { $idePid = 0 } }
         $ts = Initialize-TcErrorListComTypes -IdeProcessId $idePid
         if (-not $ts.ok) { return (& $reject ([string]$ts.reason)) }
-        if ($sw.ElapsedMilliseconds -gt $capEff) { return (& $reject "com-budget-exceeded: $([int]$sw.ElapsedMilliseconds) ms used before the read (budget $capEff ms)") }
+        # re #345: the time before the read (helper compile, DTE.Version, build pane) can use up the limit: comRead says so (stage 'prepare')
+        $notStarted = {
+            [PSCustomObject]@{
+                reason = 'budget-exceeded'; stage = 'prepare'; readMs = $null; budgetMs = $capEff; timing = ''
+                expected = [PSCustomObject]@{ all = $null; errors = $null; warnings = $null; messages = $null }; rowsRead = 0
+                prepareMs = [int]$sw.ElapsedMilliseconds; callMs = $null; attempts = 0; stages = @()
+            }
+        }
+        if ($sw.ElapsedMilliseconds -gt $capEff) { $comTiming = & $notStarted; return (& $reject "com-budget-exceeded: $([int]$sw.ElapsedMilliseconds) ms used before the read (budget $capEff ms)") }
 
         $dteMajor = $null
         try {
@@ -861,12 +909,13 @@ function Get-TcErrorListViaCom {
         }
         $paneLines = $null
         if (-not [string]::IsNullOrWhiteSpace($paneText)) { $paneLines = ConvertFrom-TcBuildPaneDiagnostics -Text $paneText }
-        if ($sw.ElapsedMilliseconds -gt $capEff) { return (& $reject "com-budget-exceeded: $([int]$sw.ElapsedMilliseconds) ms used before the read (budget $capEff ms)") }
+        if ($sw.ElapsedMilliseconds -gt $capEff) { $comTiming = & $notStarted; return (& $reject "com-budget-exceeded: $([int]$sw.ElapsedMilliseconds) ms used before the read (budget $capEff ms)") }
 
         # the row cap is passed only when asked for: a caller that wants every row calls the reader exactly as before
         $readArgs = @{ MaxMs = [Math]::Max(500, $MaxMs - [int]$sw.ElapsedMilliseconds); CapMs = [Math]::Max(500, $capEff - [int]$sw.ElapsedMilliseconds)
             FetchWarnings = $IncludeWarnings; FetchMessages = $IncludeMessages; ReadLevel = $readLevel }
         if ($MaxRowsPerSeverity -gt 0) { $readArgs['MaxRowsPerSeverity'] = $MaxRowsPerSeverity }
+        $prepareMs = [int]$sw.ElapsedMilliseconds
         $com = Read-TcErrorListCom @readArgs
         if ($null -eq $com) { return (& $reject 'com-read-failed:no result') }
         # re #345: where the read time went, also (above all) when the read fails: refilter / Count / per-row / wait, and the step it was in
@@ -879,6 +928,10 @@ function Get-TcErrorListViaCom {
             timing   = [string](& $getProp $com 'timing' '')
             expected = [PSCustomObject]@{ all = (& $getProp $com 'allCount' $null); errors = $(if ([int](& $getProp $com 'errorCount' -1) -ge 0) { [int]$com.errorCount } else { $null }); warnings = $(if ([int](& $getProp $com 'warningCount' -1) -ge 0) { [int]$com.warningCount } else { $null }); messages = $(if ([int](& $getProp $com 'messageCount' -1) -ge 0) { [int]$com.messageCount } else { $null }) }
             rowsRead = (@($com.errors).Count + @($com.warnings).Count + @($com.messages).Count)
+            prepareMs = $prepareMs
+            callMs   = (& $getProp $com 'callMs' $null)
+            attempts = (& $getProp $com 'attempts' $null)
+            stages   = @(& $getProp $com 'stages' @())
         }
         if ($null -ne $com.PSObject.Properties['flagsRestored']) { $flagsRestored = [bool]$com.flagsRestored }
         if ($null -ne $com.PSObject.Properties['created']) { $errorListCreated = [bool]$com.created }
@@ -992,6 +1045,10 @@ function Get-TcErrorListViaCom {
                 readMs            = $com.ms
                 budgetMs          = [int]$com.budgetMs
                 timing            = [string]$com.timing
+                prepareMs         = $comTiming.prepareMs
+                callMs            = $comTiming.callMs
+                attempts          = $comTiming.attempts
+                stages            = $comTiming.stages
                 rows              = ($items.Error.Count + $items.Warning.Count + $items.Message.Count)
                 flagsRestored     = [bool]$com.flagsRestored
                 errorListCreated  = $errorListCreated

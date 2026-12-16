@@ -5,6 +5,9 @@
 #      on -> settled after the stable time, no row read; no window -> skipped; a COM error -> Ok = false
 #   B  row cap (C#): 3 cases of the cap (both capped / only warnings capped / nothing capped), the full counts stay, the sum check holds;
 #      a row that arrives during the row read (without the #343 handling): retried once, or count-unstable
+#   S  time per stage (C#): a long list (2000 rows) and a timeout in every stage (all-count / errors / warnings / messages): ErrorListComResult.Stages
+#      says which stage took the time, with which count, and how often the rows were read again. The delays are made up [inferred, not measured]; what was
+#      measured on a real IDE (2026-12-01, VS2022 + XAE 4026, 845 rows, #348): 10.8 / 22.3 ms per row, 3 passes over the warning rows
 #   C  Get-TcErrorListViaCom: a failed read returns its timing (comRead) with and without rows; the cap reaches the reader and is reported
 #   D  Get-TcBuildErrors: the failed COM read carries data.comRead
 #   E  Build-TcProject: ERRORLIST_NOT_SETTLED; the read gets the 60 s limit and the 500 row cap; the three cap verdicts
@@ -77,7 +80,12 @@ namespace TcAutomation
         public int InsertAtRowCall;       // > 0: a new error row is added at this RowAt call (and every InsertEvery calls after it)
         public int InsertEvery;           // 0 = once
         public int InsertedRows;
+        public bool InsertWarnings;       // the rows that arrive are warnings (PLC log), not errors
         public int RowCalls;
+        public int Messages;              // message rows (only counted by the read after a build)
+        public int RowDelayMs;            // every row read takes this long
+        public int SlowView = -1;         // Count is slow while this view is shown: 0 / 1 / 2 = only errors / warnings / messages, 3 = all on
+        public int CountDelayMs;
     }
 
     sealed class RowsSource : IErrorListSource
@@ -95,16 +103,27 @@ namespace TcAutomation
             var l = new System.Collections.Generic.List<string>();
             if (st.Flags[0]) foreach (var e in st.Errs) l.Add("E:" + e);
             if (st.Flags[1]) foreach (var w in st.Warns) l.Add("W:" + w);
+            if (st.Flags[2]) for (int m = 1; m <= st.Messages; m++) l.Add("M:m" + m);
             return l;
         }
-        public int Count() { shown = Current(); return shown.Count; }
+        int View()
+        {
+            if (st.Flags[0] && st.Flags[1] && st.Flags[2]) return 3;
+            return st.Flags[0] ? 0 : st.Flags[1] ? 1 : 2;
+        }
+        public int Count()
+        {
+            if (st.CountDelayMs > 0 && st.SlowView == View()) System.Threading.Thread.Sleep(st.CountDelayMs);
+            shown = Current(); return shown.Count;
+        }
         public ErrorListComRow RowAt(int i, bool withLevel)
         {
             st.RowCalls++;
+            if (st.RowDelayMs > 0) System.Threading.Thread.Sleep(st.RowDelayMs);
             if (st.InsertAtRowCall > 0 && st.RowCalls >= st.InsertAtRowCall && (st.InsertEvery > 0 ? (st.RowCalls - st.InsertAtRowCall) % st.InsertEvery == 0 : st.RowCalls == st.InsertAtRowCall))
             {
                 st.InsertedRows++;
-                st.Errs.Add("inserted " + st.InsertedRows);
+                (st.InsertWarnings ? st.Warns : st.Errs).Add("inserted " + st.InsertedRows);
             }
             var r = new ErrorListComRow(); r.Description = shown[i - 1]; r.Level = 2; r.Line = 1; return r;
         }
@@ -218,6 +237,42 @@ try {
     Check 'B5 a row arrives on every read of a row (the list never stands still): count-unstable, not ok, the rows read so far are kept (partial)' (-not $r.Ok -and $r.Reason -eq 'count-unstable' -and $r.Partial -and $r.Stage -eq 'errors') (J @{ ok = $r.Ok; reason = $r.Reason; partial = $r.Partial; stage = $r.Stage })
     Check 'B5 the timing of every kind of call is reported also on that failure (refilters / counts / rows / sleeps)' ($r.Timing -match 'refilters=\d+ refilterMs=\d+ rows=\d+ rowMs=\d+ sleeps=\d+ sleepMs=\d+') $r.Timing
 
+    # --- S: where the time of a read went, per stage ---
+    function Stage($R, [string]$Name) { @($R.Stages | Where-Object { $_.Name -eq $Name })[0] }
+    function Names($R) { (@($R.Stages) | ForEach-Object { $_.Name }) -join ',' }
+    $s = Reset-Rows -Errors 2 -Warnings 2000
+    $s.Messages = 300
+    $o = New-ReadOptions -Cap 500; $o.FetchMessages = $false
+    $r = [TcAutomation.Fakes]::Read($o)
+    $w = Stage $r 'warnings'
+    Check 'S1 long list (2 errors, 2000 warnings, 300 messages) with the cap of Build-TcProject: ok, stages in order, each with its count' ($r.Ok -and (Names $r) -eq 'open,all-count,errors,warnings,messages,restore' -and (Stage $r 'all-count').Count -eq 2302 -and (Stage $r 'errors').Count -eq 2 -and $w.Count -eq 2000 -and (Stage $r 'messages').Count -eq 300) (J $r.Stages)
+    Check 'S1 the warnings stage read 500 rows in one pass, the messages were only counted, every stage complete' ($w.RowsRead -eq 500 -and $w.RowPasses -eq 1 -and (Stage $r 'messages').RowsRead -eq 0 -and @($r.Stages | Where-Object { -not $_.Complete }).Count -eq 0) (J $r.Stages)
+    $s = Reset-Rows -Errors 2 -Warnings 2000
+    $s.RowDelayMs = 2
+    $o = New-ReadOptions -Cap 0; $o.MaxMs = 400; $o.CapMs = 400
+    $r = [TcAutomation.Fakes]::Read($o)
+    $w = Stage $r 'warnings'
+    Check 'S2 the same list without a cap and 2 ms per row in 400 ms: timeout, the errors stage is complete, the warnings stage is not, its count says 2000 and how many rows were read' (-not $r.Ok -and $r.Reason -eq 'timeout' -and $r.Stage -eq 'warnings' -and (Stage $r 'errors').Complete -and -not $w.Complete -and $w.Count -eq 2000 -and $w.RowsRead -gt 0 -and $w.RowsRead -lt 2000 -and $w.RowsRead -eq $r.Warnings.Count) (J $r.Stages)
+    Check 'S2 the time is in the rows of that stage (rowMs is most of the stage and of the read), no stage after it except the restore' ($w.RowMs -gt 0.6 * $w.Ms -and $w.Ms -gt 0.5 * $r.Ms -and (Names $r) -eq 'open,all-count,errors,warnings,restore') (J @{ ms = $r.Ms; stages = $r.Stages })
+    $sum = 0.0; foreach ($x in $r.Stages) { $sum += $x.Ms }
+    Check 'S2 the stages add up to the whole read (readMs), nothing is left unexplained' ([Math]::Abs($sum - $r.Ms) -lt 50) "sum=$sum ms=$($r.Ms)"
+    # a timeout in every stage: the Count of that view is slow (the IDE filters the list again after a button change)
+    foreach ($case in @(@(3, 'all-count', 'open,all-count,restore'), @(0, 'errors', 'open,all-count,errors,restore'), @(1, 'warnings', 'open,all-count,errors,warnings,restore'), @(2, 'messages', 'open,all-count,errors,warnings,messages,restore'))) {
+        $s = Reset-Rows -Errors 2 -Warnings 3
+        $s.Messages = 4; $s.SlowView = $case[0]; $s.CountDelayMs = 400
+        $o = New-ReadOptions; $o.MaxMs = 300; $o.CapMs = 300
+        $r = [TcAutomation.Fakes]::Read($o)
+        $x = Stage $r $case[1]
+        Check "S3 timeout in '$($case[1])': named by stage, that stage has the time in Count (>= 390 ms, no row time), the stages before it are complete" (-not $r.Ok -and $r.Reason -eq 'timeout' -and $r.Stage -eq $case[1] -and (Names $r) -eq $case[2] -and -not $x.Complete -and $x.CountMs -ge 390 -and $x.RowMs -lt 100 -and @($r.Stages | Where-Object { -not $_.Complete }).Count -eq 1) (J $r.Stages)
+        if ($case[0] -ne 3) { Check "S3 '$($case[1])': the slow Count is the one after the button change (refilterMs)" ($x.Refilters -ge 1 -and $x.RefilterMs -ge 390) (J $x) }
+    }
+    # the case of the real machine (pr343d-verify KS2/27-c2: rows=1521 for 521 rows shown, 34 of 38 s): rows that keep arriving
+    $s = Reset-Rows -Errors 2 -Warnings 20
+    $s.InsertWarnings = $true; $s.InsertAtRowCall = 5; $s.InsertEvery = 10
+    $r = [TcAutomation.Fakes]::Read((New-ReadOptions))
+    $w = Stage $r 'warnings'
+    Check 'S4 a row arrives during every pass: count-unstable, the warnings stage shows 3 passes and all rows of all passes, not only the last' (-not $r.Ok -and $r.Reason -eq 'count-unstable' -and $w.RowPasses -eq 3 -and $w.RowsRead -gt 2 * $r.Warnings.Count) (J $r.Stages)
+
     # ---------------------------------------------------------------- PowerShell side
     # --- C: Get-TcErrorListViaCom with a mocked reader ---
     & $mod {
@@ -260,9 +315,22 @@ try {
         timing = 'flagSets=2 flagSetMs=30 counts=5 countMs=31000 refilters=2 refilterMs=900 rows=0 rowMs=0 sleeps=300 sleepMs=30000' }
     $r = ViaCom @{ IncludeMessages = $false }
     Check 'C1 failed read without any row: rejected, and comRead carries reason / stage / readMs / the timing text / the counts reached / rowsRead 0' (-not $r.accepted -and $null -ne $r.comRead -and $r.comRead.reason -eq 'timeout' -and $r.comRead.stage -eq 'errors' -and $r.comRead.readMs -eq 36000 -and $r.comRead.timing -match 'sleepMs=30000' -and $r.comRead.expected.all -eq 86 -and $null -eq $r.comRead.expected.errors -and $r.comRead.rowsRead -eq 0) (J $r.comRead)
+    Check 'C1 a reader without stages (older helper) gives an empty list, the time before the read is there' (@($r.comRead.stages).Count -eq 0 -and $null -ne $r.comRead.prepareMs) (J $r.comRead)
+    $stages = @([PSCustomObject]@{ name = 'all-count'; complete = $true; ms = 900; count = 2107; rowsRead = 0 }, [PSCustomObject]@{ name = 'warnings'; complete = $false; ms = 28000; count = 2100; rowsRead = 1300 })
+    Set-Com @{ ok = $false; reason = 'timeout'; allCount = 2107; errorCount = 7; warningCount = -1; messageCount = -1; stage = 'warnings'; ms = 29300; stages = $stages; attempts = 2; callMs = 31400 }
+    $r = ViaCom @{ IncludeMessages = $false }
+    Check 'C1b the stages of the reader, the number of attempts and the time of the whole call reach comRead' (@($r.comRead.stages).Count -eq 2 -and $r.comRead.stages[1].name -eq 'warnings' -and $r.comRead.stages[1].count -eq 2100 -and $r.comRead.stages[1].rowsRead -eq 1300 -and $r.comRead.attempts -eq 2 -and $r.comRead.callMs -eq 31400) (J $r.comRead)
+    Set-Com @{ allCount = 0; stages = $stages; attempts = 1; callMs = 30 }
+    $r = ViaCom @{ ZeroErrorsKnown = $true }
+    Check 'C1c a read that succeeded has the same fields (to compare with)' ($r.accepted -and @($r.data.comRead.stages).Count -eq 2 -and $r.data.comRead.attempts -eq 1 -and $null -ne $r.data.comRead.prepareMs) (J $r.data.comRead)
     Set-Com @{ ok = $false; reason = 'timeout'; allCount = 86; errorCount = 60; warningCount = -1; messageCount = -1; stage = 'warnings'; errors = @((Row 'e1'), (Row 'e2')); ms = 30000 }
     $r = ViaCom @{}
     Check 'C2 failed read with rows: the partial result keeps its timing, and comRead is there too (rowsRead 2, expected.errors 60)' (-not $r.accepted -and $r.partial.timing -match 'refilterMs=1450' -and $r.comRead.rowsRead -eq 2 -and $r.comRead.expected.errors -eq 60 -and $r.comRead.stage -eq 'warnings') (J @{ p = $r.partial.timing; c = $r.comRead })
+    # the time before the read (helper compile, DTE.Version, build pane) used up the limit: that is said too, not only 'budget exceeded'
+    & $mod { function script:Initialize-TcErrorListComTypes { [CmdletBinding()] param([int]$IdeProcessId) Start-Sleep -Milliseconds 700; [PSCustomObject]@{ ok = $true; reason = $null } } }
+    $r = ViaCom @{ MaxMs = 500; CapMs = 500 }
+    Check 'C2b the limit was used up before the read: com-budget-exceeded with comRead.stage = prepare and prepareMs >= 600' (-not $r.accepted -and $r.reason -match '^com-budget-exceeded' -and $null -ne $r.comRead -and $r.comRead.stage -eq 'prepare' -and $r.comRead.prepareMs -ge 600) (J $r)
+    & $mod { function script:Initialize-TcErrorListComTypes { [CmdletBinding()] param([int]$IdeProcessId) [PSCustomObject]@{ ok = $true; reason = $null } } }
     $r = ViaCom @{ MaxRowsPerSeverity = 500 }
     Check 'C3 the row cap is handed to the reader only when asked for (500 here, 0 below)' ($global:ReadCap -eq 500) "$($global:ReadCap)"
     Set-Com @{ allCount = 3 }

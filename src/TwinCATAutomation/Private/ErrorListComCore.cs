@@ -68,6 +68,25 @@ namespace TcAutomation
         public int MaxRowsPerSeverity = 0; // > 0: at most this many rows are fetched per severity (the first ones); the COUNT stays the full one, *Truncated says rows were left (re #345: 500)
     }
 
+    // One step of a read and where its time went (re #345). Ms = Count + rows + flag writes + sleeps + the rest (flag readbacks, open).
+    // A repeated step (the three reads are repeated once after a sum mismatch) is a second entry with the same name.
+    public sealed class ErrorListComStage
+    {
+        public string Name;          // 'open' / 'all-count' / 'errors' / 'warnings' / 'messages' / 'recount' / 'restore'
+        public bool Complete;        // false: the read ended in this step (timeout, count-unstable, COM error)
+        public double Ms;
+        public int Count = -1;       // the last ErrorItems.Count read in this step, also when the step did not end (-1 = none)
+        public int RowsRead;         // rows fetched in this step, the repeated passes included
+        public int RowPasses;        // how often the rows were read from the first one (> 1: the list changed, or the flags lagged)
+        public double RowMs;
+        public int Counts;
+        public double CountMs;
+        public int Refilters;        // the first Count after a flag write; RefilterMs is already inside CountMs
+        public double RefilterMs;
+        public double FlagSetMs;
+        public double SleepMs;
+    }
+
     public sealed class ErrorListComResult
     {
         public bool Ok;
@@ -98,6 +117,7 @@ namespace TcAutomation
         public string Stage;         // where the read was when it ended: 'open' / 'all-count' / 'errors' / 'warnings' / 'messages' / 'recount' / 'done' (a failure shows where the time went)
         public int BudgetMs;         // budget at the end (MaxMs plus the per-row extension)
         public string Timing;        // 'flagSets=12 flagSetMs=... counts=.. countMs=.. rows=.. rowMs=.. sleepMs=.. (ms)'
+        public List<ErrorListComStage> Stages = new List<ErrorListComStage>();   // the same time per step, in order; the sum of Ms is the Ms of the read
         public List<ErrorListComRow> Errors = new List<ErrorListComRow>();     // ShowErrors only
         public List<ErrorListComRow> Warnings = new List<ErrorListComRow>();   // ShowWarnings only
         public List<ErrorListComRow> Messages = new List<ErrorListComRow>();   // ShowMessages only
@@ -155,24 +175,52 @@ namespace TcAutomation
     sealed class TimedSource
     {
         readonly IErrorListSource s;
-        public int FlagSets, Counts, Rows, Sleeps, Refilters;
-        public long FlagSetMs, CountMs, RowMs, SleepMs, RefilterMs;
+        public int FlagSets, Counts, Rows, Sleeps, Refilters, RowPasses;
+        public double FlagSetMs, CountMs, RowMs, SleepMs, RefilterMs;
+        public int LastCount = -1;   // of the current stage
         bool dirty;   // a flag was written since the last Count: the next Count pays the refilter
-        public TimedSource(IErrorListSource source) { s = source; }
+        public readonly Stopwatch Clock = Stopwatch.StartNew();
+        readonly List<ErrorListComStage> stages;
+        ErrorListComStage stage;     // the open stage: holds the totals at its start until EndStage turns them into differences
+        public TimedSource(IErrorListSource source, List<ErrorListComStage> into) { s = source; stages = into; }
+        // Ends the open stage as complete and starts the next one
+        public void BeginStage(string name)
+        {
+            EndStage(true);
+            stage = new ErrorListComStage();
+            stage.Name = name;
+            stage.Ms = Clock.Elapsed.TotalMilliseconds;
+            stage.RowsRead = Rows; stage.RowPasses = RowPasses; stage.RowMs = RowMs; stage.Counts = Counts; stage.CountMs = CountMs;
+            stage.Refilters = Refilters; stage.RefilterMs = RefilterMs; stage.FlagSetMs = FlagSetMs; stage.SleepMs = SleepMs;
+            LastCount = -1;
+        }
+        public void EndStage(bool complete)
+        {
+            if (stage == null) return;
+            stage.Complete = complete;
+            stage.Ms = Clock.Elapsed.TotalMilliseconds - stage.Ms;
+            stage.Count = LastCount;
+            stage.RowsRead = Rows - stage.RowsRead; stage.RowPasses = RowPasses - stage.RowPasses; stage.RowMs = RowMs - stage.RowMs;
+            stage.Counts = Counts - stage.Counts; stage.CountMs = CountMs - stage.CountMs;
+            stage.Refilters = Refilters - stage.Refilters; stage.RefilterMs = RefilterMs - stage.RefilterMs;
+            stage.FlagSetMs = FlagSetMs - stage.FlagSetMs; stage.SleepMs = SleepMs - stage.SleepMs;
+            stages.Add(stage);
+            stage = null;
+        }
         public bool GetFlag(int i) { return s.GetFlag(i); }
         public void SetFlag(int i, bool v)
         {
             var sw = Stopwatch.StartNew();
             try { s.SetFlag(i, v); }
-            finally { FlagSets++; FlagSetMs += sw.ElapsedMilliseconds; dirty = true; }
+            finally { FlagSets++; FlagSetMs += sw.Elapsed.TotalMilliseconds; dirty = true; }
         }
         public int Count()
         {
             var sw = Stopwatch.StartNew();
-            try { return s.Count(); }
+            try { LastCount = s.Count(); return LastCount; }
             finally
             {
-                long ms = sw.ElapsedMilliseconds;
+                double ms = sw.Elapsed.TotalMilliseconds;
                 Counts++; CountMs += ms;
                 if (dirty) { Refilters++; RefilterMs += ms; dirty = false; }
             }
@@ -181,18 +229,19 @@ namespace TcAutomation
         {
             var sw = Stopwatch.StartNew();
             try { return s.RowAt(i, withLevel); }
-            finally { Rows++; RowMs += sw.ElapsedMilliseconds; }
+            finally { Rows++; RowMs += sw.Elapsed.TotalMilliseconds; }
         }
         public void Sleep(int ms)
         {
-            Sleeps++; SleepMs += ms;
+            var sw = Stopwatch.StartNew();
             System.Threading.Thread.Sleep(ms);
+            Sleeps++; SleepMs += sw.Elapsed.TotalMilliseconds;
         }
         public string Text()
         {
-            return "flagSets=" + FlagSets + " flagSetMs=" + FlagSetMs + " counts=" + Counts + " countMs=" + CountMs
-                + " refilters=" + Refilters + " refilterMs=" + RefilterMs
-                + " rows=" + Rows + " rowMs=" + RowMs + " sleeps=" + Sleeps + " sleepMs=" + SleepMs;
+            return "flagSets=" + FlagSets + " flagSetMs=" + (long)FlagSetMs + " counts=" + Counts + " countMs=" + (long)CountMs
+                + " refilters=" + Refilters + " refilterMs=" + (long)RefilterMs
+                + " rows=" + Rows + " rowMs=" + (long)RowMs + " sleeps=" + Sleeps + " sleepMs=" + (long)SleepMs;
         }
     }
 
@@ -261,6 +310,7 @@ namespace TcAutomation
             bool capped = o.MaxRowsPerSeverity > 0 && count > o.MaxRowsPerSeverity;
             if (capped) fetch = o.MaxRowsPerSeverity;
             b.Extend((long)fetch * o.PerRowMs);
+            s.RowPasses++;
             for (int i = 1; i <= fetch; i++)   // 1-based, inclusive
             {
                 if (b.Over) throw new ReasonException("timeout");
@@ -387,14 +437,14 @@ namespace TcAutomation
         public static ErrorListComResult Run(IErrorListSource source, ErrorListComOptions o, bool[] originalFlags)
         {
             var res = new ErrorListComResult();
+            var s = new TimedSource(source, res.Stages);
+            s.BeginStage("open");
             res.Stage = "open";
             res.FlagsRestored = true;   // nothing is changed until the first flag change
             res.FlagsMatchBefore = true;
             res.HiddenRestored = true;  // nothing is created until Create
             res.ErrorCount = -1; res.WarningCount = -1; res.MessageCount = -1;
             bool createAttempted = false;
-            var s = new TimedSource(source);
-            var sw = Stopwatch.StartNew();
             var budget = new Budget(o.MaxMs, o.CapMs, o.ReserveMs);
             try
             {
@@ -422,7 +472,7 @@ namespace TcAutomation
                 }
                 res.FlagsRead = true;
                 res.FlagsRestored = true;   // until the first change
-                res.Stage = "all-count";
+                res.Stage = "all-count"; s.BeginStage(res.Stage);
 
                 // The all-on count of the user's view is the reference of the sum check. Already all on (the default view): read
                 // now, before any change; otherwise the flags are set all on first.
@@ -438,17 +488,17 @@ namespace TcAutomation
                 {
                     res.Errors.Clear(); res.Warnings.Clear(); res.Messages.Clear();
                     res.ErrorsComplete = false; res.WarningsComplete = false; res.MessagesComplete = false;
-                    res.Stage = "errors";
+                    res.Stage = "errors"; s.BeginStage(res.Stage);
                     res.ErrorCount = ReadWithFlags(s, true, false, false, true, res.Errors, null, -1, o, budget, out res.ErrorsTruncated);
                     res.ErrorsComplete = !res.ErrorsTruncated;
-                    res.Stage = "warnings";
+                    res.Stage = "warnings"; s.BeginStage(res.Stage);
                     res.WarningCount = ReadWithFlags(s, false, true, false, o.FetchWarnings, res.Warnings, res.Errors, res.ErrorCount, o, budget, out res.WarningsTruncated);
                     res.WarningsComplete = !res.WarningsTruncated;
-                    res.Stage = "messages";
+                    res.Stage = "messages"; s.BeginStage(res.Stage);
                     res.MessageCount = ReadWithFlags(s, false, false, true, o.FetchMessages, res.Messages, o.FetchWarnings ? res.Warnings : null, res.WarningCount, o, budget, out res.MessagesTruncated);
                     res.MessagesComplete = !res.MessagesTruncated;
                     if (res.ErrorCount + res.WarningCount + res.MessageCount == res.AllCount || pass == 1) break;
-                    res.Stage = "recount";
+                    res.Stage = "recount"; s.BeginStage(res.Stage);
                     SetFlags(s, true, true, true);
                     res.AllCount = StableCount(s, o.SettleMs, budget);
                 }
@@ -461,6 +511,9 @@ namespace TcAutomation
             catch (Exception ex) { res.Ok = false; res.Reason = "com-error"; res.Error = ex.GetType().Name + ": " + ex.Message; res.HResult = ex.HResult; }
             finally
             {
+                // res.Stage stays the step the read ended in; the restore has its own entry (it runs after the work, also after a timeout)
+                s.EndStage(res.Ok);
+                s.BeginStage("restore");
                 if (res.FlagsRead && res.FlagsChanged)
                 {
                     // put the user's flags back: a few tries, the IDE can be busy right after the read
@@ -515,8 +568,9 @@ namespace TcAutomation
                 }
                 res.Partial = !res.Ok && (res.Errors.Count + res.Warnings.Count + res.Messages.Count) > 0;
                 res.BudgetMs = budget.Limit;
+                s.EndStage(true);
                 res.Timing = s.Text();
-                res.Ms = sw.Elapsed.TotalMilliseconds;
+                res.Ms = s.Clock.Elapsed.TotalMilliseconds;
             }
             return res;
         }
