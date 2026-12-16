@@ -21,7 +21,7 @@
 - `BUILD_REQUIRED` from `EnableConfig` / `PlcLogin`: run `BuildProject` until `completeBuild=true`.
 - `PLC_LOGGED_IN`: `PlcLogout`, then repeat the call.
 - `UNSAVED_CHANGES` of `ResetSolution`: ask the user; `Force=true` only with their consent.
-- `PROJECT_LOAD_ERRORS`: report `data.loadErrorFiles`, fix the XML (ask before restoring whole files), `ResetSolution`, build again.
+- `PROJECT_LOAD_ERRORS`: report `data.loadErrorFiles` (`CheckAllObjects`: also `data.unloadedObjects`), fix the XML (ask before restoring whole files), `ResetSolution`, build again.
 - `LIBRARY_UNRESOLVED`: GetGuide('libraries').
 
 ## Tool reference

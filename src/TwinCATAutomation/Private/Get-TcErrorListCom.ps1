@@ -591,7 +591,8 @@ function Get-TcCheckUnverifiedNextStep {
     param([AllowNull()][string]$Reason)
     $r = [string]$Reason
     $stopLog = 'PLC 或 target 在寫 log 時先停掉(PlcLogout、SetSystemState 切到 Config,或關掉寫 log 的程式;target 是實機時先問使用者)'
-    if ($r -match '^list-truncated-by-ide') { return "XAE 自己截斷了 Error List,少了哪些列不知道。$stopLog,再 ResetSolution 重新載入專案(載入錯誤列會重寫),然後重跑 CheckAllObjects。不要只清空 Error List:載入錯誤列也會一起不見。" }
+    if ($r -match '^list-truncated-by-ide') { return "XAE 自己截斷了 Error List,少了哪些列不知道。$stopLog。ResetSolution 清不掉那一列(實測 2026-12-16,4026 VS2022),只重跑 CheckAllObjects 也還是未驗證。重開 IDE、PlcLogout、切 Config 能不能清掉都沒試過。把這個結果回報使用者,不要當成通過;不要只清空 Error List:載入錯誤列也會一起不見。" }
+    if ($r -match '^tree-scan-incomplete') { return '專案樹沒有掃完(原因在 data.treeScan.reason):先用 GetIdeModalDialog 看有沒有對話框擋著,等 IDE 閒下來再重跑 CheckAllObjects;每次都掃不完就回報 data.treeScan。' }
     if ($r -match '^(com-read-failed:(timeout|count-)|com-budget-exceeded|severity-isolation-mismatch|error-level-mismatch)') { return "Error List 沒讀完,或讀的時候還在變。$stopLog,等清單不再增加後重跑 CheckAllObjects。" }
     if ($r -match '^scope-') { return 'Error List 的範圍不是「整個方案」:請使用者在 IDE 的 Error List 選回整個方案(Entire Solution),再重跑 CheckAllObjects。' }
     if ($r -match '^(fewer-errors-than-last-build-summary|errors-zero-unverified)') { return 'Error List 的錯誤列比上一次 build 摘要少:先跑 BuildProject 更新摘要,並請使用者確認 Error List 搜尋框和欄位篩選是空的,再重跑 CheckAllObjects。' }

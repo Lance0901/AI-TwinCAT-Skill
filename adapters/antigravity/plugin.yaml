@@ -1317,7 +1317,7 @@ actions:
         required: false
 
   - name: CheckAllObjects
-    description: "Checks the syntax of EVERY object of the PLC project (ITcPlcIECProject2.CheckAllObjects), also the ones no build compiles; returns the Error List rows like BuildProject. Rows XAE wrote while loading a project file (no compiler code, File = a bare object file) make it PROJECT_LOAD_ERRORS (passed false) even when CheckAllObjects returns True (#275). True while the Error List cannot be read, or XAE cut it short, is NOT a pass: success with passed null, codeVerified null, warningCode CODE_NOT_VERIFIED (#279); only passed true is a pass. Not detected: load error rows hidden by text in the Error List search box or by a column filter, so passed true does not rule them out. Generates no code, never changes BUILD_REQUIRED."
+    description: "Checks the syntax of EVERY object of the PLC project (ITcPlcIECProject2.CheckAllObjects), also the ones no build compiles; returns the Error List rows like BuildProject. Rows XAE wrote while loading a project file (no compiler code, File = a bare object file) make it PROJECT_LOAD_ERRORS (passed false) even when CheckAllObjects returns True (#275). Before it passes, the project tree of this PLC is walked: an object XAE could not load (item type 0, data.unloadedObjects) is PROJECT_LOAD_ERRORS too. True while the Error List cannot be read, XAE cut it short, or the walk did not finish is NOT a pass: success with passed null, codeVerified null, warningCode CODE_NOT_VERIFIED (#279); only passed true is a pass. Generates no code, never changes BUILD_REQUIRED."
     parameters:
       PlcProjectPath:
         type: string

@@ -36,9 +36,25 @@ function Reset-Mock {
     $global:C.Mode = 'true'; $global:C.Dialog = $null; $global:C.Calls = 0; $global:C.ElCalls = [System.Collections.ArrayList]::new()
     $global:C.Rows = @(); $global:C.Warnings = @($warnRow); $global:C.ElFails = $false; $global:C.ElResult = $null
     $global:C.NoMethod = $false; $global:C.PlcList = $null; $global:C.PlcListThrows = $null
+    $global:C.ChildCalls = 0; $global:C.ChildHook = $null; $global:C.Lookups = [System.Collections.ArrayList]::new()
+    # what the walk over the project tree sees: POUs (folder) > FB_Ok > M_One; PlcTask
+    $fb = New-Node 'FB_Ok' 604 @((New-Node 'M_One' 609))
+    Set-Tree @((New-Node 'POUs' 601 @($fb)), (New-Node 'PlcTask' 654))
+}
+# a tree item as the walk reads it: ItemType, ChildCount, Child(i) (1-based); PathName only for what it reports
+function New-Node([string]$Name, $Type, [object[]]$Kids = @()) {
+    $n = [PSCustomObject]@{ Name = $Name; PathName = ''; ItemType = $Type; ChildCount = @($Kids).Count; Kids = @($Kids) }
+    $n | Add-Member ScriptMethod Child { param($i) $global:C.ChildCalls++; if ($null -ne $global:C.ChildHook) { $h = & $global:C.ChildHook $this $i; if ($h -eq 'null') { return $null } }; return , $this.Kids[$i - 1] }
+    $n
+}
+function Set-NodePath($Node, [string]$Path) { $Node.PathName = $Path; foreach ($k in @($Node.Kids)) { Set-NodePath $k "$Path^$($k.Name)" } }
+function Set-Tree([object[]]$Kids) {
+    $global:C.Prj.Kids = @($Kids); $global:C.Prj.ChildCount = @($Kids).Count; $global:C.Prj.ItemType = 600
+    foreach ($k in @($Kids)) { Set-NodePath $k "$PrjPath^$($k.Name)" }
 }
 function New-PrjNode {
-    $n = [PSCustomObject]@{ Name = 'plc Project'; PathName = $PrjPath; ItemType = 600 }
+    $n = New-Node 'plc Project' 600
+    $n.PathName = $PrjPath
     $n | Add-Member ScriptMethod CheckAllObjects {
         $global:C.Calls++
         switch ($global:C.Mode) {
@@ -54,6 +70,7 @@ $global:C.PrjNoMethod = [PSCustomObject]@{ Name = 'plc Project'; PathName = $Prj
 $sm = New-Object PSObject
 $sm | Add-Member ScriptMethod LookupTreeItem {
     param($p)
+    $null = $global:C.Lookups.Add([string]$p)
     if ($p -ne 'TIPC^plc^plc Project') { throw [System.Runtime.InteropServices.COMException]::new("Item '$p' not found", [int]0x98510001) }
     if ($global:C.NoMethod) { return , $global:C.PrjNoMethod }
     Write-Output -NoEnumerate $global:C.Prj
@@ -281,16 +298,82 @@ try {
     Check 'next step per reason: names CheckAllObjects, never TimeoutSec / IncludeWarnings / Source / GetBuildErrors' (@($texts).Count -eq 15 -and $bad.Count -eq 0) (J $bad)
     $bad = @($texts | Where-Object { $_.why -match 'timeout|count-|budget|mismatch|truncated' -and ($_.text -notmatch 'log' -or $_.text -notmatch 'PlcLogout') })
     Check 'next step when the list was still changing / too long / cut: stop the log first' ($bad.Count -eq 0) (J $bad)
+    # measured 2026-12-16: the cut row is still there after Reset-TcSolution and the next check is not verified again
+    $cut = [string]@($texts | Where-Object { $_.why -eq 'list-truncated-by-ide' })[0].text
+    Check 'next step of a cut list: ResetSolution was measured NOT to clear the row; it is no advice, the untried ways are marked as untried' ($cut -match 'ResetSolution 清不掉' -and $cut -match '沒試過' -and $cut -notmatch '再 ResetSolution') $cut
     Reset-Mock; Set-Com ($late + @{ errors = @() })
     $r = Test-TcPlcProject -WarningAction SilentlyContinue
     Check 'the warning of a timed out read: stop the log, run CheckAllObjects again, no TimeoutSec / GetBuildErrors' ($r.data.warning -match 'log' -and $r.data.warning -match 'CheckAllObjects' -and $r.data.warning -notmatch 'TimeoutSec|IncludeWarnings|GetBuildErrors') $r.data.warning
 
-    # limit that stays (refs #279): an Error List search text hides every row from COM (measured 2026-11-24: 0/0/0) -> still passed = true. Change this with the fix.
+    # ===== refs #279: before passed = true the project tree of this PLC is walked. A broken object has ItemType 0 there (measured 2026-12-16, 4026
+    # VS2022: 5 kinds of damage, two of them - no <Declaration> element, no </Declaration> end tag - with True and no Error List row at all)
+    $broken = { New-Node 'FB_Broken' 0 @((New-Node 'P_Value' 611)) }
     Reset-Mock; Set-Com @{}
     $r = Test-TcPlcProject
-    Check 'known limit, refs #279: 0/0/0 (what a search text looks like through COM) is passed true' ($r.success -and $r.data.passed -eq $true) (J $r.data)
+    Check 'tree: True, 0/0/0 and every object loaded -> passed true, data.treeScan says how many nodes and how long' ($r.success -and $r.data.passed -eq $true -and $r.data.codeVerified -eq $true -and $r.data.treeScan.complete -eq $true -and $r.data.treeScan.nodes -eq 5 -and $null -ne $r.data.treeScan.sec -and @($r.data.unloadedObjects).Count -eq 0) (J $r.data)
+    Reset-Mock; Set-Com @{}; Set-Tree @((New-Node 'POUs' 601 @((New-Node 'FB_Ok' 604), (& $broken))))
+    $r = Test-TcPlcProject
+    Check 'tree: True, 0/0/0 (a file XAE wrote no row for, or a row hidden by a search text) and ItemType 0 -> PROJECT_LOAD_ERRORS, passed false' ((-not $r.success) -and $r.error.code -eq 'PROJECT_LOAD_ERRORS' -and $r.data.passed -eq $false -and $r.data.codeVerified -eq $false -and $r.data.checkReturned -eq $true) (J $r)
+    Check 'tree: the path of the object is in data.unloadedObjects and in the message, data.errors counts it' ((@($r.data.unloadedObjects) -join ',') -eq "$PrjPath^POUs^FB_Broken" -and $r.error.message.Contains("$PrjPath^POUs^FB_Broken") -and $r.data.errors -eq 1 -and $r.data.treeScan.complete -eq $true) (J $r)
+    Reset-Mock; Set-Com @{ errors = @((ComRow "'TwinCAT Measurement' (Scope): Error creating Archive")) }; Set-Tree @((& $broken))
+    $r = Test-TcPlcProject
+    Check 'tree: a leftover Error List row stays in staleErrorItems next to the broken object' ($r.error.code -eq 'PROJECT_LOAD_ERRORS' -and @($r.data.staleErrorItems).Count -eq 1 -and @($r.data.errorItems).Count -eq 0) (J $r.data)
+
+    # the walk is paid for only when everything else says pass
+    Reset-Mock; $global:C.Mode = 'false'; Set-Com @{ errors = @((ComRow "Identifier 'x' not defined" 'C:\p\MAIN.TcPOU (Impl)' 4)) }
+    $rFalse = Test-TcPlcProject; $n1 = $global:C.ChildCalls
+    Reset-Mock; Set-Com @{ errors = @($loadRow) }
+    $rLoad = Test-TcPlcProject; $n2 = $global:C.ChildCalls
+    Reset-Mock; Set-Com ($late + @{ errors = @() })
+    $rOpen = Test-TcPlcProject -WarningAction SilentlyContinue; $n3 = $global:C.ChildCalls
+    Check 'tree: not walked when the result is already failed (False / load row) or not verified' ($n1 + $n2 + $n3 -eq 0 -and $rFalse.error.code -eq 'CHECK_FAILED' -and $rLoad.error.code -eq 'PROJECT_LOAD_ERRORS' -and $null -eq $rOpen.data.passed -and $null -eq $rOpen.data.PSObject.Properties['treeScan']) "$n1 $n2 $n3"
+    Reset-Mock; Set-Com @{}; $global:C.PlcList = @([PSCustomObject]@{ name = 'plc'; nodePath = 'TIPC^plc'; projectPath = $PrjPath; adsPort = 851 }, [PSCustomObject]@{ name = 'plc2'; nodePath = 'TIPC^plc2'; projectPath = 'TIPC^plc2^plc2 Project'; adsPort = 852 })
+    $r = Test-TcPlcProject
+    Check 'tree: only the PLC of this check is walked' ($r.data.passed -eq $true -and $global:C.ChildCalls -gt 0 -and @($global:C.Lookups | Where-Object { $_ -match 'plc2' -or $_ -eq 'TIPC' }).Count -eq 0) ($global:C.Lookups -join ',')
+
+    # a walk that did not see everything proves nothing: not verified, and the warning says that it is the walk
+    function Check-NoScan([string]$Name, [string]$Reason) {
+        $r = Test-TcPlcProject -WarningAction SilentlyContinue
+        Check "tree: $Name -> passed null, CODE_NOT_VERIFIED, the warning names the tree walk" ($r.success -and $null -ne $r.data.PSObject.Properties['passed'] -and $null -eq $r.data.passed -and $null -eq $r.data.codeVerified -and @($r.data.warningCodes) -contains 'CODE_NOT_VERIFIED' -and $r.data.treeScan.complete -eq $false -and $r.data.treeScan.reason -match $Reason -and $r.data.warning -match 'project tree' -and $r.data.warning -match 'CheckAllObjects' -and $r.data.warning -notmatch 'could not be read') (J $r.data)
+    }
+    Reset-Mock; Set-Com @{}; $global:C.ChildHook = { Start-Sleep -Milliseconds 80 }
+    & $mod { $script:SavedScanSec = $script:TcTreeScanMaxSec; $script:TcTreeScanMaxSec = 0.1 }
+    Check-NoScan 'time limit reached' '^timeout'
+    & $mod { $script:TcTreeScanMaxSec = 1 }
+    Reset-Mock; Set-Com @{}; $global:C.ChildHook = { param($n, $i) if ($n.Name -eq 'plc Project' -and $i -eq 2) { Start-Sleep -Milliseconds 1100 } }
+    Set-Tree @((& $broken), (New-Node 'A' 601), (New-Node 'B' 601))
+    $r = Test-TcPlcProject
+    Check 'tree: a broken object seen before the time limit decides -> PROJECT_LOAD_ERRORS, treeScan.complete false' ($r.error.code -eq 'PROJECT_LOAD_ERRORS' -and $r.data.passed -eq $false -and $r.data.treeScan.complete -eq $false -and $r.error.message -match 'not walked to the end') (J $r)
+    & $mod { $script:TcTreeScanMaxSec = $script:SavedScanSec }
+    Reset-Mock; Set-Com @{}; $global:C.Prj.Kids[0].Kids[0].ItemType = $null
+    Check-NoScan 'an ItemType that cannot be read (null is not 0)' '^node-unreadable'
+    Reset-Mock; Set-Com @{}; $g = New-Node 'FB_Getter' 604; $g.PSObject.Properties.Remove('ItemType'); $g | Add-Member ScriptProperty ItemType { throw 'E_FAIL (mock)' }; Set-Tree @($g)
+    Check-NoScan 'an ItemType getter that throws (PowerShell reads it as null)' '^node-unreadable'
+    Reset-Mock; Set-Com @{}; $global:C.Prj.Kids[0].ChildCount = $null
+    Check-NoScan 'a ChildCount that cannot be read' '^node-unreadable'
+    Reset-Mock; Set-Com @{}; $global:C.ChildHook = { param($n, $i) if ($n.Name -eq 'FB_Ok') { throw 'E_FAIL (mock)' } }
+    Check-NoScan 'a Child(i) that throws' '^node-unreadable'
+    Reset-Mock; Set-Com @{}; $global:C.ChildHook = { param($n, $i) if ($n.Name -eq 'FB_Ok') { 'null' } }
+    Check-NoScan 'a Child(i) that is null' '^node-unreadable'
+    Reset-Mock; Set-Com @{}; Set-Tree @()
+    Check-NoScan 'a PLC project without any child (the tree was not there)' '^no-children'
+    Reset-Mock; Set-Com @{}; & $mod { $script:SavedDepth = $script:TcTreeScanMaxDepth; $script:TcTreeScanMaxDepth = 2 }
+    Check-NoScan 'deeper than the depth limit' '^depth-limit'
+    & $mod { $script:TcTreeScanMaxDepth = $script:SavedDepth; $script:TcComRetryDelayMs = 0 }
+    Reset-Mock; Set-Com @{}; $global:C.ChildHook = { throw [System.Runtime.InteropServices.COMException]::new('call rejected (0x80010001 (RPC_E_CALL_REJECTED))', [int]0x80010001) }
+    Check-NoScan 'the IDE stays busy' 'IDE_BUSY'
+    Reset-Mock; Set-Com @{}; $global:C.BusyLeft = 2; $global:C.ChildHook = { param($n, $i) if ($n.Name -eq 'FB_Ok' -and $global:C.BusyLeft -gt 0) { $global:C.BusyLeft--; throw [System.Runtime.InteropServices.COMException]::new('call rejected (0x80010001 (RPC_E_CALL_REJECTED))', [int]0x80010001) } }
+    $r = Test-TcPlcProject
+    Check 'tree: busy twice, then answers -> goes on where it was (every node counted once), passed true' ($r.data.passed -eq $true -and $r.data.treeScan.nodes -eq 5 -and $global:C.BusyLeft -eq 0) (J $r.data.treeScan)
+    Reset-Mock; Set-Com @{}; $global:C.ChildHook = { throw 'IDE_CRASHED: the IDE process is gone (mock)' }
+    $r = Test-TcPlcProject
+    Check 'tree: IDE_CRASHED during the walk -> failed with that code, passed null' ((-not $r.success) -and $r.error.code -eq 'IDE_CRASHED' -and $null -eq $r.data.passed) (J $r)
+    $lim = & $mod { $script:TcTreeScanMaxSec }
+    $mcpMs = [int](@((Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\mcp-server\tools.json') -Raw -Encoding UTF8 | ConvertFrom-Json).tools | Where-Object { $_.name -eq 'CheckAllObjects' })[0].timeoutMs)
+    Check 'tree: the limit is above the slowest measured walk (64.6 s) and fits into the MCP timeout twice with the Check and the Error List read' ($lim -ge 100 -and ($lim + 25 + 30) * 1000 * 2 -le $mcpMs) "limit $lim s, MCP $mcpMs ms"
+
     $desc = [string]@((Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\mcp-server\tools.json') -Raw -Encoding UTF8 | ConvertFrom-Json).tools | Where-Object { $_.name -eq 'CheckAllObjects' })[0].description
-    Check 'known limit, refs #279: the tool description names it (search box / column filter)' ($desc -match 'search' -and $desc -match 'filter') $desc
+    Check 'refs #279: the tool description names the tree walk and no longer says that a search text goes undetected' ($desc -match 'project tree' -and $desc -notmatch 'Not detected') $desc
     & $mod { $script:TcDte = $null; $script:TcIdeProcessId = $null }
 
     # ===== BUILD_REQUIRED is never changed

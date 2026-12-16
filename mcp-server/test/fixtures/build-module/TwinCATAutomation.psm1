@@ -80,6 +80,7 @@ if ([string]::IsNullOrWhiteSpace($script:FixtureScenario)) { $script:FixtureScen
 $script:FixtureRows = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\build-error-list.json') | ConvertFrom-Json
 $script:FixtureScenarios = @{
     'clean'                 = @{ Lbi = 0; Sets = @() }
+    'unloaded-object'       = @{ Lbi = 0; Sets = @(); UnloadedObject = $true }
     'library-only'          = @{ Lbi = 0; Sets = @('library') }
     'c0046'                 = @{ Lbi = 1; Sets = @('library', 'code') }
     'no-lbi'                = @{ Lbi = 'unreadable'; Sets = @('library', 'code') }
@@ -127,7 +128,14 @@ $script:FixtureMain = [PSCustomObject]@{
     Language = 1; DeclarationText = "PROGRAM MAIN`nVAR`n    n : INT;`nEND_VAR"; ImplementationText = ''
 }
 # CheckAllObjects (#279): the real Test-TcPlcProject on a project node whose CheckAllObjects() returns True
+# and whose tree has one object (MAIN); scenario 'unloaded-object': a second one XAE could not load (ItemType 0)
 $script:FixturePlcProject = [PSCustomObject]@{ PathName = 'TIPC^plc^plc Project'; Name = 'plc Project'; ItemType = 600 }
+$script:FixturePlcProject | Add-Member -MemberType ScriptProperty -Name ChildCount -Value { if ((Get-FixtureScenario).UnloadedObject) { 2 } else { 1 } }
+$script:FixturePlcProject | Add-Member -MemberType ScriptMethod -Name Child -Value {
+    param($i)
+    if ($i -eq 2) { return [PSCustomObject]@{ PathName = 'TIPC^plc^plc Project^FB_Broken'; Name = 'FB_Broken'; ItemType = 0; ChildCount = 0 } }
+    [PSCustomObject]@{ PathName = 'TIPC^plc^plc Project^MAIN'; Name = 'MAIN'; ItemType = 602; ChildCount = 0 }
+}
 $script:FixturePlcProject | Add-Member -MemberType ScriptMethod -Name CheckAllObjects -Value { $true }
 function Get-TcSysManager {
     $sm = [PSCustomObject]@{ Mock = $true }

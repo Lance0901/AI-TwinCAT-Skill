@@ -310,6 +310,18 @@ describe('BuildProject through the real bridge (mock IDE)', { skip: !isWin && 'W
     assert.equal(ok.success, true, JSON.stringify(ok));
     assert.equal(ok.data.passed, true);
     assert.equal(ok.data.codeVerified, true);
+    assert.equal(ok.data.treeScan.complete, true);
+    assert.equal(ok.data.treeScan.nodes, 2);
+    assert.deepEqual(ok.data.unloadedObjects, []);
+  });
+
+  test('CheckAllObjects (#279): True, clean Error List, but an object with item type 0 in the project tree is PROJECT_LOAD_ERRORS', async () => {
+    await build('unloaded-object');
+    const { body } = await callShared('CheckAllObjects', { PlcProjectPath: 'plc' });
+    assert.equal(body.success, false, JSON.stringify(body));
+    assert.equal(body.error.code, 'PROJECT_LOAD_ERRORS');
+    assert.equal(body.data.passed, false);
+    assert.deepEqual(body.data.unloadedObjects, ['TIPC^plc^plc Project^FB_Broken']);
   });
 
   test('code row with a file but no line (unknown UI language): success with CODE_NOT_VERIFIED, codeVerified false', async () => {
