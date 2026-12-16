@@ -617,7 +617,7 @@
     },
     {
       "name": "CheckAllObjects",
-      "description": "Checks the syntax of EVERY object of the PLC project (ITcPlcIECProject2.CheckAllObjects), also the ones no build compiles; returns the Error List rows like BuildProject. Rows XAE wrote while loading a project file (no compiler code, File = a bare object file) make it PROJECT_LOAD_ERRORS (passed false) even when CheckAllObjects returns True (#275). Generates no code, never changes BUILD_REQUIRED.",
+      "description": "Checks the syntax of EVERY object of the PLC project (ITcPlcIECProject2.CheckAllObjects), also the ones no build compiles; returns the Error List rows like BuildProject. Rows XAE wrote while loading a project file (no compiler code, File = a bare object file) make it PROJECT_LOAD_ERRORS (passed false) even when CheckAllObjects returns True (#275). True while the Error List cannot be read is NOT a pass: success with passed null, codeVerified null, warningCode CODE_NOT_VERIFIED (#279). Generates no code, never changes BUILD_REQUIRED.",
       "parameters": {
         "PlcProjectPath": { "type": "string", "description": "PLC name or tree path ('TIPC^<Plc>^<Plc> Project') when the solution has more than one PLC project (otherwise PLC_PROJECT_AMBIGUOUS).", "required": false }
       }

@@ -34,7 +34,7 @@ $warnRow = [PSCustomObject]@{ severity = 'Warning'; code = 'C0373'; description 
 
 function Reset-Mock {
     $global:C.Mode = 'true'; $global:C.Dialog = $null; $global:C.Calls = 0; $global:C.ElCalls = [System.Collections.ArrayList]::new()
-    $global:C.Rows = @(); $global:C.Warnings = @($warnRow); $global:C.ElFails = $false
+    $global:C.Rows = @(); $global:C.Warnings = @($warnRow); $global:C.ElFails = $false; $global:C.ElResult = $null
     $global:C.NoMethod = $false; $global:C.PlcList = $null
 }
 function New-PrjNode {
@@ -70,6 +70,7 @@ $global:C.Sm = $sm
     function script:Get-TcBuildErrors {
         [CmdletBinding()] param([int]$TimeoutSec = 30, [switch]$IncludeWarnings, [switch]$IncludeMessages, [switch]$ExpectErrors, [switch]$ZeroErrorsKnown, [string]$BuildPaneText, [switch]$RequireBuildSummary, [ValidateSet("Auto", "UIA")][string]$Source)
         $null = $global:C.ElCalls.Add("$TimeoutSec|$IncludeWarnings")
+        if ($null -ne $global:C.ElResult) { return (& $global:C.ElResult) }
         if ($global:C.ElFails) { return [PSCustomObject]@{ success = $false; error = [PSCustomObject]@{ code = 'ERRORLIST_UNAVAILABLE'; message = 'Error List window not found (mock)' } } }
         # fresh objects each read (Get-TcErrorListSummary adds 'category' to them)
         $errs = @($global:C.Rows | ForEach-Object { & $_ })
@@ -173,13 +174,37 @@ try {
     $s = & $mod { Get-TcErrorListSummary -FallbackErrorCount 3 -FallbackWarningCount 2 }
     Check 'summary: unreadable Error List -> fallback counts, errorListError, libraryErrorCount null' ($s.errorListError -eq 'ERRORLIST_UNAVAILABLE' -and $s.errorCount -eq 3 -and $s.warningCount -eq 2 -and $null -eq $s.libraryErrorCount -and @($s.errorItems).Count -eq 0) (J $s)
 
-    # ===== Error List not readable: the return value still decides
+    # ===== #279: Error List not readable. True proves nothing then (a broken, unreferenced object only shows as a load row):
+    # not verified, with the fields Build-TcProject uses (codeVerified null, CODE_NOT_VERIFIED), never passed true
     Reset-Mock; $global:C.ElFails = $true
-    $r = Test-TcPlcProject
-    Check 'True + Error List unreadable -> success with errorListError + warning' ($r.success -and $r.data.errorListError -eq 'ERRORLIST_UNAVAILABLE' -and @($r.data.warningTexts).Count -eq 1) (J $r.data)
+    $r = Test-TcPlcProject -WarningAction SilentlyContinue
+    Check '#279 unreadable + True -> passed null, checkReturned true, codeVerified null, success true like Build-TcProject' ($r.success -and $null -ne $r.data.PSObject.Properties['passed'] -and $null -eq $r.data.passed -and $r.data.checkReturned -eq $true -and $null -ne $r.data.PSObject.Properties['codeVerified'] -and $null -eq $r.data.codeVerified) (J $r.data)
+    Check '#279 unreadable + True -> warningCodes = CODE_NOT_VERIFIED, errorListError, the warning names the reason' ((@($r.data.warningCodes) -join ',') -eq 'CODE_NOT_VERIFIED' -and $r.data.warningCode -eq 'CODE_NOT_VERIFIED' -and $r.data.errorListError -eq 'ERRORLIST_UNAVAILABLE' -and $r.data.warning -match 'ERRORLIST_UNAVAILABLE' -and $r.data.warning -match 'not verified') (J $r.data)
+    Check '#279 unreadable + True -> errors / warnings are unknown (null), never 0' ($null -ne $r.data.PSObject.Properties['errors'] -and $null -eq $r.data.errors -and $null -eq $r.data.warnings) (J $r.data)
+    $json = ($r | ConvertTo-Json -Depth 6 -Compress)
+    Check '#279 the JSON a client gets has passed:null and codeVerified:null (not missing, not true)' ($json -match '"passed":null' -and $json -match '"codeVerified":null') $json
     Reset-Mock; $global:C.Mode = 'false'; $global:C.ElFails = $true
     $r = Test-TcPlcProject
-    Check 'False + Error List unreadable -> CHECK_FAILED, message says so' ($r.error.code -eq 'CHECK_FAILED' -and $r.error.message -match 'could not be read' -and $null -eq $r.data.errors) (J $r)
+    Check '#279 unreadable + False -> still CHECK_FAILED with passed false (not "not verified"), message says so' ((-not $r.success) -and $r.error.code -eq 'CHECK_FAILED' -and $r.data.passed -eq $false -and $r.data.codeVerified -eq $false -and $r.error.message -match 'could not be read' -and $null -eq $r.data.errors -and $null -eq $r.data.PSObject.Properties['warningCodes']) (J $r)
+    Reset-Mock
+    $r = Test-TcPlcProject
+    Check '#279 readable + True -> passed true, codeVerified true, no warningCodes' ($r.success -and $r.data.passed -eq $true -and $r.data.codeVerified -eq $true -and $null -eq $r.data.PSObject.Properties['warningCodes']) (J $r.data)
+    Reset-Mock; $global:C.Rows = @($rowLoad)
+    $r = Test-TcPlcProject
+    Check '#279 readable + True + load row -> PROJECT_LOAD_ERRORS, passed false, codeVerified false' ($r.error.code -eq 'PROJECT_LOAD_ERRORS' -and $r.data.passed -eq $false -and $r.data.codeVerified -eq $false) (J $r)
+    # read through COM but not proven whole / given up: the reason and the read timing reach the caller
+    Reset-Mock
+    $global:C.ElResult = { [PSCustomObject]@{ success = $false; error = [PSCustomObject]@{ code = 'ERRORLIST_UNVERIFIED'; message = 'not the whole list (mock)' }; data = [PSCustomObject]@{ source = 'ErrorList(COM)'; comReason = 'scope-not-entire: filtered'; comRead = [PSCustomObject]@{ reason = ''; stage = 'done'; readMs = 4100 } } } }
+    $r = Test-TcPlcProject -WarningAction SilentlyContinue
+    Check '#279 ERRORLIST_UNVERIFIED + True -> passed null, the reason and the read timing are in data' ($r.success -and $null -eq $r.data.passed -and $r.data.errorListError -eq 'ERRORLIST_UNVERIFIED' -and $r.data.errorListFallbackReason -match 'scope-not-entire' -and $r.data.errorListComRead.readMs -eq 4100 -and $r.data.warning -match 'scope-not-entire') (J $r.data)
+    # error rows read only in part: no load row among them proves nothing; a load row among them is a failure
+    $global:C.ElResult = { [PSCustomObject]@{ success = $false; error = [PSCustomObject]@{ code = 'ERRORLIST_INCOMPLETE'; message = 'partial (mock)' }; data = [PSCustomObject]@{ counts = [PSCustomObject]@{ errors = 3; warnings = 0; messages = 0 }; errors = @($global:C.Rows | ForEach-Object { & $_ }); warnings = @(); incomplete = $true; missingRows = @([PSCustomObject]@{ severity = 'errors'; expected = 3; read = 1 }) } } }
+    $global:C.Rows = @($rowStale)
+    $r = Test-TcPlcProject -WarningAction SilentlyContinue
+    Check '#279 error rows incomplete + True -> passed null, ERRORLIST_INCOMPLETE' ($r.success -and $null -eq $r.data.passed -and $r.data.errorListError -eq 'ERRORLIST_INCOMPLETE' -and @($r.data.warningCodes) -contains 'CODE_NOT_VERIFIED') (J $r.data)
+    $global:C.Rows = @($rowLoad)
+    $r = Test-TcPlcProject
+    Check '#279 error rows incomplete + True + a load row among them -> PROJECT_LOAD_ERRORS stays a failure' ($r.error.code -eq 'PROJECT_LOAD_ERRORS' -and $r.data.passed -eq $false) (J $r)
 
     # ===== BUILD_REQUIRED is never changed
     Reset-Mock; Reset-BuildRequired

@@ -295,6 +295,23 @@ describe('BuildProject through the real bridge (mock IDE)', { skip: !isWin && 'W
     assert.match(body.data.warning, /Error List could not be read \(ERRORLIST_UNAVAILABLE\)/);
   });
 
+  test('CheckAllObjects (#279): True + Error List unreadable is passed null + CODE_NOT_VERIFIED, readable is passed true', async () => {
+    await build('errorlist-unavailable');
+    const { res, body } = await callShared('CheckAllObjects', { PlcProjectPath: 'plc' });
+    assert.notEqual(res.isError, true, JSON.stringify(body));
+    assert.equal(body.success, true);
+    assert.equal(body.data.passed, null, JSON.stringify(body.data));
+    assert.equal(body.data.codeVerified, null);
+    assert.equal(body.data.checkReturned, true);
+    assert.deepEqual(body.data.warningCodes, ['CODE_NOT_VERIFIED']);
+    assert.match(body.data.warning, /not a pass/);
+    await build('clean');
+    const ok = (await callShared('CheckAllObjects', { PlcProjectPath: 'plc' })).body;
+    assert.equal(ok.success, true, JSON.stringify(ok));
+    assert.equal(ok.data.passed, true);
+    assert.equal(ok.data.codeVerified, true);
+  });
+
   test('code row with a file but no line (unknown UI language): success with CODE_NOT_VERIFIED, codeVerified false', async () => {
     const { body } = await build('unlocated-code');
     assert.equal(body.success, true);
