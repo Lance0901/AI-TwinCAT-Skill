@@ -782,6 +782,62 @@ function New-TcTreeItemErrorResult {
     New-TcResult @p
 }
 
+function Test-TcTreeItemDeleteRefused {
+    <#
+    .SYNOPSIS
+        $true when XAE itself refused ITcSmTreeItem.DeleteChild, so the item is still there (#327 review).
+    .DESCRIPTION
+        Refused = HRESULT E_NOTIMPL 0x80004001 (the parent does not support it) or E_ACCESSDENIED 0x80070005 (the
+        file cannot be edited), the two error codes TE1000 v1.7.0 5.2.1.3 (p.58) lists, or the XAE text "you are
+        currently logged in" ($script:TcPlcLoggedInPattern; measured for CreateChild, [inference] for DeleteChild).
+        Everything else leaves the outcome open: a broken RPC call, E_FAIL, and every error Invoke-TcComRetry
+        throws itself (IDE_*, CALL_DEADLINE_EXCEEDED), whatever original error or tree path it quotes.
+    .PARAMETER ErrorRecord
+        The caught ErrorRecord.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord)
+    if ($ErrorRecord.Exception.Message -cmatch $script:TcModuleErrorPattern) { return $false }
+    if (@([int]0x80004001, [int]0x80070005) -contains (Get-TcExceptionHResult -InputObject $ErrorRecord)) { return $true }
+    return ($ErrorRecord.Exception.Message -match $script:TcPlcLoggedInPattern)
+}
+
+function New-TcTreeItemDeleteUnconfirmedResult {
+    <#
+    .SYNOPSIS
+        Failed result of Remove-TcTreeItem when DeleteChild was called and nobody knows whether the item is gone.
+    .DESCRIPTION
+        #327 review: data.verified = false, data.verificationSkipped = true, and below TIPC BUILD_REQUIRED. The code
+        is the one of New-TcTreeItemErrorResult (IDE_BUSY, IDE_CRASHED, ...). Its hint and, for a dialog, its
+        message ("not attempted", "rerun") are for a call that was not made, so both are replaced;
+        CALL_DEADLINE_EXCEEDED keeps its own hint, which covers writeCalled.
+    .PARAMETER ErrorRecord
+        The caught ErrorRecord of DeleteChild or of the readback.
+    .PARAMETER DefaultCode
+        Code when nothing more specific matches.
+    .PARAMETER Data
+        Data object of the call.
+    .PARAMETER Path
+        Full tree path of the item.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord,
+        [Parameter(Mandatory)][string]$DefaultCode,
+        [Parameter(Mandatory)][object]$Data,
+        [Parameter(Mandatory)][string]$Path
+    )
+    $Data | Add-Member -NotePropertyName verified -NotePropertyValue $false -Force
+    $Data | Add-Member -NotePropertyName verificationSkipped -NotePropertyValue $true -Force
+    $res = New-TcTreeItemErrorResult -ErrorRecord $ErrorRecord -DefaultCode $DefaultCode -Data $Data -Operation "DeleteChild '$Path'"
+    $cause = [string](ConvertTo-TcMaskedXml -Xml $ErrorRecord.Exception.Message)
+    $hint = if ($res.error.code -eq 'CALL_DEADLINE_EXCEEDED') { $res.error.hint } else { ([string]$script:TcHintFragments['TREEITEM_DELETE_UNCONFIRMED']).Replace('<path>', $Path) }
+    $res = New-TcResult -Success $false -ErrorCode $res.error.code -Data $res.data -Hint $hint `
+        -ErrorMessage "DeleteChild '$Path' was called, but the deletion is not verified (backups: data.backupPath, data.exportPath): $cause"
+    if (Test-TcTreePathIsPlc -Path $Path) { $res = Register-TcCodeChange -Result $res -Change "Remove-TcTreeItem $Path [not verified]" }
+    return $res
+}
+
 function Get-TcTreeItemXmlText {
     <#
     .SYNOPSIS

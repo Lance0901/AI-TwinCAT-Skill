@@ -28,8 +28,11 @@ function Remove-TcTreeItem {
         left no time for it (reason no-budget), data.modalScan; never read as "no dialog", no dialog is
         answered. Refused at the backup gate: neither ExportChild nor DeleteChild is called; refused at the
         DeleteChild gate: the backup files already written stay (data.exportPath), DeleteChild is not
-        called. Then DeleteChild, then LookupTreeItem must no longer find the path:
-        data.verified=true, else TREEITEM_VERIFY_FAILED. XAE refusing the call -> TREEITEM_DELETE_FAILED.
+        called. Then DeleteChild, then LookupTreeItem must no longer find the path and still find its parent:
+        data.verified=true, else TREEITEM_VERIFY_FAILED. XAE refusing the call (E_NOTIMPL, E_ACCESSDENIED)
+        -> TREEITEM_DELETE_FAILED, the item is still there. Any other error of DeleteChild or of the readback
+        (IDE_BUSY, IDE_CRASHED, a broken RPC call, CALL_DEADLINE_EXCEEDED): the outcome is unknown,
+        data.verified=false, data.verificationSkipped=true; look the item up before a rerun (#327).
         Below TIPC: BUILD_REQUIRED code-changed. data.writeCalled = true once DeleteChild is called.
     .PARAMETER Path
         Full tree path of the item to delete, e.g. "TIRT^Task 2". No wildcards.
@@ -202,34 +205,27 @@ function Remove-TcTreeItem {
             Invoke-TcComRetry -OperationName "DeleteChild $Path" -ScriptBlock { $parent.DeleteChild($nodeName) } | Out-Null
         }
         catch {
-            # #327: called, rejected as busy, the deadline passed before the retry: same fields as a readback
-            # that the deadline skipped (the hint and docs read writeCalled / verified / verificationSkipped)
-            if ($_.Exception.Message -match '^CALL_DEADLINE_EXCEEDED:') {
-                $data | Add-Member -NotePropertyName verified -NotePropertyValue $false -Force
-                $data | Add-Member -NotePropertyName verificationSkipped -NotePropertyValue $true -Force
+            # #327: only an explicit refusal by XAE means "still there"; a broken RPC call, IDE_* or the deadline
+            # leaves the outcome open
+            if (Test-TcTreeItemDeleteRefused -ErrorRecord $_) {
+                return New-TcTreeItemErrorResult -ErrorRecord $_ -DefaultCode 'TREEITEM_DELETE_FAILED' -Data $data -Operation "DeleteChild '$Path'"
             }
-            $res = New-TcTreeItemErrorResult -ErrorRecord $_ -DefaultCode 'TREEITEM_DELETE_FAILED' -Data $data -Operation "DeleteChild '$Path'"
-            if ($isPlc -and $_.Exception.Message -match '^(IDE_|CALL_DEADLINE_EXCEEDED:)') { $res = Register-TcCodeChange -Result $res -Change "Remove-TcTreeItem $Path [failed]" }
-            return $res
+            return New-TcTreeItemDeleteUnconfirmedResult -ErrorRecord $_ -DefaultCode 'TREEITEM_DELETE_FAILED' -Data $data -Path $Path
         }
 
         $stage = 'verify'
-        # #321 review r2 (M1): no readback after the call deadline - DeleteChild was sent, the result is reported
-        # as not verified (backups in data), never as verified
-        $still = $null
-        $readbackSkipped = Test-TcComCallDeadlinePassed
-        if (-not $readbackSkipped) {
-            try { $still = Find-TcTreeItemNoThrow -SysManager $sm -Path $Path }
-            catch { if ([string]$_.Exception.Message -match '^CALL_DEADLINE_EXCEEDED:') { $readbackSkipped = $true } else { throw } }
+        # DeleteChild was sent: any exception of the readback (IDE_*, a broken RPC call, the call deadline that
+        # Invoke-TcComRetry checks before each call, #321 review r2 M1) is "not verified", never "verified".
+        # "Not found" only proves the deletion while the parent, resolved before DeleteChild, is still found:
+        # an XAE that answers every path with "not found" or $null proves nothing (#327 review).
+        try {
+            $still = Find-TcTreeItemNoThrow -SysManager $sm -Path $Path
+            if ($null -eq $still -and $null -eq (Find-TcTreeItemNoThrow -SysManager $sm -Path $parentPath)) {
+                throw "LookupTreeItem finds neither '$Path' nor its parent '$parentPath'"
+            }
         }
-        if ($readbackSkipped) {
-            $data | Add-Member -NotePropertyName verified -NotePropertyValue $false -Force
-            $data | Add-Member -NotePropertyName verificationSkipped -NotePropertyValue $true -Force
-            $res = New-TcResult -Success $false -ErrorCode 'CALL_DEADLINE_EXCEEDED' -Data $data `
-                -ErrorMessage "CALL_DEADLINE_EXCEEDED: DeleteChild '$Path' was sent, but the call deadline passed before the readback: the deletion is not verified (backups: data.backupPath, data.exportPath)." `
-                -Hint (Get-TcErrorHint -Code 'CALL_DEADLINE_EXCEEDED')
-            if ($isPlc) { $res = Register-TcCodeChange -Result $res -Change "Remove-TcTreeItem $Path [not verified]" }
-            return $res
+        catch {
+            return New-TcTreeItemDeleteUnconfirmedResult -ErrorRecord $_ -DefaultCode 'TREEITEM_VERIFY_FAILED' -Data $data -Path $Path
         }
         if ($null -ne $still) {
             $data | Add-Member -NotePropertyName verified -NotePropertyValue $false

@@ -141,6 +141,8 @@ $script:TcHintFragments = @{
     # #327: strict scan, reason = error; _NO_PID is added when the IDE process id is unknown
     'MODAL_SCAN_INCOMPLETE_TREEITEM_ERROR' = 'reason = error 時不適用上面的重掃判斷:<cmd> 的掃描是 strict,IDE 有任何視窗讀不到就不做;Get-TcIdeModalDialog 不是 strict,它回沒有 dialog 也不能解除這個錯誤，調高 ModalScanTimeoutSec 也沒有用。只重跑 <cmd> 一次;data.modalScan.message 仍然相同就停下，把 message 回報使用者，不要再重試。'
     'MODAL_SCAN_INCOMPLETE_TREEITEM_NO_PID' = '這次是 IDE 的 pid 不明(data.modalScan.ideProcessId = 0):重跑前先重新 Connect-TcIde。'
+    # #327 review: Remove-TcTreeItem, DeleteChild was called and its outcome is unknown; <path> is replaced by the caller
+    'TREEITEM_DELETE_UNCONFIRMED' = 'DeleteChild 已經送出，結果未確認(data.verified = false、data.verificationSkipped = true):節點可能已刪除，也可能還在。不要直接重跑，已刪除時只會得到 TREEITEM_NOT_FOUND。先讓 IDE 可以回應:Get-TcIdeModalDialog 看有沒有 dialog;IDE 已經不在就 Connect-TcIde -SolutionPath <sln>。再用 Get-TcTreeItem -Path ''<path>'' 查節點:找不到而父節點查得到，就是已刪除;還在才用同樣參數重跑。備份在 data.backupPath / data.exportPath。見 docs/troubleshooting.md「TREEITEM_DELETE_FAILED」'
     # #352: Build-TcProject (-ModalScanTimeoutSec, the retry of the pre-build scan); <sec> is replaced by the caller
     'MODAL_SCAN_INCOMPLETE_BUILD'        = '編譯前第二次掃描的上限是 -ModalScanTimeoutSec <sec>(1..60,預設 60),沒有編譯。data.modalScan.reason = timeout 而 Get-TcIdeModalDialog -TimeoutSec 60 確認沒有 dialog 時:<sec> 小於 60 就加 -ModalScanTimeoutSec 60 重跑 Build-TcProject;已經是 60 就是 IDE 正忙(剛 Set-TcTarget、剛開大專案),等它忙完再重跑。reason 是 prepare-timeout / error 時調高沒有用。'
     'MODAL_SCAN_INCOMPLETE_TREEITEM_MAX' = '這次的掃描已經用上限 -ModalScanTimeoutSec 60:重掃確認沒有 dialog 卻仍逾時(或 reason = no-budget),先等機器負載降下來再重跑 <cmd>。'
