@@ -1692,6 +1692,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 - **現象**:`Set-TcVariableLink` / `Remove-TcVariableLink` 呼叫前用 `LookupTreeItem` 檢查兩端;找不到就回這個碼,`data.missingEnd` 與 hint 指出是 `PlcVariable` 還是 `IoChannel`。
 - **為什麼**:`LinkVariables` 要完整 tree path(TE1000 v1.7.0 §5.1.1.2,p.38:"The full path name is required")。`MAIN.bIn` 這種 PLC symbol 名稱不是 tree path。`TSM_E_ITEMNOTFOUND` 的數值手冊沒寫,實測 2026-10-28 是 `0x98510001`(4026 XAE in VS2022,訊息 `Item '...' not found`)。
+- **判斷「不存在」只認 XAE 自己的回答(#325)**:例外鏈裡有 HRESULT `0x98510001`(不管 UI 語言),或整句訊息就是 `Item '...' not found` / `TSM_E_ITEMNOTFOUND`。模組自己的錯誤(`IDE_*`、`CALL_DEADLINE_EXCEEDED`、`MODAL_SCAN_INCOMPLETE` ……)一律照原錯誤碼回報，不看內文:這些訊息會引用節點路徑，以前節點名稱含 ` not found` 時，忙碌或超過時間上限會被當成節點不存在，`DeleteChild` 因此可能回 `success: true`、`verified: true` 而節點還在。
 - **下一步**:PLC 端 `TIPC^<Plc>^<Plc> Instance^PlcTask Inputs^MAIN.bIn`(`AT %I*` / `%Q*` 變數,要先 Build 才出現);I/O 端到 variable 那層,例如 `TIID^<Device>^<Box>^<Term>^Channel 1^Input`。用 `Get-TcIoTree` 查 I/O 路徑。
 - **通用 tree tool**(`LookupTreeItem` / `ProduceXml` / `CreateChild` / `ConsumeXml` / `DeleteChild` / `ExportChild` / `ImportChild`,cmdlet `Get-TcTreeItem` 等):找不到時往上找最接近的上層路徑,`error.hint` 和 `data.nearestPath` / `data.nearestChildren` 列出它和它的子節點名稱;連第一段都不存在時列出解析得到的頂層節點(TIPC、TIID、TIRC、TIRS、TIRT、TINC 中存在的)。照 hint 改路徑,或對 `nearestPath` 呼叫 `LookupTreeItem` 往下查。hint 裡只寫 cmdlet 名稱(`Get-TcTreeItem -Path '...'`),MCP server 會換成 tool 名稱(`LookupTreeItem Path='...'`);以前寫成「LookupTreeItem (Get-TcTreeItem)」,替換後變成重複的「LookupTreeItem (LookupTreeItem)」(phase1-2.8 #5)。
 

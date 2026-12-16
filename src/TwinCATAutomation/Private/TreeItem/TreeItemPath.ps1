@@ -338,8 +338,9 @@ function Find-TcTreeItemNoThrow {
     .SYNOPSIS
         LookupTreeItem that returns $null for TSM_E_ITEMNOTFOUND instead of throwing.
     .DESCRIPTION
-        Any other exception (IDE_BUSY / IDE_CRASHED / IDE_MODAL_DIALOG from Invoke-TcComRetry, other COM
-        errors) is rethrown.
+        Any other exception (IDE_BUSY / IDE_CRASHED / IDE_MODAL_DIALOG / CALL_DEADLINE_EXCEEDED from
+        Invoke-TcComRetry, other COM errors) is rethrown, whatever the node is called (#325:
+        ConvertTo-TcTsmErrorCode never reads "not found" out of a module error that quotes -Path).
     .PARAMETER SysManager
         ITcSysManager.
     .PARAMETER Path

@@ -158,6 +158,8 @@ function Reset-Mock {
     $global:T.ScanCalls = [System.Collections.ArrayList]::new(); $global:T.ExportSleepMs = 0
     # #321 review r2 (M1): per-path lookup delays, DeleteChild delay, per-scan delays, lookups seen before DeleteChild
     $global:T.LookupSleep = @{}; $global:T.DeleteSleepMs = 0; $global:T.ScanSleepSeq = [System.Collections.ArrayList]::new(); $global:T.LookupsAtDelete = -1; $global:T.BusyDone = $false
+    # #325: the first LookupTreeItem after DeleteChild sleeps this long, then is rejected as busy (0 = off)
+    $global:T.BusyReadbackMs = 0
     foreach ($r in 'TIRT', 'TIPC', 'TIID') { $null = Add-MockNode $r }
     $null = Add-MockNode 'TIRT^PlcTask' 19 $taskXml
     $null = Add-MockNode 'TIPC^P' 56
@@ -169,6 +171,7 @@ function Reset-Mock {
         param($p)
         $global:T.Lookups.Add($p) | Out-Null
         if ($null -ne $global:T.LookupThrows) { throw $global:T.LookupThrows }
+        if ($global:T.BusyReadbackMs -gt 0 -and $global:T.LookupsAtDelete -ge 0) { $ms = $global:T.BusyReadbackMs; $global:T.BusyReadbackMs = 0; Start-Sleep -Milliseconds $ms; throw [System.Runtime.InteropServices.COMException]::new('Call was rejected by callee. (RPC_E_CALL_REJECTED 0x80010001)', -2147418111) }
         if ($null -ne $global:T.LookupSleep -and $global:T.LookupSleep.ContainsKey($p)) { Start-Sleep -Milliseconds $global:T.LookupSleep[$p] }
         if (-not $global:T.Nodes.ContainsKey($p)) { throw [System.Runtime.InteropServices.COMException]::new("Item '$p' not found", [int]0x98510001) }
         Write-Output -NoEnumerate $global:T.Nodes[$p]
@@ -1210,6 +1213,42 @@ try {
         Check 'r3-N1-export-size-from-the-one-check' ($res.success -and $res.data.fileSize -eq 77) (Json $res)
     }
     finally { & $mod { param($f) Set-Item -Path function:script:Test-TcTreeItemExportFile -Value $f } $hold }
+
+    # --- #325: a node name with ' not found' in it: the module's own errors quote 'LookupTreeItem <Path>' and were read
+    #     as TREEITEM_NOT_FOUND -> DeleteChild reported success / verified for a node that is still there.
+    #     [inference] the timing is a mock; 'Item ... not found' + 0x98510001 is measured (2026-10-28, 4026 VS2022).
+    $nf = 'TIRT^Task not found'
+    $origDeadline3 = & $mod { $script:TcTreeItemCallDeadlineSec.Clone() }
+    $origDelay3 = & $mod { $script:TcComRetryDelayMs }
+    try {
+        & $mod { $script:TcTreeItemCallDeadlineSec = @{ 'Export-TcTreeItem' = 3; 'Remove-TcTreeItem' = 3 }; $script:TcComRetryDelayMs = 50 }
+        Reset-Mock
+        $null = Add-MockNode $nf 19
+        $global:T.DeleteMode = 'noop'; $global:T.BusyReadbackMs = 3300
+        $res = Remove-TcTreeItem -Path $nf -ConfirmName 'Task not found' -DryRun $false
+        Check '325-delete-busy-readback-deadline-no-false-success' ((-not $res.success) -and $res.error.code -eq 'CALL_DEADLINE_EXCEEDED' -and $res.data.writeCalled -eq $true -and $res.data.verified -eq $false -and $res.data.verificationSkipped -eq $true -and $global:T.Nodes.ContainsKey($nf)) (Json $res)
+        & $mod { $script:TcTreeItemCallDeadlineSec = @{ 'Export-TcTreeItem' = 145; 'Remove-TcTreeItem' = 265 }; $script:TcComRetryDelayMs = 0 }
+        # IDE_BUSY (5 attempts rejected) while the node exists: never 'not found'
+        Reset-Mock
+        $null = Add-MockNode $nf 19
+        $global:T.LookupThrows = [System.Runtime.InteropServices.COMException]::new('Call was rejected by callee. (RPC_E_CALL_REJECTED 0x80010001)', -2147418111)
+        $r1 = Get-TcTreeItem -Path $nf
+        $thrown = & $mod { param($s, $p) try { $null = Find-TcTreeItemNoThrow -SysManager $s -Path $p; 'returned' } catch { $_.Exception.Message } } $global:T.Sm $nf
+        Check '325-busy-lookup-is-IDE_BUSY' ((-not $r1.success) -and $r1.error.code -eq 'IDE_BUSY' -and [string]$thrown -like 'IDE_BUSY:*') "$thrown | $(Json $r1)"
+    }
+    finally {
+        & $mod { param($d, $r) $script:TcTreeItemCallDeadlineSec = $d; $script:TcComRetryDelayMs = $r } $origDeadline3 $origDelay3
+    }
+    # the same name, really missing: still TREEITEM_NOT_FOUND / a verified deletion; also a name that holds a module code
+    Reset-Mock
+    foreach ($p in $nf, 'TIRT^IDE_BUSY: x') {
+        $res = Get-TcTreeItem -Path $p
+        $none = & $mod { param($s, $q) $null -eq (Find-TcTreeItemNoThrow -SysManager $s -Path $q) } $global:T.Sm $p
+        Check "325-really-missing-$p" ((-not $res.success) -and $res.error.code -eq 'TREEITEM_NOT_FOUND' -and $res.data.nearestPath -eq 'TIRT' -and $none) (Json $res)
+    }
+    $null = Add-MockNode $nf 19
+    $res = Remove-TcTreeItem -Path $nf -ConfirmName 'Task not found' -DryRun $false
+    Check '325-really-deleted-verified' ($res.success -and $res.data.verified -eq $true -and -not $global:T.Nodes.ContainsKey($nf)) (Json $res)
 
     # --- 2.7 hint table and tools.json ---
     $codes = 'TREEITEM_NOT_FOUND', 'TREEITEM_PATH_INVALID', 'TREEITEM_READ_FAILED', 'TREEITEM_ALREADY_EXISTS', 'TREEITEM_CREATE_FAILED', 'TREEITEM_VERIFY_FAILED',
