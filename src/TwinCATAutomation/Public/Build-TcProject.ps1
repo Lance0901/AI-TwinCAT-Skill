@@ -655,7 +655,7 @@
         $elExpectErrors = ($null -ne $failedProjects -and [int]$failedProjects -gt 0)
         $elPaneText = if ([string]$buildPaneRead.status -eq 'read') { [string]$buildPaneRead.text } else { $null }
         # re #345: wait until the row count of the Error List stands still (5 s without a change, 30 s at most), then read. A PLC / target that
-        # keeps writing log rows after the build keeps the list growing, and the row-by-row read of such a list took 36 s for 86 rows.
+        # keeps writing log rows after the build keeps the list growing, and the row-by-row read of such a list had not ended 36 s after the build (number of rows unknown).
         $settle = Wait-TcErrorListSettled
         if ($settle.ok -and -not $settle.skipped -and -not $settle.settled) {
             $waitedSec = [math]::Round([double]$settle.waitedMs / 1000, 1)

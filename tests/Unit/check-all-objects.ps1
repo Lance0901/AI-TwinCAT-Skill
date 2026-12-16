@@ -35,7 +35,7 @@ $warnRow = [PSCustomObject]@{ severity = 'Warning'; code = 'C0373'; description 
 function Reset-Mock {
     $global:C.Mode = 'true'; $global:C.Dialog = $null; $global:C.Calls = 0; $global:C.ElCalls = [System.Collections.ArrayList]::new()
     $global:C.Rows = @(); $global:C.Warnings = @($warnRow); $global:C.ElFails = $false; $global:C.ElResult = $null
-    $global:C.NoMethod = $false; $global:C.PlcList = $null
+    $global:C.NoMethod = $false; $global:C.PlcList = $null; $global:C.PlcListThrows = $null
 }
 function New-PrjNode {
     $n = [PSCustomObject]@{ Name = 'plc Project'; PathName = $PrjPath; ItemType = 600 }
@@ -65,8 +65,9 @@ $global:C.Sm = $sm
     function script:Assert-TcConnection { }
     function script:Get-TcSysManager { [CmdletBinding()] param([switch]$Refresh) , $global:C.Sm }
     function script:Find-TcIdeModalDialog { [CmdletBinding()] param([int]$ProcessId = 0, [int]$TimeoutSec = 5, [int]$PrepareTimeoutSec = 0) $global:C.Dialog }
-    function script:Get-TcPlcProjectList { [CmdletBinding()] param($SysManager) if ($null -ne $global:C.PlcList) { return @($global:C.PlcList) }; @([PSCustomObject]@{ name = 'plc'; nodePath = 'TIPC^plc'; projectPath = 'TIPC^plc^plc Project'; adsPort = 851 }) }
+    function script:Get-TcPlcProjectList { [CmdletBinding()] param($SysManager) if ($null -ne $global:C.PlcListThrows -and $global:C.Calls -gt 0) { throw $global:C.PlcListThrows }; if ($null -ne $global:C.PlcList) { return @($global:C.PlcList) }; @([PSCustomObject]@{ name = 'plc'; nodePath = 'TIPC^plc'; projectPath = 'TIPC^plc^plc Project'; adsPort = 851 }) }
     function script:Resolve-TcPlcProjectPath { [CmdletBinding()] param($SysManager, [switch]$RequireSingle) 'TIPC^plc^plc Project' }
+    $script:RealGetTcBuildErrors = ${function:Get-TcBuildErrors}   # the COM cases below put the real one back
     function script:Get-TcBuildErrors {
         [CmdletBinding()] param([int]$TimeoutSec = 30, [switch]$IncludeWarnings, [switch]$IncludeMessages, [switch]$ExpectErrors, [switch]$ZeroErrorsKnown, [string]$BuildPaneText, [switch]$RequireBuildSummary, [ValidateSet("Auto", "UIA")][string]$Source)
         $null = $global:C.ElCalls.Add("$TimeoutSec|$IncludeWarnings")
@@ -202,9 +203,95 @@ try {
     $global:C.Rows = @($rowStale)
     $r = Test-TcPlcProject -WarningAction SilentlyContinue
     Check '#279 error rows incomplete + True -> passed null, ERRORLIST_INCOMPLETE' ($r.success -and $null -eq $r.data.passed -and $r.data.errorListError -eq 'ERRORLIST_INCOMPLETE' -and @($r.data.warningCodes) -contains 'CODE_NOT_VERIFIED') (J $r.data)
-    $global:C.Rows = @($rowLoad)
+
+    # ===== refs #279: passed is written only when every decision is made; the raw return value has its own field (checkReturned)
+    foreach ($m in @(@('true', $true), @('false', $false))) {
+        Reset-Mock; $global:C.Mode = $m[0]; $global:C.PlcListThrows = 'IDE_CRASHED: the IDE process is gone (mock)'
+        $r = Test-TcPlcProject
+        Check "refs #279 IDE_CRASHED after the Error List was read, CheckAllObjects $($m[0]) -> failed, passed null (not $($m[0])), checkReturned keeps the raw value" ((-not $r.success) -and $r.error.code -eq 'IDE_CRASHED' -and $global:C.ElCalls.Count -eq 1 -and $null -ne $r.data.PSObject.Properties['passed'] -and $null -eq $r.data.passed -and $r.data.checkReturned -eq $m[1] -and -not [bool]$r.data.codeVerified) (J $r)
+    }
+    Reset-Mock
     $r = Test-TcPlcProject
-    Check '#279 error rows incomplete + True + a load row among them -> PROJECT_LOAD_ERRORS stays a failure' ($r.error.code -eq 'PROJECT_LOAD_ERRORS' -and $r.data.passed -eq $false) (J $r)
+    Check 'refs #279 checkReturned is on every result: pass' ($r.data.passed -eq $true -and $r.data.checkReturned -eq $true) (J $r.data)
+    Reset-Mock; $global:C.Mode = 'false'
+    $r = Test-TcPlcProject
+    Check 'refs #279 checkReturned is on every result: CheckAllObjects False stays CHECK_FAILED, passed false, codeVerified false' ($r.error.code -eq 'CHECK_FAILED' -and $r.data.passed -eq $false -and $r.data.codeVerified -eq $false -and $r.data.checkReturned -eq $false) (J $r.data)
+
+    # ===== refs #279: the path Check really takes: the real Get-TcBuildErrors (Source COM) -> Get-TcErrorListViaCom, only the reader is a mock
+    & $mod {
+        ${function:script:Get-TcBuildErrors} = $script:RealGetTcBuildErrors
+        $script:TcIdeProcessId = $PID
+        function script:Initialize-TcErrorListComTypes { [CmdletBinding()] param([int]$IdeProcessId) [PSCustomObject]@{ ok = $true; reason = $null } }
+        function script:Get-TcBuildOutputPane { [CmdletBinding()] param($Dte) [PSCustomObject]@{ status = 'unreadable'; text = '' } }
+        function script:Read-TcErrorListCom {
+            [CmdletBinding()] param([int]$MaxMs, [int]$CapMs, [bool]$FetchWarnings = $true, [bool]$FetchMessages = $true, [bool]$ReadLevel = $true, [int]$MaxRowsPerSeverity = 0)
+            $null = $global:C.ElCalls.Add('COM'); $global:C.Com
+        }
+        $script:TcDte = [PSCustomObject]@{ Version = '17.0' }
+    }
+    function ComRow([string]$Desc, [string]$File = '', [int]$Line = 0, [string]$Project = 'A\plc.plcproj') { [PSCustomObject]@{ Level = 2; Description = $Desc; FileName = $File; Line = $Line; Column = 1; Project = $Project } }
+    function Set-Com([hashtable]$o) {
+        $d = @{ ok = $true; reason = ''; error = ''; caption = 'Error List'; flagsRestored = $true; flagsChanged = $true; flagsBefore = @($true, $true, $true); ms = 100; budgetMs = 30000; timing = 'x'; stage = 'done'
+            errorsComplete = $true; warningsComplete = $true; messagesComplete = $true; errors = @(); warnings = @(); messages = @() }
+        foreach ($k in $o.Keys) { $d[$k] = $o[$k] }
+        if (-not $d.ContainsKey('errorCount')) { $d.errorCount = @($d.errors).Count }
+        if (-not $d.ContainsKey('warningCount')) { $d.warningCount = @($d.warnings).Count }
+        if (-not $d.ContainsKey('messageCount')) { $d.messageCount = 0 }
+        if (-not $d.ContainsKey('allCount')) { $d.allCount = $d.errorCount + $d.warningCount + $d.messageCount }
+        $global:C.Com = [PSCustomObject]$d
+    }
+    $loadRow = ComRow 'Parts of the XML data do not conform to the schema:' 'C:\p\FB_B275A.TcPOU' 1
+    $otherRow = ComRow 'Parts of the XML data do not conform to the schema:' 'C:\q\FB_Other.TcPOU' 1 'B\plc2.plcproj'
+    # the Error rows are read, the warnings (a PLC that writes log) are not
+    $late = @{ ok = $false; reason = 'timeout'; stage = 'warnings'; errorsComplete = $true; warningsComplete = $false; messagesComplete = $false; warningCount = 900; messageCount = -1; allCount = 901 }
+    Reset-Mock; Set-Com ($late + @{ errors = @($loadRow); warnings = @((ComRow 'log 1')) })
+    $r = Test-TcPlcProject -WarningAction SilentlyContinue
+    Check 'COM: Error rows complete with a load row, then timeout in the warnings -> PROJECT_LOAD_ERRORS, passed false, the row is listed (not thrown away)' ($global:C.ElCalls -contains 'COM' -and $r.error.code -eq 'PROJECT_LOAD_ERRORS' -and $r.data.passed -eq $false -and $r.data.codeVerified -eq $false -and @($r.data.loadErrorItems).Count -eq 1 -and @($r.data.loadErrorFiles) -contains 'FB_B275A.TcPOU' -and $r.data.errorItems[0].category -eq 'code') (J $r)
+    Check 'COM: the same result still says that the list was not read to the end (errorListError, warnings null)' ($r.data.errorListError -eq 'ERRORLIST_UNAVAILABLE' -and $null -eq $r.data.warnings -and (@($r.data.warningTexts) -join ' ') -match 'data.loadErrorItems' -and (@($r.data.warningTexts) -join ' ') -notmatch 'return value only') (J $r.data.warningTexts)
+    Reset-Mock; $global:C.PlcList = @([PSCustomObject]@{ name = 'plc'; nodePath = 'TIPC^plc'; projectPath = $PrjPath; adsPort = 851 }, [PSCustomObject]@{ name = 'plc2'; nodePath = 'TIPC^plc2'; projectPath = 'TIPC^plc2^plc2 Project'; adsPort = 852 })
+    Set-Com ($late + @{ errors = @($otherRow) })
+    $r = Test-TcPlcProject -WarningAction SilentlyContinue
+    Check 'COM: the only load row belongs to another PLC, then timeout -> not verified, the row in otherLoadErrorItems' ($r.success -and $null -eq $r.data.passed -and @($r.data.warningCodes) -contains 'CODE_NOT_VERIFIED' -and @($r.data.loadErrorItems).Count -eq 0 -and @($r.data.otherLoadErrorItems).Count -eq 1) (J $r.data)
+    Reset-Mock; Set-Com ($late + @{ errors = @((ComRow 'some old row')) })
+    $r = Test-TcPlcProject -WarningAction SilentlyContinue
+    Check 'COM: Error rows complete without a load row, then timeout -> not verified' ($r.success -and $null -eq $r.data.passed -and $null -eq $r.data.codeVerified) (J $r.data)
+    Reset-Mock; Set-Com @{ ok = $false; reason = 'timeout'; stage = 'errors'; errorsComplete = $false; warningsComplete = $false; messagesComplete = $false; errors = @($loadRow); errorCount = -1; warningCount = -1; messageCount = -1; allCount = 900 }
+    $r = Test-TcPlcProject -WarningAction SilentlyContinue
+    Check 'COM: timeout inside the Error rows (errorsComplete false) -> not verified, the unproven rows do not decide' ($r.success -and $null -eq $r.data.passed) (J $r.data)
+    Reset-Mock; $global:C.Mode = 'false'; Set-Com ($late + @{ errors = @($loadRow) })
+    $r = Test-TcPlcProject
+    Check 'COM: the same partial read with CheckAllObjects False -> CHECK_FAILED as before' ($r.error.code -eq 'CHECK_FAILED' -and $r.data.passed -eq $false -and $r.data.checkReturned -eq $false) (J $r)
+
+    # XAE cuts its own list (row text measured 2026-12-01, VS2022 zh-TW + XAE 4026, pr343-verify A8 / A10 / A14: severity Error, no file, no code)
+    $cutRow = ComRow "12/1/2026 12:18:06 PM 517 ms | 'TwinCAT XAE': Message truncated due to maximum output task items reached."
+    Reset-Mock; Set-Com @{ errors = @($cutRow) }
+    $r = Test-TcPlcProject -WarningAction SilentlyContinue
+    Check 'COM: XAE truncated its own list -> not verified (passed null, CODE_NOT_VERIFIED), errorListTruncatedByIde, errors / warnings unknown' ($r.success -and $null -eq $r.data.passed -and $null -eq $r.data.codeVerified -and @($r.data.warningCodes) -contains 'CODE_NOT_VERIFIED' -and $r.data.errorListTruncatedByIde -eq $true -and $null -eq $r.data.errors -and $null -eq $r.data.warnings -and $r.data.warning -match 'truncated' -and $r.data.warning -match 'CheckAllObjects') (J $r.data)
+    Reset-Mock; Set-Com @{ errors = @($cutRow, $loadRow) }
+    $r = Test-TcPlcProject -WarningAction SilentlyContinue
+    Check 'COM: XAE truncated its list and a load row was read -> PROJECT_LOAD_ERRORS' ($r.error.code -eq 'PROJECT_LOAD_ERRORS' -and $r.data.passed -eq $false -and @($r.data.loadErrorItems).Count -eq 1) (J $r)
+    Reset-Mock; $global:C.Mode = 'false'; Set-Com @{ errors = @($cutRow, (ComRow "Identifier 'x' not defined" 'C:\p\MAIN.TcPOU (Impl)' 4)) }
+    $r = Test-TcPlcProject
+    Check 'COM: XAE truncated its list and CheckAllObjects False -> CHECK_FAILED, passed false' ($r.error.code -eq 'CHECK_FAILED' -and $r.data.passed -eq $false) (J $r)
+
+    # the next step in the warning is one that Check has: no parameter it does not know, always "run CheckAllObjects again"
+    $texts = & $mod { @('com-read-failed:timeout', 'com-read-failed:count-unstable', 'com-budget-exceeded: x', 'severity-isolation-mismatch: x', 'error-level-mismatch: x', 'scope-not-entire: x', 'scope-unknown: x', 'fewer-errors-than-last-build-summary: x',
+                'errors-zero-unverified: x', 'com-helper-unavailable: x', 'errorlist-create-failed', 'com-read-failed:flags-not-set', 'com-error: x', 'list-truncated-by-ide', '') | ForEach-Object { [PSCustomObject]@{ why = $_; text = [string](Get-TcCheckUnverifiedNextStep -Reason $_) } } }
+    $bad = @($texts | Where-Object { $_.text -notmatch 'CheckAllObjects' -or $_.text -match 'TimeoutSec|IncludeWarnings|Source=|GetBuildErrors' })
+    Check 'next step per reason: names CheckAllObjects, never TimeoutSec / IncludeWarnings / Source / GetBuildErrors' (@($texts).Count -eq 15 -and $bad.Count -eq 0) (J $bad)
+    $bad = @($texts | Where-Object { $_.why -match 'timeout|count-|budget|mismatch|truncated' -and ($_.text -notmatch 'log' -or $_.text -notmatch 'PlcLogout') })
+    Check 'next step when the list was still changing / too long / cut: stop the log first' ($bad.Count -eq 0) (J $bad)
+    Reset-Mock; Set-Com ($late + @{ errors = @() })
+    $r = Test-TcPlcProject -WarningAction SilentlyContinue
+    Check 'the warning of a timed out read: stop the log, run CheckAllObjects again, no TimeoutSec / GetBuildErrors' ($r.data.warning -match 'log' -and $r.data.warning -match 'CheckAllObjects' -and $r.data.warning -notmatch 'TimeoutSec|IncludeWarnings|GetBuildErrors') $r.data.warning
+
+    # limit that stays (refs #279): an Error List search text hides every row from COM (measured 2026-11-24: 0/0/0) -> still passed = true. Change this with the fix.
+    Reset-Mock; Set-Com @{}
+    $r = Test-TcPlcProject
+    Check 'known limit, refs #279: 0/0/0 (what a search text looks like through COM) is passed true' ($r.success -and $r.data.passed -eq $true) (J $r.data)
+    $desc = [string]@((Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\mcp-server\tools.json') -Raw -Encoding UTF8 | ConvertFrom-Json).tools | Where-Object { $_.name -eq 'CheckAllObjects' })[0].description
+    Check 'known limit, refs #279: the tool description names it (search box / column filter)' ($desc -match 'search' -and $desc -match 'filter') $desc
+    & $mod { $script:TcDte = $null; $script:TcIdeProcessId = $null }
 
     # ===== BUILD_REQUIRED is never changed
     Reset-Mock; Reset-BuildRequired

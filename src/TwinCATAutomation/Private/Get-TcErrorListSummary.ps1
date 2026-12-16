@@ -50,6 +50,9 @@
           errorListFallbackReason  Get-TcBuildErrors data.fallbackReason: why COM was not used (only after a UIA read), else $null
           rowCap / errorsTruncated / warningsTruncated / errorsTotal / warningsTotal   only with -MaxRowsPerSeverity (re #345): the COM read
                              fetched the first rows only; errorsTotal / warningsTotal are the full counts, $null / $false when nothing was capped
+          partialLoadErrorItems  load error rows (Test-TcProjectLoadErrorItem) of a FAILED COM read whose error rows were read to the end
+                             (data.partialRead.errorsComplete; it gave up later, in the warnings), else @(). They are NOT in errorItems /
+                             loadErrorItems; only Test-TcPlcProject uses them (refs #279)
           comRead            Get-TcBuildErrors data.comRead (where the read time went, also of a failed read), else $null
           staticAnalysisItems errorItems with a TE1200 Static Analysis code SA<nnnn> (Test-TcStaticAnalysisItem, #275)
         errorListError = ERRORLIST_INCOMPLETE only when the ERROR rows are not proven complete
@@ -147,6 +150,11 @@
     else {
         $errorListError = [string]$el.error.code
         $errorListMessage = [string]$el.error.message
+    }
+    $partialLoadErrorItems = @()
+    if (-not $rs.usable -and $null -ne $el.data -and $null -ne $el.data.PSObject.Properties['partialRead'] -and [bool]$el.data.partialRead.errorsComplete) {
+        $partialLoadErrorItems = @($el.data.errors | Where-Object { Test-TcProjectLoadErrorItem $_ })
+        foreach ($item in $partialLoadErrorItems) { $item | Add-Member -NotePropertyName 'category' -NotePropertyValue (Get-TcErrorItemCategory $item) -Force }
     }
 
     # Runtime / system log rows (#66, Get-TcRuntimeLogKind), only with -SplitRuntimeLog: TcUnit /
@@ -259,6 +267,7 @@
         projectSettingItems = @($projectSettingItems)
         ambiguousRows      = @($ambiguousRows)
         loadErrorItems     = $loadErrorItems
+        partialLoadErrorItems = @($partialLoadErrorItems)
         staticAnalysisItems = $staticAnalysisItems
         errorListSource    = $elSource
         errorListFallbackReason = $elFallback

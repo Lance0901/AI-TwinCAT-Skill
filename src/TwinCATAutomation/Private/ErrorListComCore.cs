@@ -103,7 +103,7 @@ namespace TcAutomation
         public bool FlagsMatchBefore;// FlagsAfter (read independently after the restore, twice) equals FlagsBefore
         public bool[] FlagsAfter = new bool[3];    // what the buttons read after the restore (valid when FlagsRead && FlagsChanged)
         public string RestoreNote;   // before / after text when the restore did not read back equal
-        public int AllCount;         // ErrorItems.Count with all three flags on
+        public int AllCount;         // ErrorItems.Count with all three flags on (-1 = not reached)
         public int ErrorCount;       // stable ErrorItems.Count under ShowErrors only (-1 = not reached)
         public int WarningCount;     // same for ShowWarnings only
         public int MessageCount;     // same for ShowMessages only
@@ -443,7 +443,7 @@ namespace TcAutomation
             res.FlagsRestored = true;   // nothing is changed until the first flag change
             res.FlagsMatchBefore = true;
             res.HiddenRestored = true;  // nothing is created until Create
-            res.ErrorCount = -1; res.WarningCount = -1; res.MessageCount = -1;
+            res.AllCount = -1; res.ErrorCount = -1; res.WarningCount = -1; res.MessageCount = -1;
             bool createAttempted = false;
             var budget = new Budget(o.MaxMs, o.CapMs, o.ReserveMs);
             try

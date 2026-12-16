@@ -86,6 +86,9 @@ namespace TcAutomation
         public int RowDelayMs;            // every row read takes this long
         public int SlowView = -1;         // Count is slow while this view is shown: 0 / 1 / 2 = only errors / warnings / messages, 3 = all on
         public int CountDelayMs;
+        public int EveryCountDelayMs;     // every Count / every flag write takes this long
+        public int FlagDelayMs;
+        public int AllShort;              // this many Counts of the all-on view say one row less (a list that lags: the sum check fails)
     }
 
     sealed class RowsSource : IErrorListSource
@@ -97,7 +100,7 @@ namespace TcAutomation
         public bool Create(out string caption) { caption = "Error List"; return true; }
         public bool RestoreHidden() { return true; }
         public bool GetFlag(int i) { return st.Flags[i]; }
-        public void SetFlag(int i, bool v) { st.Flags[i] = v; }
+        public void SetFlag(int i, bool v) { if (st.FlagDelayMs > 0) System.Threading.Thread.Sleep(st.FlagDelayMs); st.Flags[i] = v; }
         System.Collections.Generic.List<string> Current()
         {
             var l = new System.Collections.Generic.List<string>();
@@ -114,7 +117,10 @@ namespace TcAutomation
         public int Count()
         {
             if (st.CountDelayMs > 0 && st.SlowView == View()) System.Threading.Thread.Sleep(st.CountDelayMs);
-            shown = Current(); return shown.Count;
+            if (st.EveryCountDelayMs > 0) System.Threading.Thread.Sleep(st.EveryCountDelayMs);
+            shown = Current();
+            if (st.AllShort > 0 && View() == 3) { st.AllShort--; return shown.Count - 1; }
+            return shown.Count;
         }
         public ErrorListComRow RowAt(int i, bool withLevel)
         {
@@ -273,6 +279,24 @@ try {
     $w = Stage $r 'warnings'
     Check 'S4 a row arrives during every pass: count-unstable, the warnings stage shows 3 passes and all rows of all passes, not only the last' (-not $r.Ok -and $r.Reason -eq 'count-unstable' -and $w.RowPasses -eq 3 -and $w.RowsRead -gt 2 * $r.Warnings.Count) (J $r.Stages)
 
+    # S5: every field of the stages adds up to the total in the timing text (a stage holds its own share, not a running total), also when the
+    # sum of the three severities does not fit the all-on count and everything is read once more
+    $s = Reset-Rows -Errors 4 -Warnings 5
+    $s.Messages = 2; $s.AllShort = 2; $s.RowDelayMs = 3; $s.EveryCountDelayMs = 4; $s.FlagDelayMs = 3
+    $o = New-ReadOptions; $o.SettleMs = 5
+    $r = [TcAutomation.Fakes]::Read($o)
+    Check 'S5 the counts do not add up (10 of 11): recount, the three reads again, ok' ($r.Ok -and $r.AllCount -eq 11 -and (Names $r) -eq 'open,all-count,errors,warnings,messages,recount,errors,warnings,messages,restore') (Names $r)
+    Check 'S5 the count of each stage is its own: all-count 10, recount 11, none (-1) in open and restore' ((Stage $r 'all-count').Count -eq 10 -and (Stage $r 'recount').Count -eq 11 -and (Stage $r 'open').Count -eq -1 -and (Stage $r 'restore').Count -eq -1) (J $r.Stages)
+    $total = @{}
+    foreach ($m in [regex]::Matches($r.Timing, '(\w+)=(\d+)')) { $total[$m.Groups[1].Value] = [double]$m.Groups[2].Value }
+    $off = @()
+    foreach ($f in @(@('Counts', 'counts'), @('CountMs', 'countMs'), @('Refilters', 'refilters'), @('RefilterMs', 'refilterMs'), @('RowsRead', 'rows'), @('RowMs', 'rowMs'), @('FlagSetMs', 'flagSetMs'), @('SleepMs', 'sleepMs'))) {
+        $sumF = 0.0; foreach ($x in $r.Stages) { $sumF += [double]$x.($f[0]) }
+        # the text has whole ms, cut down
+        if ($total[$f[1]] -le 0 -or $sumF -lt $total[$f[1]] - 0.01 -or $sumF -ge $total[$f[1]] + 1.01) { $off += "$($f[0]): stages $sumF, timing $($total[$f[1]])" }
+    }
+    Check 'S5 every field of the stages adds up to the total of the timing text' ($off.Count -eq 0) ($off -join '; ')
+
     # ---------------------------------------------------------------- PowerShell side
     # --- C: Get-TcErrorListViaCom with a mocked reader ---
     & $mod {
@@ -334,6 +358,16 @@ try {
     $r = ViaCom @{ MaxRowsPerSeverity = 500 }
     Check 'C3 the row cap is handed to the reader only when asked for (500 here, 0 below)' ($global:ReadCap -eq 500) "$($global:ReadCap)"
     Set-Com @{ allCount = 3 }
+    $null = ViaCom @{}
+    # a timeout before the all-on count was read: the number of rows is unknown, not 0
+    $s = Reset-Rows -Errors 2 -Warnings 3
+    $s.SlowView = 3; $s.CountDelayMs = 300
+    $o = New-ReadOptions; $o.MaxMs = 200; $o.CapMs = 200
+    $x = [TcAutomation.Fakes]::Read($o)
+    Set-Com @{ ok = $false; reason = [string]$x.Reason; stage = [string]$x.Stage; allCount = [int]$x.AllCount; errorCount = [int]$x.ErrorCount; warningCount = [int]$x.WarningCount; messageCount = [int]$x.MessageCount }
+    $u = ViaCom @{}
+    Check 'C6 timeout in all-count: expected.all is null (unknown), not 0' ($x.Stage -eq 'all-count' -and $null -ne $u.comRead.expected.PSObject.Properties['all'] -and $null -eq $u.comRead.expected.all) (J $u.comRead)
+    Set-Com @{ allCount = 0 }
     $null = ViaCom @{}
     Check 'C3 no cap asked for -> the reader is called as before (cap 0)' ($global:ReadCap -eq 0) "$($global:ReadCap)"
 
@@ -464,6 +498,7 @@ try {
     $d = $r.data
     Check 'E1b settled, then count-unstable while reading: ERRORLIST_NOT_SETTLED, success false (not a success with CODE_NOT_VERIFIED)' (-not $r.success -and $r.error.code -eq 'ERRORLIST_NOT_SETTLED') (J @{ ok = $r.success; code = $r.error.code })
     Check 'E1b completeBuild false, codeVerified null (present), startCount 189 (the wait), endCount 221 (all rows at the read)' ($d.completeBuild -eq $false -and $null -ne $d.PSObject.Properties['codeVerified'] -and $null -eq $d.codeVerified -and $d.startCount -eq 189 -and $d.endCount -eq 221) (J @{ cb = $d.completeBuild; s = $d.startCount; e = $d.endCount })
+    Check 'E1b the hint fits a result without newRows: it says when newRows is empty and what to look at then' (@($d.newRows).Count -eq 0 -and $r.error.hint -match 'newRows \S+ = ' -and $r.error.hint -match 'errorListFallbackReason' -and $r.error.hint -match 'errorListComRead') $r.error.hint
     Check 'E1b data.errorListComRead has stage and timing, the fallback reason is named, the wait carries flagsBefore, BUILD_REQUIRED recorded' ($d.errorListComRead.stage -eq 'warnings' -and $d.errorListComRead.timing -match 'rowMs=7808' -and $d.errorListFallbackReason -eq 'com-read-failed:count-unstable' -and $d.errorListSettle.flagsBefore.messages -eq $false -and $null -ne $d.buildRequired) (J $d.errorListSettle)
     Set-Scenario @() @() 0 $null $settledAt202
     & $mod { param($f) $script:UtFail = $f } ([PSCustomObject]@{ reason = 'com-read-failed:count-changed'; comRead = $unstableRead })

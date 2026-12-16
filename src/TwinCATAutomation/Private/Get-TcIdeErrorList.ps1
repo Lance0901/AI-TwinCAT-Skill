@@ -1041,6 +1041,20 @@ function Test-TcProjectLoadErrorItem {
     return ($file -match '^[^@()\\/:*?"<>|]+\.(TcPOU|TcDUT|TcGVL|TcIO)$')
 }
 
+function Test-TcErrorListCutRow {
+    <#
+    .SYNOPSIS
+        $true for the row XAE writes into the Error List when it drops rows itself: "'TwinCAT XAE': Message truncated due to maximum
+        output task items reached." The list is then not complete, whatever was read of it (refs #279).
+        Measured 2026-12-01 (VS2022 zh-TW UI + XAE 4026, a PLC that writes log rows): severity Error, English text, no file, no code.
+        Other hosts and languages were not measured. Which rows XAE drops is not known.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowNull()][object]$Item)
+    if ($null -eq $Item -or -not [string]::IsNullOrWhiteSpace([string]$Item.file)) { return $false }
+    return ([string]$Item.description -match 'Message truncated due to maximum output task items reached')
+}
+
 function Split-TcLoadErrorRows {
     <#
     .SYNOPSIS

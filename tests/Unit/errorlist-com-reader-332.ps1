@@ -46,6 +46,7 @@ namespace TcAutomation
         public bool NeverZero;          // flags have no effect on the list
         public int BusyOnCount;         // the Count() call with this number (per Read call 1) throws RPC_E_CALL_REJECTED once
         public bool BusyEveryRun;       // BusyOnCount applies to every Read call, not only to the first
+        public int BusyDelayMs;         // the busy Count() takes this long before it throws
         public bool FailSetsAfterBusy;  // after that busy error every SetFlag throws RPC_E_CALL_REJECTED (the restore fails)
         public int Runs;
         public int SetCalls;
@@ -98,7 +99,7 @@ namespace TcAutomation
             {
                 if (run != lastRun) { lastRun = run; st.CountCallsRun1 = 0; }
                 st.CountCallsRun1++;
-                if (st.BusyOnCount > 0 && st.CountCallsRun1 == st.BusyOnCount) { st.BusyThrown = true; throw Busy(); }
+                if (st.BusyOnCount > 0 && st.CountCallsRun1 == st.BusyOnCount) { st.BusyThrown = true; if (st.BusyDelayMs > 0) System.Threading.Thread.Sleep(st.BusyDelayMs); throw Busy(); }
             }
             if (lagLeft > 0) { lagLeft--; return shown.Count; }
             shown = Current();
@@ -279,7 +280,9 @@ try {
     & $mod { $script:TcDte = [PSCustomObject]@{ Version = '17.0' }; $script:TcIdeProcessId = $null; $script:TcComRetryDelayMs = 0; $script:TcErrorListComSettleMs = 1; $script:TcComCallDeadline = $null }
     Reset-Fake
     $st.BusyOnCount = 3
+    $st.BusyDelayMs = 300
     $c = & $mod { Read-TcErrorListCom -MaxMs 5000 }
+    Check 'L1 callMs has the time of the first attempt too (300 ms before it was rejected), ms only the last one' ($c.callMs - $c.ms -ge 290) (J @{ call = $c.callMs; ms = $c.ms })
     Check 'L1 busy once, buttons restored: retried, the second attempt got the FIRST attempt flags (T,F,T), read ok' ($c.ok -and $st.Runs -eq 2 -and $st.Orig[0] -eq 'null' -and $st.Orig[1] -eq 'True,False,True' -and $c.flagsRestored -and $c.errors.Count -eq 2) (J @{ runs = $st.Runs; orig = $st.Orig; ok = $c.ok; reason = $c.reason })
     Check 'L1 re #345: attempts = 2, callMs covers both attempts, stages are those of the attempt that counted' ($c.attempts -eq 2 -and $c.callMs -ge $c.ms -and @($c.stages).Count -ge 5 -and $c.stages[0].name -eq 'open' -and @($c.stages | Where-Object { $_.name -eq 'errors' })[0].count -eq 2) (J @{ a = $c.attempts; call = $c.callMs; st = $c.stages })
     Check 'L1 the user flags are back after the retry' ($st.Flags[0] -and -not $st.Flags[1] -and $st.Flags[2]) (J $st.Flags)

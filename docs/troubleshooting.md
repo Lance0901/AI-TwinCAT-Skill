@@ -1057,7 +1057,11 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **`data.warningCodes` 的順序與並存(#56)**:依序 `PROJECT_SKIPPED_BY_CONFIGURATION`、`LIBRARY_UNRESOLVED`(只在加了 `-AllowUnresolvedLibrary` 時)、`CODE_NOT_VERIFIED`;`data.warningCode` / `data.warning` 是第一個，每個碼都會 Write-Warning。同一次 build 同時有 library 錯誤和「沒有行號的 code 列」時，兩個都放進去:`["LIBRARY_UNRESOLVED", "CODE_NOT_VERIFIED"]`(兩個是獨立的缺口:library 錯誤讓程式碼可能沒編譯，沒行號的 code 列是分類規則不認得的列),而且 `completeBuild = false`(加了 `-AllowUnresolvedLibrary` 的 build 本來就永遠不完整,#61)。只有 library 錯誤、沒有沒行號的列時只有 `LIBRARY_UNRESOLVED`(它已經說明程式碼沒被證實);有 project 被跳過又有 library 錯誤時是 `["PROJECT_SKIPPED_BY_CONFIGURATION", "LIBRARY_UNRESOLVED"]`。沒加 `-AllowUnresolvedLibrary` 時有 library 錯誤就是 `LIBRARY_UNRESOLVED` 錯誤，不會有 warningCodes 的 CODE_NOT_VERIFIED。
 - **solution 裡沒有 `.plcproj`(只有 I/O 或 NC 設定)時，出現這個碼是預期結果**:沒有 PLC 程式碼可以驗證,`codeVerified = false`,不代表 build 有問題。
 - **下一步**:看 XAE 的 Error List;Error List 讀不到時照 `ERRORLIST_UNAVAILABLE` 處理、讀不完整時照 `ERRORLIST_INCOMPLETE` 處理後重跑 `Build-TcProject`;project 被跳過時照 `PROJECT_SKIPPED_BY_CONFIGURATION` 處理;有 runtime / system log 列時先 `Exit-TcPlcOnline`,在 XAE 清掉 Error List 的舊 log 列，再 `Build-TcProject`(#66 實測過 Logout 後舊 TcUnit 列仍留在 Error List,所以只 Logout 不夠)。在確認之前不要把它當成「程式沒問題」。
-- **`Test-TcPlcProject`(MCP `CheckAllObjects`)也會回這個碼(#279)**:`CheckAllObjects()` 回 True,但 Error List 讀不到、證明不了是整份、或 Error 列只讀到一部分(`data.errorListError`)。載入時就壞掉、又沒被引用的物件只會出現在 Error List,所以這時 True 不代表通過。結果照 `Build-TcProject` 的慣例:`success = true`、`data.warningCodes = ["CODE_NOT_VERIFIED"]`、`data.codeVerified = null`,加上 `data.passed = null`、`data.checkReturned = true`、`data.errors = null`,`data.warning` 寫原因和下一步,`data.errorListComRead` 是 COM 讀取的耗時。**判斷通過要看 `data.passed -eq $true`,不能只看 `success`,也不能用「不是 false」**。`CheckAllObjects()` 回 False 時照舊是 `CHECK_FAILED`(`passed = false`);讀到的部分裡已有載入錯誤列時照舊是 `PROJECT_LOAD_ERRORS`。
+- **`Test-TcPlcProject`(MCP `CheckAllObjects`)也會回這個碼(#279)**:`CheckAllObjects()` 回 True,但 Error List 讀不到、證明不了是整份、或 Error 列只讀到一部分(`data.errorListError`)。載入時就壞掉、又沒被引用的物件只會出現在 Error List,所以這時 True 不代表通過。結果照 `Build-TcProject` 的慣例:`success = true`、`data.warningCodes = ["CODE_NOT_VERIFIED"]`、`data.codeVerified = null`,加上 `data.passed = null`、`data.errors = null`,`data.warning` 寫原因和下一步,`data.errorListComRead` 是 COM 讀取的耗時。**判斷通過要看 `data.passed -eq $true`,不能只看 `success`,也不能用「不是 false」**。`CheckAllObjects()` 回 False 時照舊是 `CHECK_FAILED`(`passed = false`);Error 列已經讀完、裡面有這個 PLC 的載入錯誤列,之後讀警告時才逾時,回 `PROJECT_LOAD_ERRORS`(Error 列本身沒讀完時不採用,仍是未驗證)。
+- **`CheckAllObjects` 的 `passed` 和 `checkReturned`**:`data.checkReturned` 是 `CheckAllObjects()` 的原始回傳值,不是判定結果;判定只看 `data.passed`。`passed` 在所有判斷做完才寫,中途失敗(例如讀 PLC 清單時 `IDE_CRASHED`)一律是 `null`。
+- **PLC 在寫 log 時 `CheckAllObjects` 很容易變成未驗證**:讀清單時有新列進來就要重讀,重讀幾次還在變就放棄,不必等到清單很長。**先停掉 log(`PlcLogout`、target 切到 Config,或關掉寫 log 的程式;target 是實機時先問使用者),再重跑 `CheckAllObjects`**。log 多密、清單多長會讀不到,還沒有在實機量過。
+- **XAE 自己截斷清單**:Error List 有 `Message truncated due to maximum output task items reached.` 這一列時(實測 2026-12-01,4026 VS2022,PLC 大量寫 log),清單少了哪些列不知道,`CheckAllObjects` 回未驗證,`data.errorListTruncatedByIde = true`;已讀到載入錯誤列時仍是 `PROJECT_LOAD_ERRORS`。停掉 log、`Reset-TcSolution` 重新載入後再檢查(重新載入會不會清掉這一列沒有實測);不要只清空 Error List,載入錯誤列也會一起不見。
+- **擋不到的(#279 還開著)**:Error List 的**搜尋框有字或欄位有篩選**時,被藏住的列 COM 讀不到(實測 2026-11-24:實際 6 個 error,讀到 0/0/0),`CheckAllObjects` 仍回 `passed = true`。所以 `passed = true` 不代表沒有這種載入錯誤;檢查前請使用者確認搜尋框和欄位篩選是空的。
 - **`CheckAllObjects` 可能碰到的正常流程**:Build 失敗 → 修程式 → 沒有先重新 Build 就 Check。輸出窗格留著上一次 build 的「N errors」摘要,Error List 的舊錯誤列在 Check 之後已經清掉(實測 2026-10-31,phase2-probe 3.7),COM 讀取會判成 `fewer-errors-than-last-build-summary`,所以結果可能是未驗證(推論,這個組合沒有實測)。先 `Build-TcProject` 再 `Test-TcPlcProject`。
 
 ### BUILD_REQUIRED
@@ -1212,10 +1216,10 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### ERRORLIST_NOT_SETTLED
 
 - **現象**:`BuildProject` 回 `success = false`、`error.code = ERRORLIST_NOT_SETTLED`、`data.codeVerified = null`、`data.completeBuild = false`。`data.startCount` / `data.endCount` 是等待開始和結束時的 Error List 列數,`data.newRows[]` 是新增的前幾列(最多 5 列;`category` = `runtime`(`'<source>' (<n>): ...` 格式的 log 列)/ `ambiguous` / `build`,`text` 是內容),另有 `data.waitedSec`、`data.errorListSettle`(polls、看到的筆數變化)。
-- **為什麼**:Build 完成後,`Build-TcProject` 每 1 s 讀一次 Error List 的 `Count`(不逐列讀、不切按鈕),連續 5 s 沒變才開始讀(re #345:清單一直長的時候逐列讀不完,實測 86 列花了 36 s)。等了 30 s 還在變就不讀,多半是 PLC 或 target 一直在寫 log 到 Error List。
+- **為什麼**:Build 完成後,`Build-TcProject` 每 1 s 讀一次 Error List 的 `Count`(不逐列讀、不切按鈕),連續 5 s 沒變才開始讀(re #345:清單一直長的時候逐列讀不完,實測有一次 build 完成後 36 s 還沒讀完,清單列數沒有紀錄)。等了 30 s 還在變就不讀,多半是 PLC 或 target 一直在寫 log 到 Error List。
 - **等到穩定之後又長(真機 2b,3 Hz log,re #345)**:等待判定穩定(5 s 沒變),逐列讀的時候又有新列,讀取以 `com-read-failed:count-unstable` / `count-changed` 放棄。`BuildProject` 同樣回 `ERRORLIST_NOT_SETTLED`(`data.startCount` = 等待開始的筆數,`data.endCount` = 讀取時全部 severity 的筆數,`data.errorListFallbackReason`)。其他讀取失敗(逾時、COM 錯誤)照舊:成功 + `CODE_NOT_VERIFIED`、`completeBuild = false`、`data.errorListError = ERRORLIST_UNAVAILABLE`。
 - **等待看得到什麼**:等待只讀使用者目前畫面的 `Count`(不寫旗標)。`data.errorListSettle.flagsBefore` 是那時 Errors / Warnings / Messages 三顆按鈕的狀態;被關掉的 severity 變多時等待看不到,所以 `errorListComRead.expected.all` 可能和 `errorListSettle.endCount` 不同。間隔超過 5 s 的 log 也會被當成穩定。
-- **下一步(照 `error.hint`)**:先讓 log 停下來(`PlcLogout`、把 target 切到 Config,或關掉寫 log 的程式;target 是實機時先問使用者),再重跑 `BuildProject`。`newRows` 的 `category` 都是 `build` 時,等幾秒再重跑。
+- **下一步(照 `error.hint`)**:先讓 log 停下來(`PlcLogout`、把 target 切到 Config,或關掉寫 log 的程式;target 是實機時先問使用者),再重跑 `BuildProject`。`newRows` 的 `category` 都是 `build` 時,等幾秒再重跑。`newRows` 是空的表示讀取途中才變動(上一點),沒有新增列可看,改看 `data.errorListFallbackReason` 和 `data.errorListComRead.stages`(哪一步 `complete = false`)。
 - **讀取失敗時看時間花在哪(re #345)**:`GetBuildErrors` 失敗看 `data.comRead`,`BuildProject` / `CheckAllObjects` 失敗看 `data.errorListComRead`(成功的 `GetBuildErrors` 的 `data.comRead` 也有同樣的時間欄位,可以對照)。
   - `stage` = 讀取結束在哪一步,`reason` = 為什麼(`timeout` / `count-unstable` / `com-error` ...)。`stage = prepare` 表示還沒開始讀,時限就在準備工作(編譯 helper、`DTE.Version`、讀 Build 窗格)用完。
   - `prepareMs` = 開始讀之前的時間,`readMs` = 最後一次讀取,`callMs` = 整個讀取呼叫(含 busy 重試和等待),`attempts` = 讀了幾次。`callMs` 比 `readMs` 大很多 = 時間在重試。
@@ -1230,7 +1234,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
     | 某一步 `ms` 遠大於時限 | 單一 COM 呼叫卡在 IDE 裡(時限只在呼叫之間檢查) |
 
   - `timing` 是同一次讀取全部步驟合計的文字,`refilters` / `refilterMs` 已包含在 `counts` / `countMs` 裡。
-- **實測的數字(2026-12-01,VS2022 + XAE 4026,PLC 一直寫 log;當時只有合計)**:845 列的清單 37.8 s 沒讀完,其中 33.9 s 是逐列讀 1521 次(每列 22.3 ms;同一批警告列因為有新列進來讀了 3 遍);221 列的清單 17.9 s 沒讀完,逐列讀 725 次 7.8 s(每列 10.8 ms)、`Count` 6.4 s。閒置的 IDE 每列約 2 ms。沒有 log 時 86 列也逾時過一次,那次沒有計時,原因不明。
+- **實測的數字(2026-12-01,VS2022 + XAE 4026,PLC 一直寫 log;當時只有合計)**:845 列的清單 37.8 s 沒讀完,其中 33.9 s 是逐列讀 1521 次(每列 22.3 ms;同一批警告列因為有新列進來讀了 3 遍);221 列的清單 17.9 s 沒讀完,逐列讀 725 次 7.8 s(每列 10.8 ms)、`Count` 6.4 s。閒置的 IDE 每列約 2 ms。沒有 log 時也逾時過一次,那次沒有計時,清單列數也沒有紀錄(結果裡的 `warnings = 86` 是 Build 窗格的警告數),原因不明。
 
 ### ERRORLIST_TRUNCATED
 
@@ -1314,6 +1318,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
   - `Test-TcPlcProject`:solution 只有一個 PLC 時，所有載入列都算它的。有多個 PLC 時，只有 `project` 欄明確是**另一個** PLC(樹節點名或 .plcproj 檔名)的列才排除，放 `data.otherLoadErrorItems` + 一條 `warningTexts`(不會同時出現在 `staleErrorItems`);對不到的、PLC 清單讀不到時，都算這個 PLC 的。
 - **與其他碼並存**:有編譯錯(`LastBuildInfo` > 0)時照舊是 `BUILD_FAILED`,`data.loadErrorItems` 一樣列出,hint 會多一句「另外有 XAE 載入失敗的檔案」。有 library 錯誤時先回 `LIBRARY_UNRESOLVED`。`LastBuildInfo` 讀不到、由 Error List 判定時，載入列(行號 0 / 1)不算編譯錯，結果仍是 `PROJECT_LOAD_ERRORS`;4024 的編譯器列(行號 > 1)照舊讓 build 失敗。這次 build 記下 BUILD_REQUIRED(unverified-build),`Enable-TcConfig` / `Enter-TcPlcOnline` 會拒絕。
 - **已知限制(這個檢查抓不到的)**:
+  - Error List **搜尋框有字或欄位有篩選**,把載入錯誤列藏起來:COM 讀不到,`Test-TcPlcProject` 仍回 `passed = true`(#279 還開著,見 `CODE_NOT_VERIFIED`)。
   - XAE 載入時**沒有在 Error List 留任何列**的損壞：XML 不 well-formed(少結束標籤、未跳脫的 `<` `&`、CDATA 被提早結束)、宣告的編碼與實際不符(例如 UTF-16 檔宣告 `utf-8`)、檔內有非法 UTF-8 位元組、`.plcproj` 列了磁碟上不存在的檔案。物件在樹上變成 itemType 0,但 Check 與 Build 都 0 error(實測 2026-11-13,4026 VS2022,`xae-corrupt-file-behavior.md` 1.1 / 2.2 / 2.3 節)。這類只能靠寫入前的檢查。
   - Error List 讀不到時(`ERRORLIST_UNAVAILABLE`):`Build-TcProject` 本來就是 `codeVerified = null`、不完整;`Test-TcPlcProject` 在 `CheckAllObjects()` 回 True 時一樣是未驗證:`passed = null`、`codeVerified = null`、`CODE_NOT_VERIFIED`(#279,見 `CODE_NOT_VERIFIED` 的「CheckAllObjects」)。
   - 4024 的 `.TcDUT` / `.TcGVL` / `.TcIO` 載入列沒有實測。
@@ -1423,7 +1428,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 - **現象**:`CheckAllObjects()` 回 `False`(`data.passed = false`;語法錯是回 False,不是例外，實測 2026-10-31 4026 VS2022),`data.errorItems` 是 Error List 上除了舊項目(沒有 file 也沒有 code)以外的錯誤列(`codeErrors` / `libraryErrorItems` 分開列),message 列前三筆。`data.passed = null` 加 `data.callError`:CheckAllObjects 丟了例外(手冊 §5.28.2 列 `E_FAIL` `Error_CheckAllObjectsFailed`,probe 沒遇到)或沒回 bool。Error List 讀不到時 `data.errorListError` 有值,message 會寫。
 - **CheckAllObjects 回 True 也可能失敗(#275)**:Error List 有這個 PLC 的 XAE 載入錯誤列(沒有編譯碼、File 是單純的物件檔名、行號 0 / 1)時回 `PROJECT_LOAD_ERRORS`,不是 success,`data.passed = false`、`data.checkReturned = true`;這些列不再當成 `staleErrorItems`。其他 PLC 的載入列放 `data.otherLoadErrorItems`。見 `PROJECT_LOAD_ERRORS`。
-- **CheckAllObjects 回 True 但 Error List 讀不到(#279)**:不是通過也不是失敗,`success = true`、`data.passed = null`、`data.warningCode = CODE_NOT_VERIFIED`。見 `CODE_NOT_VERIFIED`。
+- **CheckAllObjects 回 True 但 Error List 讀不到(#279)**:不是通過也不是失敗,`success = true`、`data.passed = null`、`data.warningCode = CODE_NOT_VERIFIED`。搜尋框或欄位篩選藏住的列擋不到,仍會回 `passed = true`。見 `CODE_NOT_VERIFIED`。
 - **下一步**:依 `data.errorItems` 的 file / line 用 `Get-TcPouCode -PouPath` 讀、`Write-TcPouCode -PouPath` 改，再重跑 `Test-TcPlcProject`;`errorItems` 是空的就用 `Get-TcBuildErrors` 讀 Error List。file 是 `<task>.TcTTO`、line 0 的列(`C0046` / `C0035` / `C0080` / `C0036`)代表 task 呼叫了不存在或不是 PROGRAM 的物件(實測 2026-10-31,`phase2-probe.md` 3.5),用 `Remove-TcTaskProgram -ProgramName <名稱> -PlcTask <task> -DryRun $false` 拿掉。
 
 ### CHECK_UNAVAILABLE

@@ -580,6 +580,26 @@ function Get-TcErrorListComHint {
     return 'COM 呼叫失敗或 IDE 忙(data.comReason):先 GetIdeModalDialog 看有沒有對話框擋著，沒有就稍後重跑 GetBuildErrors。'
 }
 
+function Get-TcCheckUnverifiedNextStep {
+    <#
+    .SYNOPSIS
+        The next step for CheckAllObjects (Test-TcPlcProject) when the Error List could not prove its True, by the COM reason
+        (data.errorListFallbackReason) or 'list-truncated-by-ide'. Own text (refs #279): Get-TcErrorListComHint names parameters of
+        GetBuildErrors that CheckAllObjects does not have, and GetBuildErrors alone does not repeat the check.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()][string]$Reason)
+    $r = [string]$Reason
+    $stopLog = 'PLC 或 target 在寫 log 時先停掉(PlcLogout、SetSystemState 切到 Config,或關掉寫 log 的程式;target 是實機時先問使用者)'
+    if ($r -match '^list-truncated-by-ide') { return "XAE 自己截斷了 Error List,少了哪些列不知道。$stopLog,再 ResetSolution 重新載入專案(載入錯誤列會重寫),然後重跑 CheckAllObjects。不要只清空 Error List:載入錯誤列也會一起不見。" }
+    if ($r -match '^(com-read-failed:(timeout|count-)|com-budget-exceeded|severity-isolation-mismatch|error-level-mismatch)') { return "Error List 沒讀完,或讀的時候還在變。$stopLog,等清單不再增加後重跑 CheckAllObjects。" }
+    if ($r -match '^scope-') { return 'Error List 的範圍不是「整個方案」:請使用者在 IDE 的 Error List 選回整個方案(Entire Solution),再重跑 CheckAllObjects。' }
+    if ($r -match '^(fewer-errors-than-last-build-summary|errors-zero-unverified)') { return 'Error List 的錯誤列比上一次 build 摘要少:先跑 BuildProject 更新摘要,並請使用者確認 Error List 搜尋框和欄位篩選是空的,再重跑 CheckAllObjects。' }
+    if ($r -match '^com-helper-unavailable') { return 'COM 讀取元件編譯失敗(原因在 data.errorListFallbackReason):重跑 CheckAllObjects 也不會好,把這段訊息回報。' }
+    if ($r -match '^errorlist-create-failed') { return 'IDE 沒有 Error List 視窗:請使用者開一次「檢視 > 錯誤清單」(View > Error List),再重跑 CheckAllObjects。' }
+    return '先用 GetIdeModalDialog 看有沒有對話框擋著,等 IDE 閒下來再重跑 CheckAllObjects;持續出現就回報 data.errorListFallbackReason。'
+}
+
 function Get-TcErrorListComAssemblyPaths {
     <#
     .SYNOPSIS
@@ -765,7 +785,7 @@ function Read-TcErrorListCom {
         $restored = $true
         $changed = $false
         # re #345: the numbers of the last attempt are kept (its rows are not: the caller gets no list from a read that was given up)
-        $lastMs = 0; $lastTiming = ''; $lastStage = ''; $lastStages = @(); $lastAll = 0
+        $lastMs = 0; $lastTiming = ''; $lastStage = ''; $lastStages = @(); $lastAll = -1
         if ($null -ne $last) {
             $restored = [bool]$last.FlagsRestored; $changed = [bool]$last.FlagsChanged
             $lastMs = [Math]::Round([double]$last.Ms, 1); $lastTiming = [string]$last.Timing; $lastStage = [string]$last.Stage; $lastAll = [int]$last.AllCount
@@ -926,7 +946,7 @@ function Get-TcErrorListViaCom {
             readMs   = (& $getProp $com 'ms' $null)
             budgetMs = (& $getProp $com 'budgetMs' $null)
             timing   = [string](& $getProp $com 'timing' '')
-            expected = [PSCustomObject]@{ all = (& $getProp $com 'allCount' $null); errors = $(if ([int](& $getProp $com 'errorCount' -1) -ge 0) { [int]$com.errorCount } else { $null }); warnings = $(if ([int](& $getProp $com 'warningCount' -1) -ge 0) { [int]$com.warningCount } else { $null }); messages = $(if ([int](& $getProp $com 'messageCount' -1) -ge 0) { [int]$com.messageCount } else { $null }) }
+            expected = [PSCustomObject]@{ all = $(if ([int](& $getProp $com 'allCount' -1) -ge 0) { [int]$com.allCount } else { $null }); errors = $(if ([int](& $getProp $com 'errorCount' -1) -ge 0) { [int]$com.errorCount } else { $null }); warnings = $(if ([int](& $getProp $com 'warningCount' -1) -ge 0) { [int]$com.warningCount } else { $null }); messages = $(if ([int](& $getProp $com 'messageCount' -1) -ge 0) { [int]$com.messageCount } else { $null }) }
             rowsRead = (@($com.errors).Count + @($com.warnings).Count + @($com.messages).Count)
             prepareMs = $prepareMs
             callMs   = (& $getProp $com 'callMs' $null)
@@ -1070,7 +1090,7 @@ function Get-TcErrorListViaCom {
 }
 
 # re #345: after a build the Error List can keep growing (a PLC / target that writes log rows into it). The row-by-row read of a list
-# that grows never ends (30 s for 86 rows), so Build-TcProject first waits until the row count stands still.
+# that grows does not end (measured 2026-12-01: still not read 36 s after the build, number of rows unknown), so Build-TcProject first waits until the row count stands still.
 $script:TcErrorListSettlePollMs = 1000       # one Count read per poll
 $script:TcErrorListSettleStableMs = 5000     # the count must not change for this long
 $script:TcErrorListSettleMaxMs = 30000       # give up after this long (ERRORLIST_NOT_SETTLED)
