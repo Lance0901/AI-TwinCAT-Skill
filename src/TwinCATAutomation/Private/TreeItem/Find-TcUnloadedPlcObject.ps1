@@ -1,6 +1,9 @@
-# refs #279: the last check before CheckAllObjects (Test-TcPlcProject) may say passed = true. An object whose file XAE could not load has
-# ItemType 0 in the project tree. Measured 2026-12-16, 4026 VS2022, 5 kinds of damage: all 5 were seen in the tree, two of them (no
+# refs #279: the last check before CheckAllObjects (Test-TcPlcProject) may say passed = true. An object whose file XAE could not load shows
+# ItemType 0 in GetProjectTree. Measured 2026-12-16, 4026 VS2022, 5 kinds of damage: all 5 showed 0 there, two of them (no
 # <Declaration> element, no </Declaration> end tag) while CheckAllObjects returned True and the Error List had no row about them.
+# NOT known: GetProjectTree does [int]$item.ItemType, and PowerShell turns a getter that throws into $null and that into 0, so the 0 may be a
+# real 0 or an exception. Here the first is 'unloaded', the second 'node-unreadable' (not verified); neither is a pass.
+# This walk itself has not run on an IDE yet (unit tests only).
 #
 # Time limit: a whole solution (4975 nodes, 3 PLC projects) took 64.6 / 32.7 / 32.5 s through Get-TcProjectTree (measured 2026-12-16), which
 # reads Name / PathName / ItemType / ItemSubType / ChildCount / Child(i) per node. This walk reads ItemType / ChildCount / Child(i) of ONE PLC
@@ -11,7 +14,7 @@ $script:TcTreeScanMaxDepth = 64          # levels below the project node; the de
 function Find-TcUnloadedPlcObject {
     <#
     .SYNOPSIS
-        Walks the tree below a '<Plc> Project' node and returns the objects XAE could not load (ItemType 0):
+        Walks the tree below a '<Plc> Project' node and returns the objects with ItemType 0 (XAE could not load them):
         { complete; reason; nodes; sec; maxSec; unloaded[] (tree paths); unreadable[] (at most 20 tree paths) }.
     .DESCRIPTION
         complete = $true only when every node was reached and read within the limits; anything else has a reason and proves nothing:

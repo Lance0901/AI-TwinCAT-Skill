@@ -1,7 +1,7 @@
 function Test-TcPlcProject {
     <#
     .SYNOPSIS
-        Checks the syntax of EVERY object of the PLC project (ITcPlcIECProject2.CheckAllObjects), also the ones no build compiles; returns the Error List rows like BuildProject. Rows XAE wrote while loading a project file (no compiler code, File = a bare object file) make it PROJECT_LOAD_ERRORS (passed false) even when CheckAllObjects returns True (#275). Before it passes, the project tree of this PLC is walked: an object XAE could not load (item type 0, data.unloadedObjects) is PROJECT_LOAD_ERRORS too. True while the Error List cannot be read, XAE cut it short, or the walk did not finish is NOT a pass: success with passed null, codeVerified null, warningCode CODE_NOT_VERIFIED (#279); only passed true is a pass. Generates no code, never changes BUILD_REQUIRED.
+        Checks the syntax of EVERY object of the PLC project (ITcPlcIECProject2.CheckAllObjects), also the ones no build compiles; returns the Error List rows like BuildProject. Rows XAE wrote while loading a project file (no compiler code, File = a bare object file) make it PROJECT_LOAD_ERRORS (passed false) even when CheckAllObjects returns True (#275). Before it passes, the project tree of this PLC is walked: an object with item type 0 (not loaded by XAE, data.unloadedObjects) is PROJECT_LOAD_ERRORS too (new, unit tested only, not yet run on an IDE). True while the Error List cannot be read, XAE cut it short, or the walk did not finish is NOT a pass: success with passed null, codeVerified null, warningCode CODE_NOT_VERIFIED (#279); only passed true is a pass. Generates no code, never changes BUILD_REQUIRED.
     .DESCRIPTION
         Use it after editing code that nothing calls yet (a new function block, a library project):
         Build-TcProject only compiles the objects that are referenced, so a syntax error in an
@@ -49,7 +49,8 @@ function Test-TcPlcProject {
         The project tree (refs #279, Find-TcUnloadedPlcObject): when everything else says pass, the tree below '<Plc> Project' is
         walked and every item type read. Item type 0 = XAE could not load the object -> PROJECT_LOAD_ERRORS, data.passed = $false,
         data.unloadedObjects = the tree paths (no Error List row needed: measured 2026-12-16, 4026 VS2022, a .TcPOU without the
-        <Declaration> element or without the </Declaration> end tag gives True and no row). Walk not finished (time limit 120 s, a
+        <Declaration> element or without the </Declaration> end tag gives True and no row, GetProjectTree shows item type 0; this
+        walk itself has not run on an IDE yet, and the 0 may also be a property read that failed -> not verified). Walk not finished (time limit 120 s, a
         node that cannot be read, IDE busy) -> NOT verified as below, data.treeScan.reason. Not walked when the result is already
         failed or not verified. data.treeScan { complete; reason; nodes; sec; maxSec; unreadable }.
         By design this also covers load rows hidden from COM by the Error List search box or a column filter (0/0/0 with 6 errors
