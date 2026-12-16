@@ -128,12 +128,26 @@ describe('validateParams', () => {
 });
 
 describe('computeTimeoutMs', () => {
-  // #354: what EnableConfig does outside TimeoutSec (platform switch + rebuild, checks, diagnostics) keeps 480 s
-  test('#354 EnableConfig: TimeoutSec + 480 s, also when TimeoutSec is given', () => {
-    const t = { name: 'EnableConfig', timeoutMs: 780000 };
-    assert.equal(computeTimeoutMs(t, {}), 780000);
-    assert.equal(computeTimeoutMs(t, { TimeoutSec: 120 }), 780000);
-    assert.equal(computeTimeoutMs(t, { TimeoutSec: 900 }), 1380000);
+  // #354: what EnableConfig does outside TimeoutSec / ActivateTimeoutSec (platform switch + rebuild, checks, diagnostics): 1100 s
+  test('#354 EnableConfig: the larger of TimeoutSec / ActivateTimeoutSec + 1100 s', () => {
+    const t = { name: 'EnableConfig', timeoutMs: 1400000 };
+    assert.equal(computeTimeoutMs(t, {}), 1400000);
+    assert.equal(computeTimeoutMs(t, { TimeoutSec: 120 }), 1400000);
+    assert.equal(computeTimeoutMs(t, { TimeoutSec: 900 }), 2000000);
+    assert.equal(computeTimeoutMs(t, { ActivateTimeoutSec: 3600 }), 4700000, 'without Force Activate is bounded by ActivateTimeoutSec only');
+    assert.equal(computeTimeoutMs(t, { Force: true, TimeoutSec: 900, ActivateTimeoutSec: 600 }), 2000000);
+    assert.equal(computeTimeoutMs({ name: 'Other', timeoutMs: 120000 }, { ActivateTimeoutSec: 3600 }), 120000);
+  });
+  // #354: the test cases of RunTestCycle come on top of the fixed steps: wait + 10 s per read / write
+  test('#354 RunTestCycle: timeoutMs + wait and reads / writes of every test case', () => {
+    const t = { name: 'RunTestCycle', timeoutMs: 2820000 };
+    const a = [{ Path: 'MAIN.n', Expected: 1 }];
+    assert.equal(computeTimeoutMs(t, { TestCases: [] }), 2820000);
+    assert.equal(computeTimeoutMs(t, { TestCases: [{ waitUntil: [{ Path: 'x' }], waitTimeoutMs: 600000, assertions: a }] }), 2820000 + 600000 + 20000);
+    assert.equal(computeTimeoutMs(t, { TestCases: [{ waitUntil: { Path: 'x' }, assertions: a }] }), 2820000 + 5000 + 20000, 'default waitTimeoutMs 5000, one condition');
+    assert.equal(computeTimeoutMs(t, { TestCases: [{ waitMs: 1000, setup: a, teardown: a, assertions: a }, { WaitMs: 2000, Assertions: a }] }), 2820000 + 1000 + 30000 + 2000 + 10000);
+    assert.equal(computeTimeoutMs(t, { TestCases: [null, { waitMs: 'x' }, { waitMs: -5 }] }), 2820000);
+    assert.equal(computeTimeoutMs(t, { TestCases: Array(20).fill({ waitUntil: a, waitTimeoutMs: 600000 }) }), MAX_CALL_TIMEOUT_MS);
   });
   test('BuildProject gets a 135 s grace after TimeoutSec (Error List read after the build #107 / #138, pre-build modal gate #352)', () => {
     assert.equal(computeTimeoutMs({ name: 'BuildProject', timeoutMs: 735000 }, { TimeoutSec: 900 }), 1035000);
@@ -330,7 +344,34 @@ describe('cmdlet name rewriting in hints', () => {
       assert.equal(def, 300);
       assert.equal(e.inputSchema.properties.TimeoutSec.default, def);
       assert.equal(e.timeoutMs, computeTimeoutMs({ name: 'EnableConfig', timeoutMs: 1000 }, { TimeoutSec: def }));
-      assert.ok(catalogReal.get('RunTestCycle').timeoutMs >= 1080000);
+      // every limit below is read from the module source, so a changed step limit fails here
+      const root = path.join(pub, '..');
+      const pick = (file, re) => {
+        const v = Number(re.exec(fs.readFileSync(path.join(root, file), 'utf8'))?.[1]);
+        assert.ok(Number.isFinite(v) && v > 0, `${re} not found in ${file}`);
+        return v;
+      };
+      const build = 'Public/Build-TcProject.ps1';
+      const el = 'Private/Get-TcErrorListCom.ps1';
+      const scan = 5 + 60 + pick(build, /\[int\]\$ModalScanTimeoutSec = (\d+)/) + 5; // cold bridge: 5 s + 60 s prepare, retry + 5 s prepare
+      const buildSec = scan
+        + pick(build, /-OperationName 'SolutionBuild\.Build' -TimeoutSec (\d+)/)
+        + pick(build, /\[int\]\$TimeoutSec = (\d+)/)
+        + pick(el, /\$script:TcErrorListSettleMaxMs = (\d+)/) / 1000
+        + pick(el, /\$script:TcBuildErrorListReadTimeoutSec = (\d+)/);
+      assert.equal(buildSec, 880);
+      // EnableConfig: rebuild after the platform switch + the scan before Activate without Force + 90 s margin
+      assert.equal(e.timeoutMs, (def + buildSec + scan + 90) * 1000);
+      // RunTestCycle: Build + EnableConfig + login + port 851 + PLC Run (set, wait) + PLC Stop + 120 s margin
+      const cycle = 'Public/Invoke-TcTestCycle.ps1';
+      const setState = pick('Public/Set-TcPlcState.ps1', /\[int\]\$TimeoutSec = (\d+)/);
+      const login = pick(cycle, /\$loginBudgetSec = (\d+)/);
+      const fixed = buildSec + e.timeoutMs / 1000 + login
+        + pick(cycle, /\$waitPort = .* -TargetState Any -TimeoutSec (\d+)/) + setState
+        + pick(cycle, /\$waitRun = .* -TargetState Run -TimeoutSec (\d+)/) + setState + 120;
+      const cyc = catalogReal.get('RunTestCycle');
+      assert.equal(cyc.timeoutMs, fixed * 1000);
+      assert.match(cyc.description, new RegExp(`timeout ${fixed} s`));
       const src = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'TwinCATAutomation', 'Private', 'New-TcPlcObject.ps1'), 'utf8');
       const deadline = Number(/\$script:TcPlcObjectCallDeadlineSec\s*=\s*(\d+)/.exec(src)?.[1]);
       for (const name of ['AddPou', 'AddDut', 'AddGvl', 'AddInterface', 'AddPouMember']) {
@@ -339,6 +380,18 @@ describe('cmdlet name rewriting in hints', () => {
         assert.equal(t.timeoutMs, (deadline + 60 + 30) * 1000, name); // + Project.Save 60 s + margin 30 s
       }
       assert.deepEqual([e.inputSchema.properties.ModalScanTimeoutSec.minimum, e.inputSchema.properties.ModalScanTimeoutSec.maximum], [1, 60]);
+    });
+
+    // #354: a client timeout copied from the docs must not be shorter than the longest tool timeout
+    test('#354 MCP_TOOL_TIMEOUT / SDK timeout examples are longer than every tool timeout', () => {
+      const root = path.join(__dirname, '..', '..');
+      const longest = Math.max(...[...catalogReal.values()].map((t) => t.timeoutMs ?? 0));
+      for (const [file, count] of [['README.md', 2], ['README.zh-TW.md', 2], ['docs/setup-mcp.md', 2], ['mcp-server/README.md', 2]]) {
+        const lines = fs.readFileSync(path.join(root, file), 'utf8').split('\n').filter((l) => /MCP_TOOL_TIMEOUT|resetTimeoutOnProgress: true, timeout/.test(l));
+        const values = lines.flatMap((l) => [...l.matchAll(/\b(\d{6,})\b/g)].map((m) => Number(m[1])));
+        assert.ok(values.length >= count, `${file}: ${values.length} examples found`);
+        for (const v of values) assert.ok(v > longest, `${file}: example ${v} ms <= ${longest} ms`);
+      }
     });
 
     // #321 review M1: the module stops starting dialog scans and COM calls at its own call deadline

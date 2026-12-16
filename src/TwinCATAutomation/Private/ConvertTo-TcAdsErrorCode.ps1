@@ -124,7 +124,7 @@ $script:TcErrorHints['TEMPLATE_NOT_FOUND'] = '找不到 TwinCAT 專案 template(
 
 # task 1.3 (complete-automation-interface): I/O scan and variable link (TE1000 v1.7.0 6.6.2, 5.1.1.2, 5.1.1.8, 5.1.3.4)
 $script:TcErrorHints['IO_SCAN_REQUIRES_CONFIG'] = 'I/O scan 需要 TwinCAT 在 Config mode(TE1000 6.6.2 Requirements);data.state 是目前狀態。先 Set-TcSystemState -State Config 再重跑 Invoke-TcIoScan(本機 UmRT 切 Config 可能 crash,#21,見 troubleshooting「已知限制」);掃完用 Enable-TcConfig -Force 回 Run'
-$script:TcErrorHints['MODAL_SCAN_INCOMPLETE'] = 'modal dialog 掃描沒有完成(data.modalScan.reason:timeout = UI Automation 掃描超過 -TimeoutSec;prepare-timeout = 載入 UIA / 編譯掃描用型別逾時;error = 掃描失敗),所以「IDE 有沒有 dialog」是未知，不是沒有;原本的操作沒有執行(或結果未驗證)。用 Get-TcIdeModalDialog -TimeoutSec 15(MCP:GetIdeModalDialog TimeoutSec=15)再掃一次:data.scanComplete = true 且 dialog = null 才代表沒有 dialog,有 dialog 依 kind 處理(reload-prompt → Reset-TcSolution);確認後重跑原本的指令。機器忙(CPU 滿載)時掃描會變慢，仍逾時就先等負載降下來。見 docs/troubleshooting.md「MODAL_SCAN_INCOMPLETE」'
+$script:TcErrorHints['MODAL_SCAN_INCOMPLETE'] = 'modal dialog 掃描沒有完成(data.modalScan.reason:timeout = UI Automation 掃描超過 -TimeoutSec;prepare-timeout = 載入 UIA / 編譯掃描用型別逾時;error = 掃描失敗),所以「IDE 有沒有 dialog」是未知，不是沒有;原本的操作沒有執行(或結果未驗證)。用 Get-TcIdeModalDialog -TimeoutSec 60(MCP:GetIdeModalDialog TimeoutSec=60)再掃一次:data.scanComplete = true 且 dialog = null 才代表沒有 dialog,有 dialog 依 kind 處理(reload-prompt → Reset-TcSolution);確認後重跑原本的指令。機器忙(CPU 滿載)時掃描會變慢，仍逾時就先等負載降下來。見 docs/troubleshooting.md「MODAL_SCAN_INCOMPLETE」'
 # Caller-specific fragments appended to a hint (not hint keys, so no troubleshooting heading of
 # their own; they extend MODAL_SCAN_INCOMPLETE / IDE_BLOCKED_*). Kept here so hint text stays in
 # one language and in one file (#42 review). <pid> is replaced by the caller.
@@ -141,7 +141,9 @@ $script:TcHintFragments = @{
     # #354: Enable-TcConfig (-ModalScanTimeoutSec, the retry of the scan at every gate); <sec> is replaced by the caller
     'MODAL_SCAN_INCOMPLETE_ENABLE'       = 'Enable-TcConfig 每個檢查點第二次掃描的上限是 -ModalScanTimeoutSec <sec>(1..60,預設 60),而且共用整個呼叫的 -TimeoutSec。data.modalScan.reason = timeout 而重掃確認沒有 dialog 時看 data.modalScan.timeoutSec:小於 <sec> 是總時間快用完，加大 -TimeoutSec;等於 <sec> 且 <sec> 小於 60 就加 -ModalScanTimeoutSec 60;已經是 60 就是 IDE 正忙，等它忙完。data.lifecycleBlock 有值時不要直接重跑：先把 data.steps 和重掃結果給使用者看，同意後才 Clear-TcLifecycleBlock。'
     # #354: Add-TcPou / Add-TcDut / Add-TcGvl / Add-TcInterface, the scan before Project.Save (the object exists already)
-    'MODAL_SCAN_INCOMPLETE_SAVE'         = '這裡不要重跑原本的指令：物件已建在 XAE 記憶體(data.objectPath),只有專案檔(.plcproj)還沒存，重跑會回「已存在」。重掃確認沒有 dialog 後，請使用者在 XAE 對該 PLC 專案按右鍵 Save,再用 Get-TcProjectTree -PlcOnly 確認物件還在，最後 Build-TcProject;存檔前不要關 solution、不要 Reset-TcSolution,會丟掉這個物件。'
+    'MODAL_SCAN_INCOMPLETE_SAVE'         = '這裡不要重跑原本的指令：物件已建在 XAE 記憶體(data.objectPath),只有專案檔(.plcproj)還沒存，重跑會回「已存在」。重掃確認沒有 dialog 後，請使用者在 XAE 對該 PLC 專案按右鍵 Save,再用 Get-TcProjectTree -PlcOnly 確認物件還在，最後 Build-TcProject;存檔前先不要關 solution,也不要 Reset-TcSolution:這個物件還沒寫進 .plcproj,不存就關可能不會留下(手動關時 XAE 會問要不要存,InfoSys https://infosys.beckhoff.com/content/1033/tc3_plc_intro/2530694283.html;#76 記錄過一次 Solution.Close 不存檔的情況)。'
+    # #354: Invoke-TcTestCycle, the login after a good Enable-TcConfig -Force failed; put BEFORE the hint of Enter-TcPlcOnline
+    'TESTCYCLE_LOGIN_FAILED'             = 'PLC 沒有被停下：現在的狀態看 data.plcState(Run = 仍在執行)。不要重跑 Invoke-TcTestCycle(加 -SkipBuild 也一樣),會再重啟一次 TwinCAT。Enable-TcConfig -Force 已經登入過並讀回 Run,測試走 ADS,不用再登入。照下面的原因處理完、data.plcState 是 Run 時:Connect-TcAds → 每個 test case 各跑一次 Invoke-TcTest -TestCase <case>;要停 PLC 用 Set-TcPlcState -State Stop。下面若寫「重跑原本的指令」,指的是這次登入，不是整個測試流程。登入失敗的原因:'
     'MODAL_SCAN_INCOMPLETE_TREEITEM_MAX' = '這次的掃描已經用上限 -ModalScanTimeoutSec 60:重掃確認沒有 dialog 卻仍逾時(或 reason = no-budget),先等機器負載降下來再重跑 <cmd>。'
     'IDE_BLOCKED_SCAN_INCOMPLETE'   = '先重掃:Get-TcIdeModalDialog -ProcessId <pid> -TimeoutSec 15(這個 IDE 的 dialog 掃描沒有完成,data.modalScan)。'
     # #196: other-session with hostState gone

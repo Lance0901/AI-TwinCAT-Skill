@@ -1323,40 +1323,56 @@ function Enable-TcConfig {
 
     # 6b. verify: final readback of the system and every PLC port + modal dialog check
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $sysState = $null
-    $sysErr = $null
-    $probe = $null
-    try {
-        $probe = New-TcAdsClient -AmsNetId $netId -Port 10000
-        $sysState = $probe.ReadState().AdsState.ToString()
-    }
-    catch { $sysErr = $_.Exception.Message }
-    finally { if ($null -ne $probe) { try { $probe.Dispose() } catch { } } }
-    # #114 N1: an unreachable port 10000 is not a read-back state (empty, the note says why)
-    $reachedState = $(if ($sysState) { $sysState } else { $null })
-    $reachedNote = $(if ($sysState) { $null } else { 'unreachable' })
-    $plcChecks = @()
-    $bad = @()
-    if ($sysState -ne 'Run') { $bad += "system (port 10000) $(if ($sysState) { $sysState } else { "unreachable: $sysErr" })" }
-    foreach ($p in $plcs) {
-        $st = $null
+    # One read of port 10000 and every PLC port: @{ System; Plcs; Bad }; sets the state of each entry of $plcs.
+    function Read-TcVerifyState {
+        $sysState = $null
+        $sysErr = $null
         $probe = $null
         try {
-            $probe = New-TcAdsClient -AmsNetId $netId -Port ([int]$p.adsPort)
-            $st = $probe.ReadState().AdsState.ToString()
+            $probe = New-TcAdsClient -AmsNetId $netId -Port 10000
+            $sysState = $probe.ReadState().AdsState.ToString()
         }
-        catch { $st = $null }
+        catch { $sysErr = $_.Exception.Message }
         finally { if ($null -ne $probe) { try { $probe.Dispose() } catch { } } }
-        $p.state = $st
-        $plcChecks += [PSCustomObject]@{ name = $p.name; adsPort = $p.adsPort; state = $st }
-        if (-not $NoLogin -and $st -ne 'Run') { $bad += "PLC '$($p.name)' port $($p.adsPort) $(if ($st) { $st } else { 'unreachable' })" }
+        $plcChecks = @()
+        $bad = @()
+        if ($sysState -ne 'Run') { $bad += "system (port 10000) $(if ($sysState) { $sysState } else { "unreachable: $sysErr" })" }
+        foreach ($p in $plcs) {
+            $st = $null
+            $probe = $null
+            try {
+                $probe = New-TcAdsClient -AmsNetId $netId -Port ([int]$p.adsPort)
+                $st = $probe.ReadState().AdsState.ToString()
+            }
+            catch { $st = $null }
+            finally { if ($null -ne $probe) { try { $probe.Dispose() } catch { } } }
+            $p.state = $st
+            $plcChecks += [PSCustomObject]@{ name = $p.name; adsPort = $p.adsPort; state = $st }
+            if (-not $NoLogin -and $st -ne 'Run') { $bad += "PLC '$($p.name)' port $($p.adsPort) $(if ($st) { $st } else { 'unreachable' })" }
+        }
+        @{ System = $sysState; Plcs = $plcChecks; Bad = $bad }
     }
+    $vs = Read-TcVerifyState
+    # #114 N1: an unreachable port 10000 is not a read-back state (empty, the note says why)
+    $reachedState = $(if ($vs.System) { $vs.System } else { $null })
+    $reachedNote = $(if ($vs.System) { $null } else { 'unreachable' })
     $plcState = $plcs[0].state
     # #42: success only after a COMPLETE scan found no dialog. One retry with a larger budget
     # before an incomplete scan fails the readback (the first scan may have paid a cold start).
     # The retry shares the one -TimeoutSec of the whole call: Min(-ModalScanTimeoutSec, remaining)
     # (#354: was Min(15, remaining)); under 1 s left the first (incomplete) result stands.
     $dlg = Find-TcCycleModalDialog -Step 'verify' -RetryAnyReason
+    # #354: the scan can take more than a minute, so a good state is read once more after it and that read
+    # decides; a state that was already bad before the scan stays the failure.
+    if (@($vs.Bad).Count -eq 0) {
+        $vs = Read-TcVerifyState
+        $reachedState = $(if ($vs.System) { $vs.System } else { $null })
+        $reachedNote = $(if ($vs.System) { $null } else { 'unreachable' })
+        $plcState = $plcs[0].state
+    }
+    $sysState = $vs.System
+    $plcChecks = @($vs.Plcs)
+    $bad = @($vs.Bad)
     $dlgScanIncomplete = Test-TcModalScanIncomplete $dlg
     $dlgInfo = if ($null -ne $dlg -and -not $dlgScanIncomplete) { [PSCustomObject]@{ title = [string]$dlg.Title; text = [string]$dlg.Text } } else { $null }
     $onlyScanBad = ($bad.Count -eq 0 -and $dlgScanIncomplete)
