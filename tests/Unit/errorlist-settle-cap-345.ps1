@@ -94,7 +94,11 @@ namespace TcAutomation
         public string Enter = "";         // "3:W,5:E": a warning / an error row arrives when the 3rd / 5th view (a button change, or the first one) is first counted
         public int Views;                 // how many views were counted so far
         public string ViewLog = "";       // the views in order: A = all on, E / W / M = one severity
-        public int HideErrorViews;        // the first n 'only errors' views miss the last error row (the IDE has not filtered to the end)
+        public int HideErrorViews;        // the first n 'only errors' views miss the last HideRows error rows (the IDE has not filtered to the end)
+        public int HideRows = 1;
+        public int HideErrorMs;           // every 'only errors' view misses them for this long, counted from its first Count (the list is filtered then)
+        public int ErrorAtCount;          // an error row arrives just before this Count call
+        public int CountCalls;
         public int LagCounts;             // after a button change this many Counts (and the rows) are still those of the view before
         public int AllShort;              // this many Counts of the all-on view say one row less (a list that lags: the sum check fails)
     }
@@ -104,6 +108,7 @@ namespace TcAutomation
         readonly RowsState st;
         System.Collections.Generic.List<string> shown = new System.Collections.Generic.List<string>();
         int lastView = -1, errorViews, lagLeft;
+        System.Diagnostics.Stopwatch viewClock = new System.Diagnostics.Stopwatch();
         public RowsSource(RowsState s) { st = s; }
         public bool Open(out string caption) { caption = "Error List"; return true; }
         public bool Create(out string caption) { caption = "Error List"; return true; }
@@ -127,8 +132,10 @@ namespace TcAutomation
         {
             if (st.CountDelayMs > 0 && st.SlowView == View()) System.Threading.Thread.Sleep(st.CountDelayMs);
             if (st.EveryCountDelayMs > 0) System.Threading.Thread.Sleep(st.EveryCountDelayMs);
+            if (++st.CountCalls == st.ErrorAtCount) st.Errs.Add("late");
             if (View() != lastView)
             {
+                viewClock.Restart();
                 bool first = lastView < 0;
                 lastView = View(); st.Views++; st.ViewLog += "EWMA"[lastView];
                 if (lastView == 0) errorViews++;
@@ -140,7 +147,8 @@ namespace TcAutomation
             }
             if (lagLeft > 0) { lagLeft--; return shown.Count; }
             shown = Current();
-            if (lastView == 0 && errorViews <= st.HideErrorViews) shown.RemoveAt(shown.Count - 1);
+            if (lastView == 0 && (errorViews <= st.HideErrorViews || viewClock.ElapsedMilliseconds < st.HideErrorMs))
+                for (int h = 0; h < st.HideRows && shown.Count > 0; h++) shown.RemoveAt(shown.Count - 1);
             if (st.AllShort > 0 && View() == 3) { st.AllShort--; return shown.Count - 1; }
             return shown.Count;
         }
@@ -320,7 +328,9 @@ try {
     Check 'S5 every field of the stages adds up to the total of the timing text' ($off.Count -eq 0) ($off -join '; ')
 
     # --- G: rows that arrive during the read ---
-    function New-BuildOptions([int]$MinMs = 0) { $o = New-ReadOptions -Cap 500; $o.FetchMessages = $false; $o.ConfirmErrors = $true; $o.ConfirmMinMs = $MinMs; $o }
+    function New-BuildOptions([int]$MinMs = 0, [switch]$Always) { $o = New-ReadOptions -Cap 500; $o.FetchMessages = $false; $o.ConfirmErrors = $true; $o.ConfirmMinMs = $MinMs; $o.ConfirmAlways = [bool]$Always; $o }
+    # what a caller would take: ok and (confirmed, or the sum fits)
+    function Taken($r) { $r.Ok -and ($r.ErrorsConfirmed -or $r.ErrorCount + $r.WarningCount + $r.MessageCount -eq $r.AllCount) }
     function RJ($r, $s) { J @{ ok = $r.Ok; reason = $r.Reason; confirmed = $r.ErrorsConfirmed; warnChanged = $r.WarningsChanged; all = $r.AllCount; e = $r.ErrorCount; w = $r.WarningCount; rows = @($r.Errors | ForEach-Object { $_.Description }); views = $s.ViewLog; stages = (Names $r) } }
     $one = 'open,all-count,errors,warnings,messages,recount,restore'
     $s = Reset-Rows -Errors 7 -Warnings 10
@@ -362,14 +372,13 @@ try {
     $r = [TcAutomation.Fakes]::Read((New-BuildOptions))
     Check 'G6 every button change shows the view before for 2 Counts (4024: the list follows late): no row of another severity among the errors' ((-not $r.Ok) -or ($r.ErrorCount -eq 3 -and @($r.Errors | Where-Object { $_.Description -notmatch '^E:' }).Count -eq 0)) (RJ $r $s)
     $bad = @()
-    foreach ($lag in 1..6 + 1000) { foreach ($enter in '', '3:W', '3:W,5:W', '2:W,3:W,4:W,5:W') { foreach ($ne in 0, 1, 7) { foreach ($nw in 0, 1, 7, 12) { foreach ($min in 0, 5) {
+    foreach ($lag in 1, 3, 6, 1000) { foreach ($enter in '', '3:W', '2:W,3:W,4:W,5:W') { foreach ($ne in 0, 1, 7) { foreach ($nw in 0, 7, 12) { foreach ($always in $false, $true) {
         $s = Reset-Rows -Errors $ne -Warnings $nw
         $s.Enter = $enter; $s.LagCounts = $lag
-        $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs $min))
-        # what a caller would take: ok and (confirmed, or the sum fits)
-        if ($r.Ok -and ($r.ErrorsConfirmed -or $r.ErrorCount + $r.WarningCount + $r.MessageCount -eq $r.AllCount) -and $r.ErrorCount -ne $ne) { $bad += "lag $lag enter '$enter' e $ne w $nw min ${min}: $($r.ErrorCount) errors ($($s.ViewLog))" }
+        $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 5 -Always:$always))
+        if ((Taken $r) -and $r.ErrorCount -ne $ne) { $bad += "lag $lag enter '$enter' e $ne w $nw always ${always}: $($r.ErrorCount) errors ($($s.ViewLog))" }
     } } } } }
-    Check 'G6 no mix of lag (1..6 Counts, or for ever) and arriving log rows gives a wrong number of errors that a caller would take' ($bad.Count -eq 0) ($bad[0..4] -join '; ')
+    Check 'G6 no mix of lag (1 / 3 / 6 Counts, or for ever) and arriving log rows gives a wrong number of errors that a caller would take' ($bad.Count -eq 0) ($bad[0..4] -join '; ')
 
     # the warnings never stand still
     $s = Reset-Rows -Errors 2 -Warnings 20
@@ -384,19 +393,55 @@ try {
     # the list never stood still before the read: two Error reads at least MinMs apart, also when the sum fits
     $s = Reset-Rows -Errors 2 -Warnings 3
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 400))
-    Check 'G8 ConfirmMinMs: the Error rows are read twice, 400 ms apart, although the sum fits' ($r.Ok -and $r.ErrorsConfirmed -and $sw.ElapsedMilliseconds -ge 400 -and $s.ViewLog.StartsWith('AEWMAE')) (RJ $r $s)
+    $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 400 -Always))
+    Check 'G8 ConfirmAlways: the Error rows are read twice, 400 ms apart, although the sum fits' ($r.Ok -and $r.ErrorsConfirmed -and $sw.ElapsedMilliseconds -ge 400 -and $s.ViewLog.StartsWith('AEWMAE')) (RJ $r $s)
     $s = Reset-Rows -Errors 2 -Warnings 3
     $s.Enter = '6:E,11:E'
-    $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 50))
+    $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 50 -Always))
     Check 'G8 an error row arrives between the two Error reads, in both rounds: not ok' (-not $r.Ok -and $r.Reason -eq 'count-unstable') (RJ $r $s)
     $s = Reset-Rows -Errors 2 -Warnings 3
-    $o = New-BuildOptions -MinMs 5000; $o.MaxMs = 300; $o.CapMs = 300
+    $o = New-BuildOptions -MinMs 5000 -Always; $o.MaxMs = 300; $o.CapMs = 300
     $r = [TcAutomation.Fakes]::Read($o)
     Check 'G8 no time left for the second read: timeout, not ok' (-not $r.Ok -and $r.Reason -eq 'timeout') (RJ $r $s)
     $s = Reset-Rows -Errors 600 -Warnings 3
-    $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 1))
+    $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 1 -Always))
     Check 'G9 more error rows than the cap cannot be confirmed (only 500 were read)' (-not $r.Ok -and -not $r.ErrorsConfirmed) (RJ $r $s)
+
+    # G11 the Error view lacks a row or two and log rows hide it in the sum (review B1, a load error row: no build summary knows it)
+    foreach ($hide in 1, 2) {
+        $s = Reset-Rows -Errors 3 -Warnings 10
+        $s.Enter = '3:W,3:W,3:W,5:W'; $s.HideErrorViews = 1; $s.HideRows = $hide
+        $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 20))
+        Check "G11 $hide row(s) missing in the first Error view only: never taken without them" (-not (Taken $r) -or $r.ErrorCount -eq 3) (RJ $r $s)
+        $s = Reset-Rows -Errors 3 -Warnings 10
+        $s.Enter = '3:W,3:W,3:W,5:W,9:W,9:W,9:W,11:W'; $s.HideErrorMs = 300; $s.HideRows = $hide
+        $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 800))
+        Check "G11 $hide row(s) missing for 300 ms after EVERY change to the Error view: the second look waits 800 ms in that view, sees them -> not taken without them" (-not (Taken $r) -or $r.ErrorCount -eq 3) (RJ $r $s)
+    }
+    $s = Reset-Rows -Errors 3 -Warnings 10
+    $s.Enter = '3:W,3:W,3:W,5:W'; $s.HideErrorViews = 1000
+    $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 20))
+    Check 'G11 KNOWN LIMIT, not a wanted result: the row is missing in every Error view however long it is shown -> confirmed with 2 of 3 rows, the reader cannot tell (change this check when something else catches it)' ($r.Ok -and $r.ErrorsConfirmed -and $r.ErrorCount -eq 2) (RJ $r $s)
+    $s = Reset-Rows -Errors 3 -Warnings 10
+    $s.Enter = '3:W'; $s.HideErrorViews = 1000
+    $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 20))
+    Check 'G11 KNOWN LIMIT (older than #345, the same on master): one error row missing and exactly one log row arriving make the sum fit the first all-on count -> taken with 2 of 3 rows' ($r.Ok -and -not $r.ErrorsConfirmed -and (Taken $r) -and $r.ErrorCount -eq 2) (RJ $r $s)
+    # G12 the wait of the second look costs nothing when the sum fits
+    foreach ($enter in '', '3:W') {
+        $s = Reset-Rows -Errors 3 -Warnings 10
+        $s.Enter = $enter
+        $r = [TcAutomation.Fakes]::Read((New-BuildOptions -MinMs 4000))
+        Check "G12 the sum fits (at once, or after the second all-on count; enter '$enter'): no second look, no wait" ($r.Ok -and -not $r.ErrorsConfirmed -and $r.Ms -lt 2000 -and $s.ViewLog -notmatch 'E.*E') (RJ $r $s)
+    }
+    # G13 an error row arrives after the rows of the second look were read, before its last Count
+    $s = Reset-Rows -Errors 3 -Warnings 10
+    $s.Enter = '3:W,5:W'
+    $r = [TcAutomation.Fakes]::Read((New-BuildOptions))
+    $k = 0; foreach ($x in $r.Stages) { $k += $x.Counts; if ($x.Name -eq 'confirm-errors') { break } }
+    $s = Reset-Rows -Errors 3 -Warnings 10
+    $s.Enter = '3:W,5:W'; $s.ErrorAtCount = $k
+    $r = [TcAutomation.Fakes]::Read((New-BuildOptions))
+    Check "G13 the last Count of the second look (call $k) sees a new error row: not confirmed with the old 3 rows" ($k -gt 5 -and $s.Errs.Count -eq 4 -and (-not (Taken $r) -or $r.ErrorCount -eq 4)) (RJ $r $s)
 
     $st = Reset-Seq -Start 10
     $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
@@ -419,9 +464,9 @@ try {
             & $ScriptBlock
         }
         function script:Read-TcErrorListCom {
-            [CmdletBinding()] param([int]$MaxMs, [int]$CapMs, [bool]$FetchWarnings = $true, [bool]$FetchMessages = $true, [bool]$ReadLevel = $true, [int]$MaxRowsPerSeverity = 0, [bool]$ConfirmErrors = $false, [int]$ConfirmMinMs = 0)
+            [CmdletBinding()] param([int]$MaxMs, [int]$CapMs, [bool]$FetchWarnings = $true, [bool]$FetchMessages = $true, [bool]$ReadLevel = $true, [int]$MaxRowsPerSeverity = 0, [bool]$ConfirmErrors = $false, [int]$ConfirmMinMs = 0, [bool]$ConfirmAlways = $false)
             $global:ReadCap = $MaxRowsPerSeverity
-            $global:ReadConfirm = "$ConfirmErrors/$ConfirmMinMs"
+            $global:ReadConfirm = "$ConfirmErrors/$ConfirmMinMs/$ConfirmAlways"
             $global:ComRead
         }
         function script:Get-TcBuildOutputPane { [CmdletBinding()] param($Dte) $global:PaneRead }
@@ -501,11 +546,11 @@ try {
     Set-Com $conf
     $r = ViaCom @{ BuildPaneText = $clean; RequireBuildSummary = $true; IncludeMessages = $false; MaxRowsPerSeverity = 500 }
     Check 'H1 7 old runtime Error rows, 0 errors in the summary, Error rows confirmed, sum 8 of 10: accepted, only the warnings are incomplete' ($r.accepted -and $r.data.warningsIncomplete -eq $true -and $r.data.warningsIncompleteReason -match '10' -and $r.data.counts.errors -eq 7) (J $r)
-    Check 'H1 only a caller that decides a build asks for the second Error read' ($global:ReadConfirm -eq 'True/0') $global:ReadConfirm
+    Check 'H1 only a caller that decides a build asks for the second Error read, 5 s in the Error view, only when it is needed' ($global:ReadConfirm -eq 'True/5000/False') $global:ReadConfirm
     $r = ViaCom @{ BuildPaneText = $oneError; RequireBuildSummary = $true; IncludeMessages = $false }
     Check 'H2 the summary knows 1 compile error, the 7 Error rows are all log rows (the compile error was not read): rejected' (-not $r.accepted -and $r.reason -match '^fewer-errors-than-build-summary') (J $r.reason)
     $r = ViaCom @{ BuildPaneText = $clean; IncludeMessages = $false }
-    Check 'H3 confirmed, but the caller is no build: the mismatch is rejected as before, no second Error read asked for' (-not $r.accepted -and $r.reason -match '^severity-isolation-mismatch' -and $global:ReadConfirm -eq 'False/0') "$($r.reason) $($global:ReadConfirm)"
+    Check 'H3 confirmed, but the caller is no build: the mismatch is rejected as before, no second Error read asked for' (-not $r.accepted -and $r.reason -match '^severity-isolation-mismatch' -and $global:ReadConfirm -eq 'False/0/False') "$($r.reason) $($global:ReadConfirm)"
     Set-Com ($conf + @{ x = 1 }); $global:ComRead.errorsConfirmed = $false
     $r = ViaCom @{ BuildPaneText = $clean; RequireBuildSummary = $true; IncludeMessages = $false }
     Check 'H4 not confirmed, 7 log rows against 0 errors in the summary: rejected as before' (-not $r.accepted -and $r.reason -match '^severity-isolation-mismatch') (J $r.reason)
@@ -514,7 +559,11 @@ try {
     Check 'H5 the sum fits but the warnings changed while they were read: accepted with warningsIncomplete' ($r.accepted -and $r.data.warningsIncomplete -eq $true) (J $r.data)
     Set-Com @{ errors = @(); warnings = @((LogRow 8)); allCount = 1; errorsConfirmed = $false }
     $r = ViaCom @{ BuildPaneText = $clean; RequireBuildSummary = $true; IncludeMessages = $false; ErrorsStableMs = 5000 }
-    Check 'H6 the list never stood still (ErrorsStableMs) and the reader did not confirm the Error rows: rejected even when the sum fits' (-not $r.accepted -and $r.reason -match '^errors-not-confirmed' -and $global:ReadConfirm -eq 'True/5000') "$($r.reason) $($global:ReadConfirm)"
+    Check 'H6 the list never stood still (ErrorsStableMs) and the reader did not confirm the Error rows: rejected even when the sum fits' (-not $r.accepted -and $r.reason -match '^errors-not-confirmed' -and $global:ReadConfirm -eq 'True/5000/True') "$($r.reason) $($global:ReadConfirm)"
+
+    Set-Com @{ errors = @((Row 'Some message without a file' '' 0)); warnings = @((LogRow 8)); allCount = 3; errorsConfirmed = $true }
+    $r = ViaCom @{ BuildPaneText = $oneError; RequireBuildSummary = $true; IncludeMessages = $false }
+    Check 'H7 the summary knows 1 compile error, the only Error row has no file (and is no log row): it does not stand in for the compile error, rejected' (-not $r.accepted -and $r.reason -match '^fewer-errors-than-build-summary') (J $r.reason)
 
     # --- D: Get-TcBuildErrors hands the timing of a failed COM read on ---
     & $mod {
@@ -566,6 +615,7 @@ try {
             if ($null -ne $script:UtSettle) { return $script:UtSettle }
             [PSCustomObject]@{ ok = $true; skipped = $false; settled = $true; reason = ''; error = ''; startCount = 5; endCount = 5; polls = 6; waitedMs = 5000; counts = '5'; newRows = @() }
         }
+        function script:Get-TcErrorListRowCount { [CmdletBinding()] param() $script:UtRowCountCalls++; $script:UtOrder += 'count,'; $script:UtCountBefore }
         function script:Get-TcBuildErrors {
             [CmdletBinding()]
             param([switch]$IncludeWarnings, [int]$TimeoutSec = 30, [switch]$ExpectErrors, [switch]$ZeroErrorsKnown, [string]$BuildPaneText, [switch]$RequireBuildSummary, [ValidateSet("Auto", "UIA")][string]$Source)
@@ -583,11 +633,11 @@ try {
                 errors = $e; warnings = $w; truncated = ($null -ne $cap); source = 'ErrorList(COM)'
             }
             if ($null -ne $cap) { $data | Add-Member -NotePropertyName 'rowCap' -NotePropertyValue $cap }
-            if ($script:TcBuildErrorsStableMs -gt 0) { $data | Add-Member -NotePropertyName 'warningsIncomplete' -NotePropertyValue $true; $data | Add-Member -NotePropertyName 'warningsIncompleteReason' -NotePropertyValue 'unit: rows came in' }
+            if ($script:TcBuildErrorsStableMs -gt 0) { $data | Add-Member -NotePropertyName 'warningsIncomplete' -NotePropertyValue $true; $data | Add-Member -NotePropertyName 'warningsIncompleteReason' -NotePropertyValue 'unit: rows came in'; $data | Add-Member -NotePropertyName 'comRead' -NotePropertyValue ([PSCustomObject]@{ stages = @([PSCustomObject]@{ name = 'confirm-errors' }) }) }
             New-TcResult -Success $true -Data $data
         }
         $sb = [PSCustomObject]@{ Mock = $true; Polls = 0 }
-        $sb | Add-Member -MemberType ScriptMethod -Name Build -Value { param($wait) $this.Polls = 0 }
+        $sb | Add-Member -MemberType ScriptMethod -Name Build -Value { param($wait) $this.Polls = 0; $script:UtOrder += 'build,' }
         $sb | Add-Member -MemberType ScriptProperty -Name BuildState -Value { $this.Polls++; if ($this.Polls -le 1) { 2 } else { 3 } }
         $sb | Add-Member -MemberType ScriptProperty -Name LastBuildInfo -Value { $script:UtLastBuildInfo }
         function script:Invoke-TcComRetry {
@@ -598,7 +648,7 @@ try {
         $script:TcDte = [PSCustomObject]@{ Solution = [PSCustomObject]@{ SolutionBuild = $sb }; ToolWindows = $null }
     } $sln
     function Set-Scenario($Errors, $Warnings, $LastBuildInfo, $RowCap = $null, $Settle = $null) {
-        & $mod { param($e, $w, $l, $c, $s) $script:UtErrors = @($e); $script:UtWarnings = @($w); $script:UtLastBuildInfo = $l; $script:UtRowCap = $c; $script:UtSettle = $s; $script:UtSeen = $null; $script:UtBuildErrorsCalls = 0; $script:UtWaitCalls = 0; $script:UtFail = $null
+        & $mod { param($e, $w, $l, $c, $s) $script:UtErrors = @($e); $script:UtWarnings = @($w); $script:UtLastBuildInfo = $l; $script:UtRowCap = $c; $script:UtSettle = $s; $script:UtSeen = $null; $script:UtBuildErrorsCalls = 0; $script:UtWaitCalls = 0; $script:UtFail = $null; $script:UtCountBefore = 40; $script:UtOrder = ''
             $script:TcBuildRequiredLocal = @{}
             Remove-Item -Path (Join-Path $env:TCAUTO_STATE_DIR 'build-required.json*') -Force -ErrorAction SilentlyContinue } $Errors $Warnings $LastBuildInfo $RowCap $Settle
     }
@@ -620,9 +670,11 @@ try {
     Check 'E1 the Error List was not read (Get-TcBuildErrors not called), BUILD_REQUIRED recorded' ((Get-Calls) -eq 0 -and $null -ne $d.buildRequired) "calls=$(Get-Calls) $($d.buildRequired)"
     # the list only grew (a log): the Error rows may still be read, twice and 5 s apart
     $grew = $ns.PSObject.Copy(); $grew | Add-Member -NotePropertyName decreased -NotePropertyValue $false
+    $grew | Add-Member -NotePropertyName flagsBefore -NotePropertyValue ([PSCustomObject]@{ errors = $true; warnings = $true; messages = $false })
     Set-Scenario (LogRows 7) @() 0 $null $grew
     $g = Build-TcProject -WarningAction SilentlyContinue
     Check 'E1d never settled, but it only grew: read with ErrorsStableMs 5000, confirmed -> completeBuild true, warnings marked incomplete, errorListSettle.settled false' ($g.success -and $g.data.completeBuild -eq $true -and $g.data.codeVerified -eq $true -and (Get-Seen).Stable -eq 5000 -and @($g.data.warningCodes) -contains 'WARNINGS_INCOMPLETE' -and $g.data.errorListSettle.settled -eq $false) (J @{ ok = $g.success; e = $g.error; codes = $g.data.warningCodes; seen = (Get-Seen) })
+    Check 'E1d that success says how the list was read (errorListComRead.stages), the counts of the wait and the count before the build' ($null -ne $g.data.errorListComRead -and @($g.data.errorListComRead.stages)[0].name -eq 'confirm-errors' -and $g.data.errorListSettle.counts -eq '40,52,67,213' -and $g.data.errorListSettle.countBefore -eq 40) (J $g.data.errorListSettle)
     Set-Scenario @($c0046) @() 1 $null $grew
     $g = Build-TcProject -WarningAction SilentlyContinue
     Check 'E1d the same with a compile error in the list: BUILD_FAILED' (-not $g.success -and $g.error.code -eq 'BUILD_FAILED') (J $g.error)
@@ -632,6 +684,21 @@ try {
         $g = Build-TcProject -WarningAction SilentlyContinue
         Check "E1d never settled and the read gives no proof ($why): ERRORLIST_NOT_SETTLED, success false, with the sampled rows and the reason" (-not $g.success -and $g.error.code -eq 'ERRORLIST_NOT_SETTLED' -and $g.data.completeBuild -eq $false -and $null -eq $g.data.codeVerified -and @($g.data.newRows).Count -eq 2 -and $g.data.errorListFallbackReason -eq $why -and $null -ne $g.data.buildRequired) (J $g)
     }
+    Check 'E1d the rows are counted before the build, and the number is reported' ((& $mod { $script:UtOrder }) -eq 'count,build,' -and $g.data.errorListSettle.countBefore -eq 40) (J $g.data.errorListSettle)
+    # review B2: "only grew" is no proof when XAE may still be filling the list again, or when the wait could not see the Error rows
+    $noErr = $grew.PSObject.Copy(); $noErr.flagsBefore = [PSCustomObject]@{ errors = $false; warnings = $true; messages = $true }
+    $noFlags = $grew.PSObject.Copy(); $noFlags.flagsBefore = $null
+    foreach ($b2 in @(@('41 rows before the build, 40 at the first Count after it', $grew, 41, 'count-below-before-build'), @('the Errors button is off', $noErr, 40, 'errors-button-off'),
+            @('the buttons could not be read', $noFlags, 40, 'buttons-unreadable'), @('the rows before the build could not be counted', $grew, $null, 'count-before-build-unreadable'))) {
+        Set-Scenario @() @() 0 $null $b2[1]
+        & $mod { param($n) $script:UtCountBefore = $n } $b2[2]
+        $g = Build-TcProject -WarningAction SilentlyContinue
+        Check "E1f never settled, only grew, but $($b2[0]): not read, ERRORLIST_NOT_SETTLED with the reason, BUILD_REQUIRED" (-not $g.success -and $g.error.code -eq 'ERRORLIST_NOT_SETTLED' -and (Get-Calls) -eq 0 -and $g.data.completeBuild -eq $false -and $null -eq $g.data.codeVerified -and $g.data.errorListFallbackReason -match "^not-read: $($b2[3])" -and $null -ne $g.data.buildRequired) (J $g)
+    }
+    Set-Scenario @() @() 0
+    & $mod { $script:UtCountBefore = $null }
+    $g = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E1f the same for a list that did settle changes nothing: read, success' ($g.success -and (Get-Calls) -eq 1) (J $g.error)
     $shrunk = $ns.PSObject.Copy(); $shrunk | Add-Member -NotePropertyName decreased -NotePropertyValue $true
     Set-Scenario @() @() 0 $null $shrunk
     $g = Build-TcProject -WarningAction SilentlyContinue

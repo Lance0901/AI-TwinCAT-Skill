@@ -44,7 +44,9 @@
 //       the sum smaller than the new count and cannot be made up by rows that arrive (they raise both). Taken for every caller.
 //   (2) ConfirmErrors (a build: success hangs on the Error rows only): the sum lies between the two all-on counts, or the warnings changed
 //       while they were read: the Error view is entered a second time, from the all-on view. Same Count and the same rows = the filter
-//       was in effect both times and no error row came in between; the difference belongs to the warnings / messages.
+//       was in effect both times and no error row came in between; the difference belongs to the warnings / messages. The second look waits
+//       ConfirmMinMs in the Error view first (review of round 3, B1): two looks right after the button change could both be made while the
+//       list is still being filtered and lack the same row. What this cannot see: a row missing from the Error view for longer than that.
 //       Not the same: one more round, then count-unstable (a log that writes Error rows ends here).
 //   (3) anything else: one more round, as before. But an all-on count that is LOWER than the one before ends the read (count-unstable): either
 //       the list was cleared / cut, or the count is still the one of the view before (messages only, mostly 0); the next three reads could then
@@ -83,7 +85,8 @@ namespace TcAutomation
         public bool FetchMessages = true; // false: messages are only counted
         public bool ReadLevel = true;     // false: ErrorItem.ErrorLevel is not read (Level = 0); true for hosts with a level table
         public bool ConfirmErrors = false; // true (a build): when rows arrive during the read the Error rows are read twice and may stand without the sum check; see the header
-        public int ConfirmMinMs = 0;       // > 0: the second Error read is always done, at least this long after the first one (the list never stood still before the read)
+        public int ConfirmMinMs = 0;       // how long the Error view must have been shown in the second look before its rows are counted and read
+        public bool ConfirmAlways = false; // the second look is always done, also when the sum fits (the list never stood still before the read)
         public int MaxRowsPerSeverity = 0; // > 0: at most this many rows are fetched per severity (the first ones); the COUNT stays the full one, *Truncated says rows were left (re #345: 500)
     }
 
@@ -408,15 +411,21 @@ namespace TcAutomation
             return c;
         }
 
-        // The second look at the Error rows: from the all-on view back to errors only, same stable Count and the same rows as before, and the Count
-        // still the same one settle interval later. 'readAt' = when the first read ended (clock of s); the second one starts ConfirmMinMs after it.
-        static bool ErrorsAreTheSame(TimedSource s, List<ErrorListComRow> first, int count, double readAt, ErrorListComOptions o, Budget b)
+        // The second look at the Error rows: from the all-on view back to errors only, ConfirmMinMs in that view, then the same stable Count and the
+        // same rows as before, and the Count still the same one settle interval later. The time runs from the first Count in the view: the IDE
+        // filters the list in that call, not when the buttons are written, so a wait before it would prove nothing.
+        static bool ErrorsAreTheSame(TimedSource s, List<ErrorListComRow> first, int count, ErrorListComOptions o, Budget b)
         {
             SetFlags(s, true, false, false);
-            while (s.Clock.Elapsed.TotalMilliseconds - readAt < o.ConfirmMinMs)
+            if (o.ConfirmMinMs > 0)
             {
-                if (b.Over) throw new ReasonException("timeout");
-                s.Sleep((int)Math.Max(1.0, Math.Min(500.0, o.ConfirmMinMs - (s.Clock.Elapsed.TotalMilliseconds - readAt))));
+                s.Count();
+                double shownAt = s.Clock.Elapsed.TotalMilliseconds;
+                for (double left = o.ConfirmMinMs; left > 0; left = o.ConfirmMinMs - (s.Clock.Elapsed.TotalMilliseconds - shownAt))
+                {
+                    if (b.Over) throw new ReasonException("timeout");
+                    s.Sleep((int)Math.Max(1.0, Math.Min(500.0, left)));
+                }
             }
             for (int poll = 0; StableCount(s, o.SettleMs, b) != count; poll++)   // the view before may still be shown
             {
@@ -562,7 +571,6 @@ namespace TcAutomation
                     bool ignored, messagesChanged;
                     res.ErrorCount = ReadWithFlags(s, true, false, false, true, res.Errors, null, -1, o, budget, false, out res.ErrorsTruncated, out ignored);
                     res.ErrorsComplete = !res.ErrorsTruncated;
-                    double errorsReadAt = s.Clock.Elapsed.TotalMilliseconds;
                     res.Stage = "warnings"; s.BeginStage(res.Stage);
                     res.WarningCount = ReadWithFlags(s, false, true, false, o.FetchWarnings, res.Warnings, res.Errors, res.ErrorCount, o, budget, o.ConfirmErrors, out res.WarningsTruncated, out res.WarningsChanged);
                     res.WarningsComplete = !res.WarningsTruncated && !res.WarningsChanged;
@@ -571,7 +579,7 @@ namespace TcAutomation
                     res.MessagesComplete = !res.MessagesTruncated && !messagesChanged;
                     int sum = res.ErrorCount + res.WarningCount + res.MessageCount;
                     // false: the sum alone is no proof (rows arrived while the warnings were read, or the list never stood still before)
-                    bool sumDecides = !res.WarningsChanged && !messagesChanged && o.ConfirmMinMs <= 0;
+                    bool sumDecides = !res.WarningsChanged && !messagesChanged && !o.ConfirmAlways;
                     if (sumDecides && sum == res.AllCount) break;
                     res.Stage = "recount"; s.BeginStage(res.Stage);
                     SetFlags(s, true, true, true);
@@ -583,7 +591,7 @@ namespace TcAutomation
                     if (looked)
                     {
                         res.Stage = "confirm-errors"; s.BeginStage(res.Stage);
-                        if (ErrorsAreTheSame(s, res.Errors, res.ErrorCount, errorsReadAt, o, budget)) { res.ErrorsConfirmed = true; res.AllCount = all; break; }
+                        if (ErrorsAreTheSame(s, res.Errors, res.ErrorCount, o, budget)) { res.ErrorsConfirmed = true; res.AllCount = all; break; }
                     }
                     if (pass == 1)
                     {

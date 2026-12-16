@@ -1219,19 +1219,23 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 ### ERRORLIST_NOT_SETTLED
 
-- **現象**:`BuildProject` 回 `success = false`、`error.code = ERRORLIST_NOT_SETTLED`、`data.codeVerified = null`、`data.completeBuild = false`。`data.startCount` / `data.endCount` 是等待開始和結束時的 Error List 列數,`data.newRows[]` 是新增的前幾列(最多 5 列;`category` = `runtime`(`'<source>' (<n>): ...` 格式的 log 列)/ `ambiguous` / `build`,`text` 是內容),另有 `data.waitedSec`、`data.errorListSettle`(polls、看到的筆數變化)。
-- **為什麼**:Build 完成後,`Build-TcProject` 每 1 s 讀一次 Error List 的 `Count`(不逐列讀、不切按鈕),連續 5 s 沒變才開始讀(re #345:清單一直長的時候逐列讀不完,實測有一次 build 完成後 36 s 還沒讀完,清單列數沒有紀錄)。等了 30 s 還在變,多半是 PLC 或 target 一直在寫 log 到 Error List:這 30 s 內列數曾經變少(XAE 自己在重寫清單)就不讀;只增不減就照下面「讀取途中有新列」讀一次,證明不了 Error 列沒變時才回這個碼。
+- **現象**:`BuildProject` 回 `success = false`、`error.code = ERRORLIST_NOT_SETTLED`、`data.codeVerified = null`、`data.completeBuild = false`。`data.startCount` / `data.endCount` 是等待開始和結束時的 Error List 列數,`data.newRows[]` 是新增的前幾列(最多 5 列;`category` = `runtime`(`'<source>' (<n>): ...` 格式的 log 列)/ `ambiguous` / `build`,`text` 是內容),另有 `data.waitedSec`、`data.errorListSettle`(polls、看到的筆數變化、Build 前的列數 `countBefore`)。
+- **為什麼**:Build 完成後,`Build-TcProject` 每 1 s 讀一次 Error List 的 `Count`(不逐列讀、不切按鈕),連續 5 s 沒變才開始讀(re #345:清單一直長的時候逐列讀不完,實測有一次 build 完成後 36 s 還沒讀完,清單列數沒有紀錄)。等了 30 s 還在變,多半是 PLC 或 target 一直在寫 log 到 Error List:這時只有確定「清單只是在加 log」才照下面「讀取途中有新列」讀一次,證明不了 Error 列沒變就回這個碼。以下任一成立就不讀,直接回這個碼,原因在 `data.errorListFallbackReason`(`not-read: ...`):
+  - `count-decreased`:等待中列數曾經變少。`count-below-before-build`:Build 後第一次 `Count` 比 Build 前(`data.errorListSettle.countBefore`)少。兩者都表示 XAE 在重寫清單,載入錯誤列可能還沒寫回來(實測 2026-12-16:Build 後清單從 202 列變 0 列,之後又讀到 202 列)。
+  - `errors-button-off` / `buttons-unreadable`:Errors 按鈕關著(或讀不到按鈕狀態),等待看不到 Error 列。
+  - `count-before-build-unreadable`:Build 前的 `Count` 讀不到,無從比較。
 - **等到穩定之後又長(真機 2b,3 Hz log,re #345)**:等待判定穩定(5 s 沒變),逐列讀的時候又有新列,讀取以 `com-read-failed:count-unstable` / `count-changed` 放棄。`BuildProject` 同樣回 `ERRORLIST_NOT_SETTLED`(`data.startCount` = 等待開始的筆數,`data.endCount` = 讀取時全部 severity 的筆數,`data.errorListFallbackReason`)。其他讀取失敗(逾時、COM 錯誤)照舊:成功 + `CODE_NOT_VERIFIED`、`completeBuild = false`、`data.errorListError = ERRORLIST_UNAVAILABLE`。
 - **讀取途中有新列時怎麼判(re #345;實測 2026-12-16 改版前:約 7.7 s 一筆 log、448 列,10 次 Build 只過 1 次,9 次都是讀完兩輪後三類加總比全開多 1 列;新做法還沒上機複測)**:Build 有沒有過只看 Error 列,所以途中多出的 log 列只讓 warnings 不完整。
   1. 三類加總對不上全開列數時,先重讀一次全開列數。列數變多而且加總剛好等於新的數字 → 採用,不重讀整份(所有呼叫端都一樣)。
-  2. 還是對不上(加總介於前後兩次全開列數之間),或讀兩遍 warnings 都有新列進來 → **只有 Build** 再切回 Errors 讀第二遍(`stages` 的 `confirm-errors`)。列數和每一列都和第一遍相同,才把差異算在 warnings:`warningsIncomplete = true`、`WARNINGS_INCOMPLETE`,`completeBuild` 照 Error 列判定。
-  3. 等了 30 s 都沒穩定、但列數只增不減時,第 2 點一定要做,而且兩遍 Error 列至少隔 5 s。
+  2. 還是對不上(加總介於前後兩次全開列數之間),或讀兩遍 warnings 都有新列進來 → **只有 Build** 再切回 Errors 讀第二遍(`stages` 的 `confirm-errors`)。第二遍會先在 Errors 畫面停 5 s 再讀(實測切按鈕後第一次 `Count` 要 0.74~0.88 s,5 s 是留餘裕)。列數和每一列都和第一遍相同,才把差異算在 warnings:`warningsIncomplete = true`、`WARNINGS_INCOMPLETE`,`completeBuild` 照 Error 列判定。
+  3. 等了 30 s 都沒穩定、但確定只是在加列時(見上面「為什麼」),第 2 點一定要做,加總剛好對得上也一樣。
   4. 第二遍不同就整輪重來一次,還是不同 → `ERRORLIST_NOT_SETTLED`。log 以 Error 等級寫入時就會停在這裡。
   5. Error 列兩遍相同之後,仍要通過 build 摘要:摘要說有 N 個 error,讀到的列裡「有檔名、不是 log」的列少於 N → `fewer-errors-than-build-summary`,不會是通過。
   6. 重讀的全開列數比前一次**少** → 放棄(`count-unstable`):清單被清掉、被截斷,或畫面還停在切換前。
 - **等待看得到什麼**:等待只讀使用者目前畫面的 `Count`(不寫旗標)。`data.errorListSettle.flagsBefore` 是那時 Errors / Warnings / Messages 三顆按鈕的狀態;被關掉的 severity 變多時等待看不到,所以 `errorListComRead.expected.all` 可能和 `errorListSettle.endCount` 不同。間隔超過 5 s 的 log 也會被當成穩定。
+  7. **擋不到的**:Errors 畫面停了 5 s 仍然一直少同一列;或少一列的同時剛好多一列 log,加總碰巧相等(這個以前就有)。一般編譯錯誤另有 `LastBuildInfo` 和 build 摘要擋著;**載入錯誤列不在 build 摘要裡,`BuildProject` 沒有別的依據**。要確認沒有載入錯誤,停掉 log 再跑 `CheckAllObjects`。實機會不會發生沒量過。
 - **下一步(照 `error.hint`)**:先讓 log 停下來(`PlcLogout`、把 target 切到 Config,或關掉寫 log 的程式;target 是實機時先問使用者),再重跑 `BuildProject`。`newRows` 的 `category` 都是 `build` 時,等幾秒再重跑。`newRows` 是空的表示讀取途中才變動(上一點),沒有新增列可看,改看 `data.errorListFallbackReason` 和 `data.errorListComRead.stages`(哪一步 `complete = false`)。
-- **讀取失敗時看時間花在哪(re #345)**:`GetBuildErrors` 失敗看 `data.comRead`,`BuildProject` / `CheckAllObjects` 失敗看 `data.errorListComRead`(成功的 `GetBuildErrors` 的 `data.comRead` 也有同樣的時間欄位,可以對照)。
+- **讀取失敗時看時間花在哪(re #345)**:`GetBuildErrors` 失敗看 `data.comRead`,`BuildProject` / `CheckAllObjects` 失敗看 `data.errorListComRead`(成功的 `GetBuildErrors` 的 `data.comRead` 也有同樣的時間欄位,可以對照;`BuildProject` 成功但有 `warningsIncomplete` 時也會附 `data.errorListComRead`)。
   - `stage` = 讀取結束在哪一步,`reason` = 為什麼(`timeout` / `count-unstable` / `com-error` ...)。`stage = prepare` 表示還沒開始讀,時限就在準備工作(編譯 helper、`DTE.Version`、讀 Build 窗格)用完。
   - `prepareMs` = 開始讀之前的時間,`readMs` = 最後一次讀取,`callMs` = 整個讀取呼叫(含 busy 重試和等待),`attempts` = 讀了幾次。`callMs` 比 `readMs` 大很多 = 時間在重試。
   - `stages[]` = 最後一次讀取的每一步:`open` → `all-count`(全開的總列數)→ `errors` → `warnings` → `messages` →(三類加起來對不上總數時 `recount`,Build 可能再加 `confirm-errors`,都不行才再讀一輪)→ `restore`(還原按鈕)。各步 `ms` 加起來就是 `readMs`。`complete = false` 的那一步就是沒讀完的那一步。

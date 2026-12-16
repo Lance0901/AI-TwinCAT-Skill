@@ -749,7 +749,7 @@ function Read-TcErrorListCom {
         it has (partial = $true, errors / warnings / messages hold them), it never answers with an empty list.
         -FetchWarnings:$false / -FetchMessages:$false: those rows are only counted (the count still enters the isolation sum).
         -ReadLevel:$false: ErrorItem.ErrorLevel is not read (hosts without a level table, one COM call less per row).
-        -ConfirmErrors / -ConfirmMinMs (re #345, a build): rows that arrive during the read cost a second look at the Error rows instead of a
+        -ConfirmErrors / -ConfirmMinMs / -ConfirmAlways (re #345, a build): rows that arrive during the read cost a second look at the Error rows instead of a
         whole second round (result errorsConfirmed, warningsChanged); see the header of ErrorListComCore.cs.
     #>
     [CmdletBinding()]
@@ -761,7 +761,8 @@ function Read-TcErrorListCom {
         [bool]$ReadLevel = $true,
         [int]$MaxRowsPerSeverity = 0,
         [bool]$ConfirmErrors = $false,
-        [int]$ConfirmMinMs = 0
+        [int]$ConfirmMinMs = 0,
+        [bool]$ConfirmAlways = $false
     )
     $dte = $script:TcDte
     $settle = [int]$script:TcErrorListComSettleMs
@@ -778,6 +779,7 @@ function Read-TcErrorListCom {
     $opts.MaxRowsPerSeverity = [Math]::Max(0, $MaxRowsPerSeverity)
     $opts.ConfirmErrors = $ConfirmErrors
     $opts.ConfirmMinMs = [Math]::Max(0, $ConfirmMinMs)
+    $opts.ConfirmAlways = $ConfirmAlways
     $ctx = @{ orig = $null; last = $null; created = $false; hiddenOk = $true; attempts = 0 }
     $callWatch = [System.Diagnostics.Stopwatch]::StartNew()
     $prevDeadline = $script:TcComCallDeadline
@@ -971,7 +973,11 @@ function Get-TcErrorListViaCom {
         $readArgs = @{ MaxMs = [Math]::Max(500, $MaxMs - [int]$sw.ElapsedMilliseconds); CapMs = [Math]::Max(500, $capEff - [int]$sw.ElapsedMilliseconds)
             FetchWarnings = $IncludeWarnings; FetchMessages = $IncludeMessages; ReadLevel = $readLevel }
         if ($MaxRowsPerSeverity -gt 0) { $readArgs['MaxRowsPerSeverity'] = $MaxRowsPerSeverity }
-        if ($RequireBuildSummary) { $readArgs['ConfirmErrors'] = $true; if ($ErrorsStableMs -gt 0) { $readArgs['ConfirmMinMs'] = $ErrorsStableMs } }
+        if ($RequireBuildSummary) {
+            $readArgs['ConfirmErrors'] = $true
+            $readArgs['ConfirmMinMs'] = [int]$script:TcErrorListConfirmMs
+            if ($ErrorsStableMs -gt 0) { $readArgs['ConfirmMinMs'] = $ErrorsStableMs; $readArgs['ConfirmAlways'] = $true }
+        }
         $prepareMs = [int]$sw.ElapsedMilliseconds
         $com = Read-TcErrorListCom @readArgs
         if ($null -eq $com) { return (& $reject 'com-read-failed:no result') }
@@ -1132,8 +1138,28 @@ $script:TcErrorListSettlePollMs = 1000       # one Count read per poll
 $script:TcErrorListSettleStableMs = 5000     # the count must not change for this long
 $script:TcErrorListSettleMaxMs = 30000       # give up after this long (ERRORLIST_NOT_SETTLED)
 $script:TcErrorListSettleSampleRows = 5      # when it never settles: the first rows that came in
+# The second look at the Error rows (only when rows arrived during the read) waits this long in the Error view first. Measured 2026-12-16 (VS2022 + XAE
+# 4026, about 450 - 500 rows, with and without a log): the first Count after a button change takes 0.74 s (median) to 0.88 s; 5 s = more than 5 times that,
+# and the time the list must stand still after a build. How long a view can lack a few rows was never measured.
+$script:TcErrorListConfirmMs = 5000
 $script:TcErrorListRowCap = 500              # rows read per severity after a build (data.rowCap)
 $script:TcBuildErrorListReadTimeoutSec = 60  # row-by-row read limit of Build-TcProject once the list stands still
+
+function Get-TcErrorListRowCount {
+    <#
+    .SYNOPSIS
+        Rows of the Error List as the IDE shows it now (no flag is written, no window touched); $null when there is no Error List window or it
+        cannot be read. Never throws. Build-TcProject counts before the build: fewer rows after it = XAE cleared the list and is filling it again.
+        Mocked in unit tests.
+    #>
+    [CmdletBinding()]
+    param()
+    $w = $null
+    try { $w = Wait-TcErrorListSettled -PollMs 1 -StableMs 1 -MaxWaitMs 50 -SampleRows 0 }
+    catch { Write-Verbose "Get-TcErrorListRowCount: $($_.Exception.Message)" }
+    if ($null -eq $w -or -not $w.ok -or $w.skipped -or $null -eq $w.startCount) { return $null }
+    return [int]$w.startCount
+}
 
 function Wait-TcErrorListSettled {
     <#
