@@ -183,6 +183,61 @@ function Resolve-TcPlcCoverageNodes {
     [PSCustomObject]@{ MatchBy = 'name'; Error = $null; Nodes = $nodes }
 }
 
+function Find-TcPlcNodesWithoutCoverage {
+    <#
+    .SYNOPSIS
+        The ENABLED PLC tree items (Get-TcPlcProjectList) that have no .plcproj entry in the SolutionContexts of the
+        active configuration (Get-TcBuildCoverage projects). Never throws, never touches the IDE.
+    .DESCRIPTION
+        re #345 round 5 (measured 2026-12-17, 4026 VS2022, an IDE that had just opened the solution): SolutionContexts
+        listed 2 of 3 PLC projects, or none, so "every entry built" did not mean "every PLC compiled".
+        A node is covered by the entry of its .plcproj path (projectFile, the same normalisation as
+        Resolve-TcPlcCoverageNodes), else by an entry of the same name. A node without projectFile and without a name
+        match is covered by an entry no other node claimed (a PLC whose .plcproj has another name, #104), as long as
+        such entries are left; a node WITH a projectFile that no entry has is missing. Disabled nodes never count.
+    .OUTPUTS
+        PSCustomObject[] of the uncovered enabled nodes (empty array when none).
+    #>
+    param([object[]]$Entries, [object[]]$PlcList, [string]$SolutionPath)
+    $entries = @($Entries)
+    $normPath = {
+        param([string]$Path)
+        if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+        try { return (Get-TcLongPath $Path).TrimEnd('\', '/').ToLowerInvariant() } catch { return $null }
+    }
+    $slnDir = $null
+    if (-not [string]::IsNullOrWhiteSpace($SolutionPath)) {
+        try { $slnDir = [IO.Path]::GetDirectoryName($SolutionPath) } catch { $slnDir = $null }
+    }
+    $entryPaths = @(foreach ($e in $entries) {
+        $u = [string]$e.uniqueName
+        $abs = $null
+        if (-not [string]::IsNullOrWhiteSpace($u)) {
+            if ([IO.Path]::IsPathRooted($u)) { $abs = $u } elseif ($null -ne $slnDir) { $abs = Join-Path $slnDir $u }
+        }
+        & $normPath $abs
+    })
+    $claimed = New-Object 'bool[]' $entries.Count
+    $open = @()
+    foreach ($n in @($PlcList)) {
+        if ($null -eq $n) { continue }
+        $np = & $normPath ([string]$n.projectFile)
+        $hit = -1
+        if ($null -ne $np) { for ($i = 0; $i -lt $entries.Count; $i++) { if ($entryPaths[$i] -eq $np) { $hit = $i; break } } }
+        if ($hit -lt 0) { for ($i = 0; $i -lt $entries.Count; $i++) { if ([string]$entries[$i].name -ieq [string]$n.name) { $hit = $i; break } } }
+        if ($hit -ge 0) { $claimed[$hit] = $true; continue }
+        if ($n.disabled -eq $true) { continue }
+        $open += ,[PSCustomObject]@{ Node = $n; HasPath = ($null -ne $np) }
+    }
+    $free = @(for ($i = 0; $i -lt $entries.Count; $i++) { if (-not $claimed[$i]) { $i } }).Count
+    $missing = @()
+    foreach ($o in $open) {
+        if (-not $o.HasPath -and $free -gt 0) { $free--; continue }
+        $missing += ,$o.Node
+    }
+    return $missing
+}
+
 function Get-TcPlcMatchErrorText {
     # Common wording of a failed Resolve-TcPlcCoverageNodes; -Consequence is what the caller does.
     param([string]$Reasons, [string]$Consequence)

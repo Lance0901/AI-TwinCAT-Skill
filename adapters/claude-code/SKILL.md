@@ -59,7 +59,7 @@ Set-TcTarget -AmsNetId <Connect-TcIde 回的 data.amsNetId> -Platform 'TwinCAT O
 #     (或 Enable-TcConfig -Force -Platform 'TwinCAT OS (x64)':Activate 前比對,不一致就切換 + 重新 Build)
 
 # 2. Build(失敗回 BUILD_FAILED,逾時回 BUILD_TIMEOUT;data.errorItems[] 是 Error List 的錯誤明細:code/description/file/line)
-#    data.projects[] = 每個 PLC project 的 built|skipped|failed|unknown|disabled,data.coverageComplete;
+#    data.projects[] = 每個 PLC project 的 built|skipped|failed|unknown|disabled|missing,data.missingProjects,data.coverageComplete;
 #    有 PLC project 沒在 active solution configuration 的 Build 清單 → data.warningCode = PROJECT_SKIPPED_BY_CONFIGURATION
 #    (.tsproj Disabled="true" 的 PLC 沒 build 時是 disabled,列在 data.disabledProjects,不算缺口,#104)
 #    指定一定要編到的 PLC(例如 unit-test PLC)就帶 -ExpectedProject,被跳過直接回失敗:

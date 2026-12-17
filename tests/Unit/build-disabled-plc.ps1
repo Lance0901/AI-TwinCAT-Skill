@@ -282,6 +282,71 @@ Set-Scenario @((PU 'plc' $true 'plc\plc.plcproj'), (PU 'DemoProjectWithLongName'
 $r = Build-TcProject -WarningAction SilentlyContinue
 Check '8.3 node path matches the long entry path (by path, the names differ)' ((Status $r) -eq 'plc=built/False,DemoProjectWithLongName=disabled/True' -and $r.data.disabledMatchBy -eq 'path' -and $r.data.completeBuild -eq $true) "$(Status $r) by=$($r.data.disabledMatchBy) short=$shortFile"
 
+# --- round 5 7-4 / 7-1 / 7-5 (re #345, measured 2026-12-17 on 4026 VS2022, an IDE that had just opened the solution): the
+# SolutionContexts of the active configuration listed 2 of the 3 PLC projects (7-4) or none (7-1, 7-5); the build said
+# coverageComplete true for the 2. An enabled PLC of the TwinCAT tree without an entry is not proven compiled.
+Reset-State
+Set-Scenario @((P 'RobustSolutionFramework' $true), (P 'FrameworkUnitTest' $true)) `
+             @((T 'ScienTech_Polar2' $false), (T 'RobustSolutionFramework' $false), (T 'FrameworkUnitTest' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+$d = $r.data
+Check 'R5 7-4: 2 of 3 PLC projects in SolutionContexts -> coverageComplete false, completeBuild false, codeVerified not true' ($r.success -and $d.coverageComplete -eq $false -and $d.completeBuild -eq $false -and $d.codeVerified -ne $true -and @($d.warningCodes) -contains 'CODE_NOT_VERIFIED') (J $d)
+Check 'R5 7-4: the missing PLC is listed (status missing, missingProjects) and the warning names it' ((Status $r) -eq 'RobustSolutionFramework=built/False,FrameworkUnitTest=built/False,ScienTech_Polar2=missing/False' -and (@($d.missingProjects) -join ',') -eq 'ScienTech_Polar2' -and $d.warning -match 'ScienTech_Polar2') "$(Status $r) $($d.warning)"
+Check 'R5 7-4: BUILD_REQUIRED recorded' ($null -ne $d.buildRequired -and $null -ne (Get-Entry)) (J $d)
+Reset-State
+Set-Scenario @() @((T 'ScienTech_Polar2' $false), (T 'RobustSolutionFramework' $false), (T 'FrameworkUnitTest' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+$d = $r.data
+Check 'R5 7-1: no PLC project in SolutionContexts, 3 in the tree -> not "no PLC project", all 3 missing, codeVerified null, BUILD_REQUIRED recorded' ($r.success -and $d.completeBuild -eq $false -and $null -eq $d.codeVerified -and (@($d.missingProjects) -join ',') -eq 'ScienTech_Polar2,RobustSolutionFramework,FrameworkUnitTest' -and $d.warning -notmatch 'has no PLC project' -and $null -ne (Get-Entry)) (J $d)
+# by path: the node knows its .plcproj and no entry has that path -> missing, even with an unclaimed entry left
+$slnDir2 = Split-Path -Parent $sln
+Reset-State
+Set-Scenario @((PU 'plc' $true 'plc\plc.plcproj'), (PU 'other' $true 'other\other.plcproj')) `
+             @((@{ name = 'plc'; disabled = $false; file = (Join-Path $slnDir2 'plc\plc.plcproj') }), (@{ name = 'Line2'; disabled = $false; file = (Join-Path $slnDir2 'Line2\Line2.plcproj') }))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'R5: an enabled node whose .plcproj path has no entry -> missing (an entry of another path does not stand in)' ($r.data.completeBuild -eq $false -and (@($r.data.missingProjects) -join ',') -eq 'Line2') "$(Status $r)"
+# a disabled PLC without an entry does not count
+Reset-State
+Set-Scenario @((P 'plc' $true)) @((T 'plc' $false), (T 'demo' $true))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'R5: a disabled PLC without an entry -> not missing, complete' ($r.data.completeBuild -eq $true -and @($r.data.missingProjects).Count -eq 0) "$(Status $r)"
+# the PLC tree cannot be read: whether every PLC is in the list is not known -> not complete
+Reset-State
+Set-Scenario @((P 'plc' $true)) @((T 'plc' $false)) 'TIPC not readable (unit mock)'
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'R5: PLC tree not readable -> coverageComplete false, completeBuild false (not known whether a PLC is missing)' ($r.success -and $r.data.coverageComplete -eq $false -and $r.data.completeBuild -eq $false -and $r.data.disabledCheckError -match 'TIPC not readable') (J $r.data)
+# -ExpectedProject that is only in the tree: not "not in the solution"; after the build it is not confirmed
+Reset-State
+Set-Scenario @((P 'plc' $true)) @((T 'plc' $false), (T 'late' $false))
+$r = Build-TcProject -ExpectedProject 'late' -WarningAction SilentlyContinue
+Check 'R5: -ExpectedProject of a missing PLC -> BUILD_COVERAGE_UNKNOWN after the build' ((-not $r.success) -and $r.error.code -eq 'BUILD_COVERAGE_UNKNOWN') (J $r.error)
+
+# --- round 5 item 3 (re #345): data.buildAutoShow is there on every build that got past the options, also when nothing was changed. 5 of 5 builds of
+# round 5 had no such field, so it could not be told whether the options were off already or could not be read.
+Reset-State
+Set-Scenario @((P 'plc' $true)) @((T 'plc' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+$a = $r.data.buildAutoShow
+Check 'AS1 options page not readable (the mock DTE has none): buildAutoShow read false, the error kept, nothing suppressed, restored true' ($null -ne $a -and $a.read -eq $false -and -not [string]::IsNullOrWhiteSpace([string]$a.error) -and @($a.suppressed).Count -eq 0 -and $a.restored -eq $true) (J $r.data.buildAutoShow)
+$r = & $mod {
+    $realD = ${function:Disable-TcBuildAutoShow}; $realR = ${function:Restore-TcBuildAutoShow}
+    function script:Disable-TcBuildAutoShow { param($Dte) [PSCustomObject]@{ read = $true; before = [ordered]@{ ShowOutputWindowBeforeBuild = $false; ShowTaskListAfterBuild = $false }; changed = @(); error = $null } }
+    function script:Restore-TcBuildAutoShow { param($Dte, $State) [PSCustomObject]@{ restored = $true; changed = @(); error = $null } }
+    try { Build-TcProject -WarningAction SilentlyContinue }
+    finally { Set-Item function:script:Disable-TcBuildAutoShow $realD; Set-Item function:script:Restore-TcBuildAutoShow $realR }
+}
+$a = $r.data.buildAutoShow
+Check 'AS2 both options were off already: buildAutoShow read true, before false / false, nothing suppressed, restored true' ($null -ne $a -and $a.read -eq $true -and $a.before.ShowOutputWindowBeforeBuild -eq $false -and $a.before.ShowTaskListAfterBuild -eq $false -and @($a.suppressed).Count -eq 0 -and $a.restored -eq $true) (J $a)
+$r = & $mod {
+    $realD = ${function:Disable-TcBuildAutoShow}; $realR = ${function:Restore-TcBuildAutoShow}
+    function script:Disable-TcBuildAutoShow { param($Dte) [PSCustomObject]@{ read = $true; before = [ordered]@{ ShowOutputWindowBeforeBuild = $true; ShowTaskListAfterBuild = $false }; changed = @('ShowOutputWindowBeforeBuild'); error = $null } }
+    function script:Restore-TcBuildAutoShow { param($Dte, $State) [PSCustomObject]@{ restored = $true; changed = @($State.changed); error = $null } }
+    try { Build-TcProject -WarningAction SilentlyContinue }
+    finally { Set-Item function:script:Disable-TcBuildAutoShow $realD; Set-Item function:script:Restore-TcBuildAutoShow $realR }
+}
+$a = $r.data.buildAutoShow
+Check 'AS3 one option on: suppressed names it, restored true (as before)' ((@($a.suppressed) -join ',') -eq 'ShowOutputWindowBeforeBuild' -and $a.restored -eq $true -and $a.read -eq $true) (J $a)
+
 Remove-Item -LiteralPath $stateRoot -Recurse -Force -ErrorAction SilentlyContinue
 "failed: $fail"
 exit $fail

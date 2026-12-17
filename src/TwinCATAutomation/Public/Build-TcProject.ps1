@@ -218,8 +218,10 @@
                   configuration builds keeps status 'built' / 'failed' / 'unknown' and counts
                   like any other.
         data.skippedProjects (names, status 'skipped' only), data.disabledProjects (names, status
-        'disabled'), data.coverageComplete (every PLC project except the 'disabled' ones 'built',
-        and at least one such project).
+        'disabled'), data.missingProjects (names, status 'missing': re #345 round 5, an enabled PLC of the TwinCAT
+        tree (Get-TcPlcProjectList) without a SolutionContexts entry; a fresh IDE listed 2 of 3 or none, measured
+        2026-12-17), data.coverageComplete (every PLC project except the 'disabled' ones 'built', none
+        'missing', the PLC tree read, and at least one such project).
         Disabled PLC projects (#104): XAE does not activate a disabled PLC project and Enable-TcConfig
         leaves it out, so a disabled project that the configuration skips is no coverage gap: it
         is not in skippedProjects, does not raise PROJECT_SKIPPED_BY_CONFIGURATION and does not
@@ -365,8 +367,10 @@
     $disabledMatchBy = $null
     # also used for the login state of a BUILD_FAILED without error rows (#188)
     $plcList = $null
+    # re #345 round 5: enabled PLC tree items without a SolutionContexts entry (status 'missing'); $null = not checked
+    $missingNodes = $null
     foreach ($p in @($coverage.projects)) { $p | Add-Member -NotePropertyName 'disabled' -NotePropertyValue $false -Force }
-    if ($null -eq $coverage.error -and @($coverage.projects).Count -gt 0) {
+    if ($null -eq $coverage.error) {
         $plcList = $null
         try { $plcList = @(Get-TcPlcProjectList -SysManager $sm) }
         catch {
@@ -397,7 +401,21 @@
                 $disabledMatchBy = $m.MatchBy
             }
         }
+        # re #345 round 5 (measured 2026-12-17, 4026 VS2022, an IDE that had just opened the solution): SolutionContexts listed
+        # 2 of the 3 PLC projects (or none) and the build said coverageComplete true for the 2. Every enabled PLC of the TwinCAT
+        # tree must have an entry; one without is added as 'missing' (not compiled as far as anyone knows). A PLC list that
+        # could not be read leaves $missingNodes $null: the coverage is then not proven either (below).
+        if ($null -ne $plcList) {
+            $missingNodes = @(Find-TcPlcNodesWithoutCoverage -Entries @($coverage.projects) -PlcList $plcList -SolutionPath ([string]$script:TcSolutionPath))
+            foreach ($n in $missingNodes) {
+                $coverage.projects = @($coverage.projects) + @([PSCustomObject]@{
+                    name = [string]$n.name; uniqueName = [string]$n.projectFile; configuration = $null; platform = $null
+                    shouldBuild = $null; status = 'missing'; disabled = $false
+                })
+            }
+        }
     }
+    $missingProjects = @($coverage.projects | Where-Object { $_.status -eq 'missing' } | ForEach-Object { $_.name })
     $disabledProjects = @($coverage.projects | Where-Object { $_.status -eq 'disabled' } | ForEach-Object { $_.name })
     # Solution configuration of the result (#58): the same reading as Get-TcIdeInfo / Connect-TcIde
     # data.solutionPlatform (Get-TcSolutionPlatform, DTE Solution.Properties('ActiveConfig')), not
@@ -509,6 +527,7 @@
     # put back after the Error List read (TcBuildAutoShow.ps1; the finally block puts them back on every other way out).
     $autoShow = $null
     $autoShowRestore = $null
+    $autoShowRead = $null
     try {
         $autoShow = Disable-TcBuildAutoShow -Dte $script:TcDte
         $rowsBefore = Get-TcErrorListRowCount    # re #345: compared with the first Count after the build, $null = unknown
@@ -713,6 +732,7 @@
         # the build is over and its windows decision is made: the user's options back now (read back, data.buildAutoShow)
         $autoShowRestore = Restore-TcBuildAutoShow -Dte $script:TcDte -State $autoShow
         $autoShowChanged = @(if ($null -ne $autoShow) { @($autoShow.changed) })
+        $autoShowRead = $autoShow
         $autoShow = $null
         # re #345 (real machine 2b, 3 Hz log): the list stood still for 5 s, then grew again while it was read -> the row read gave up with
         # count-unstable / count-changed. Same cause as a list that never settles, so the same answer (not "Error List unreadable").
@@ -805,7 +825,7 @@
         $projects = @()
         foreach ($p in @($coverage.projects)) {
             $st = $p.status
-            if ($st -ne 'skipped' -and $st -ne 'disabled') {
+            if ($st -ne 'skipped' -and $st -ne 'disabled' -and $st -ne 'missing') {
                 if ($buildSucceeded -eq $true) { $st = 'built' }
                 else {
                     $pattern = "[\\/]$([regex]::Escape($p.name))[\\/]"
@@ -827,7 +847,8 @@
         # #104: disabled + skipped PLC projects ('disabled') are not part of the coverage; at least
         # one enabled PLC project must remain, else nothing was compiled (like a solution without PLC).
         $activeProjects = @($projects | Where-Object { $_.status -ne 'disabled' })
-        $coverageComplete = ($null -eq $coverage.error) -and ($activeProjects.Count -gt 0) -and (@($activeProjects | Where-Object { $_.status -ne 'built' }).Count -eq 0)
+        # re #345 round 5: and the PLC tree was read and compared ($missingNodes; a 'missing' entry is not 'built')
+        $coverageComplete = ($null -eq $coverage.error) -and ($null -ne $missingNodes) -and ($activeProjects.Count -gt 0) -and (@($activeProjects | Where-Object { $_.status -ne 'built' }).Count -eq 0)
 
         # --- coverage decides codeVerified too (#58) ---
         # A clean Error List only proves the code of the PLC projects that were compiled. With a
@@ -839,6 +860,14 @@
             if ($null -ne $coverage.error) {
                 $codeVerified = $null
                 $coverageWhy = "the PLC project list of the active solution configuration could not be read ($($coverage.error))"
+            }
+            elseif ($missingProjects.Count -gt 0) {
+                $codeVerified = $null
+                $coverageWhy = "PLC project(s) $($missingProjects -join ', ') of the TwinCAT project are not in the project list of the active solution configuration (SolutionContexts; an IDE that has just opened the solution can list only part of them, measured 2026-12-17), so it is not known whether they were compiled"
+            }
+            elseif ($null -eq $missingNodes) {
+                $codeVerified = $null
+                $coverageWhy = "the PLC projects of the TwinCAT project could not be read ($disabledCheckError), so it is not known whether the project list of the active solution configuration has all of them"
             }
             elseif ($projects.Count -eq 0) {
                 $codeVerified = $false
@@ -879,6 +908,7 @@
             skippedProjects = $skippedProjects
             disabledProjects = $disabledProjects
             disabledMatchBy  = $disabledMatchBy
+            missingProjects  = $missingProjects
             coverageComplete = $coverageComplete
             solutionConfiguration = $solutionConfiguration
             solutionPlatform = $solPlat.platform
@@ -920,9 +950,14 @@
         if ($null -ne $decidedBy) {
             $data | Add-Member -NotePropertyName 'decidedBy' -NotePropertyValue $decidedBy
         }
-        if ($autoShowChanged.Count -gt 0 -or ($null -ne $autoShowRestore -and -not $autoShowRestore.restored)) {
-            # which "show window on build" options were off for the build, and whether they read back as before
-            $data | Add-Member -NotePropertyName 'buildAutoShow' -NotePropertyValue ([PSCustomObject]@{ suppressed = @($autoShowChanged); restored = [bool]$autoShowRestore.restored; error = $autoShowRestore.error })
+        if ($null -ne $autoShowRead) {
+            # which "show window on build" options were off for the build, and whether they read back as before. On every build (re #345 round 5: 5 of 5
+            # builds had no such field, so "both off already" and "options not readable" could not be told apart): read = the user's values were read,
+            # before = those values, error = why reading / turning off (else putting back) failed
+            $asError = if (-not [string]::IsNullOrWhiteSpace([string]$autoShowRead.error)) { [string]$autoShowRead.error } elseif ($null -ne $autoShowRestore) { $autoShowRestore.error } else { $null }
+            $data | Add-Member -NotePropertyName 'buildAutoShow' -NotePropertyValue ([PSCustomObject]@{
+                read = [bool]$autoShowRead.read; before = $(if ([bool]$autoShowRead.read) { [PSCustomObject]$autoShowRead.before } else { $null })
+                suppressed = @($autoShowChanged); restored = [bool]($null -eq $autoShowRestore -or $autoShowRestore.restored); error = $asError })
         }
         # #219: a build pane that was not read is stated, never an empty list that looks like "no output"
         if ($buildPaneTruncated) {

@@ -807,6 +807,7 @@ function Read-TcErrorListCom {
     $opts.RetryMs = [int]$script:TcErrorListRetryMs
     $opts.ErrorsExpected = [bool]$script:TcErrorListErrorsExpected
     $opts.ZeroHoldMs = [int]$script:TcErrorListZeroHoldMs
+    $opts.ErrorsObserveMs = [int]$script:TcErrorListErrorsObserveMs
     $ctx = @{ orig = $null; last = $null; created = $false; hiddenOk = $true; attempts = 0 }
     $callWatch = [System.Diagnostics.Stopwatch]::StartNew()
     $prevDeadline = $script:TcComCallDeadline
@@ -863,6 +864,7 @@ function Read-TcErrorListCom {
             errorsTruncated = $false; warningsTruncated = $false; messagesTruncated = $false
             errorsConfirmed = $false; warningsChanged = $false; othersUnfinished = $false
             blankErrors = 0; blankWarnings = 0; blankMessages = 0; blankSeen = 0; blankWaitMs = 0; indexErrors = 0; falseZeros = 0; zeroHeldMs = 0
+            errorsObservedMs = 0; errorsSeen = 0; errorsCameAndWent = 0
             created = [bool]$ctx.created; hiddenRestored = [bool]$ctx.hiddenOk
             errors = @(); warnings = @(); messages = @()
         }
@@ -891,6 +893,9 @@ function Read-TcErrorListCom {
         indexErrors      = [int]$r.IndexErrors
         falseZeros       = [int]$r.FalseZeros
         zeroHeldMs       = [Math]::Round([double]$r.ZeroHeldMs, 0)
+        errorsObservedMs = [Math]::Round([double]$r.ErrorsObservedMs, 0)
+        errorsSeen       = [int]$r.ErrorsSeen
+        errorsCameAndWent = [int]$r.ErrorsCameAndWent
         flagsRestored = [bool]$r.FlagsRestored
         flagsChanged  = [bool]$r.FlagsChanged
         flagsBefore   = @($r.FlagsBefore)
@@ -1040,7 +1045,8 @@ function Get-TcErrorListViaCom {
             waitedMs = (& $getProp $com 'blankWaitMs' 0)
         }
         # the same cause, seen in other ways: the list was shorter than its Count, or stood at 0 for a moment
-        $listRefilled = [PSCustomObject]@{ indexErrors = [int](& $getProp $com 'indexErrors' 0); falseZeros = [int](& $getProp $com 'falseZeros' 0); zeroHeldMs = (& $getProp $com 'zeroHeldMs' 0) }
+        $listRefilled = [PSCustomObject]@{ indexErrors = [int](& $getProp $com 'indexErrors' 0); falseZeros = [int](& $getProp $com 'falseZeros' 0); zeroHeldMs = (& $getProp $com 'zeroHeldMs' 0)
+            errorsObservedMs = (& $getProp $com 'errorsObservedMs' 0); errorsSeen = [int](& $getProp $com 'errorsSeen' 0); errorsCameAndWent = [int](& $getProp $com 'errorsCameAndWent' 0) }
         $rowsWithText = @{ Error = @(& $textOf $com.errors); Warning = @(& $textOf $com.warnings); Message = @(& $textOf $com.messages) }
         $readWhole = ([bool]$com.ok -and $blankRows.errors -eq 0)
         $comTiming = [PSCustomObject]@{
@@ -1213,6 +1219,10 @@ $script:TcErrorListConfirmMs = 5000
 $script:TcErrorListErrorsMaxMs = 60000       # the Error rows are read by then or the list is not verified; a limit, not a wait (15.6 s is the worst of 10, not the worst there is)
 $script:TcErrorListRetryMs = 0               # pause before a reading that has to be made again (0 as measured)
 $script:TcErrorListZeroHoldMs = 2000         # no Error row: the list must stay empty this long. Two readings are not enough: 15 of 43 double checks 100 ms apart met a Count of 0 in a list with rows; the longest such 0 was shorter than 0.7 s
+# re #345 round 5 (measured 2026-12-17, 9 runs of 60 s after a build, every 0.5 s): the list never stood still, a load error row of the Error view was missing
+# for up to 7.0 s at a time (and the all-on Count stood still for up to 17.5 s before it changed again). After the first result the Error rows are watched this long
+# more and the result must have every Error row seen in that time (2 x 7.0 s, rounded up). Part of TcErrorListErrorsMaxMs, not on top of it.
+$script:TcErrorListErrorsObserveMs = 15000
 $script:TcErrorListRowCap = 500              # rows read per severity after a build (data.rowCap)
 $script:TcBuildErrorListReadTimeoutSec = 75  # limit of the whole read (Build-TcProject, Test-TcPlcProject): the Error rows (TcErrorListErrorsMaxMs) and what warnings, messages and the sum check need after it
 

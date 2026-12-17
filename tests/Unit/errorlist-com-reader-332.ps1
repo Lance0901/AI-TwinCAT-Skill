@@ -277,7 +277,9 @@ try {
     Check 'T3 ReserveMs = 0 keeps the old limit (the work may use all of MaxMs)' (-not $r.Ok -and $r.Reason -eq 'timeout' -and $r.Ms -ge 95) "ms=$($r.Ms)"
 
     # --- L: Read-TcErrorListCom with the real Invoke-TcComRetry ---
-    & $mod { $script:TcDte = [PSCustomObject]@{ Version = '17.0' }; $script:TcIdeProcessId = $null; $script:TcComRetryDelayMs = 0; $script:TcErrorListComSettleMs = 1; $script:TcComCallDeadline = $null }
+    & $mod { $script:TcDte = [PSCustomObject]@{ Version = '17.0' }; $script:TcIdeProcessId = $null; $script:TcComRetryDelayMs = 0; $script:TcErrorListComSettleMs = 1; $script:TcComCallDeadline = $null
+        # re #345 round 5: the watch of the Error rows (15 s) does not fit these 5 s budgets; it has its own tests (errorlist-flip-r5.ps1)
+        $script:TcErrorListErrorsObserveMs = 0 }
     Reset-Fake
     $st.BusyOnCount = 3
     $st.BusyDelayMs = 300

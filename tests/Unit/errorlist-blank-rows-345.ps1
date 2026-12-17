@@ -306,14 +306,14 @@ try {
     # --- M: the module around the reader ---
     [TcAutomation.ErrorListComReader]::State = New-Blank 3 2 0 1 1 0 -1
     $m = & $mod {
-        $realInit = ${function:Initialize-TcErrorListComTypes}; $ms = $script:TcErrorListErrorsMaxMs; $re = $script:TcErrorListRetryMs; $ho = $script:TcErrorListZeroHoldMs
+        $realInit = ${function:Initialize-TcErrorListComTypes}; $ms = $script:TcErrorListErrorsMaxMs; $re = $script:TcErrorListRetryMs; $ho = $script:TcErrorListZeroHoldMs; $ob = $script:TcErrorListErrorsObserveMs
         function script:Initialize-TcErrorListComTypes { [CmdletBinding()] param([int]$IdeProcessId) [PSCustomObject]@{ ok = $true; reason = $null } }
-        $script:TcDte = [PSCustomObject]@{ Mock = $true }; $script:TcErrorListErrorsMaxMs = 900; $script:TcErrorListRetryMs = 30; $script:TcErrorListZeroHoldMs = 40
+        $script:TcDte = [PSCustomObject]@{ Mock = $true }; $script:TcErrorListErrorsMaxMs = 900; $script:TcErrorListRetryMs = 30; $script:TcErrorListZeroHoldMs = 40; $script:TcErrorListErrorsObserveMs = 50
         try { [PSCustomObject]@{ read = (Read-TcErrorListCom -MaxMs 5000); wait = (Wait-TcErrorListSettled) } }
-        finally { Set-Item function:script:Initialize-TcErrorListComTypes $realInit; $script:TcDte = $null; $script:TcErrorListErrorsMaxMs = $ms; $script:TcErrorListRetryMs = $re; $script:TcErrorListZeroHoldMs = $ho }
+        finally { Set-Item function:script:Initialize-TcErrorListComTypes $realInit; $script:TcDte = $null; $script:TcErrorListErrorsMaxMs = $ms; $script:TcErrorListRetryMs = $re; $script:TcErrorListZeroHoldMs = $ho; $script:TcErrorListErrorsObserveMs = $ob }
     }
     $mo = [TcAutomation.ErrorListComReader]::Options
-    Check 'M1 the three settings of the module reach the reader' ($mo.ErrorsMaxMs -eq 900 -and $mo.RetryMs -eq 30 -and $mo.ZeroHoldMs -eq 40) (J $mo)
+    Check 'M1 the four settings of the module reach the reader' ($mo.ErrorsMaxMs -eq 900 -and $mo.RetryMs -eq 30 -and $mo.ZeroHoldMs -eq 40 -and $mo.ErrorsObserveMs -eq 50) (J $mo)
     Check 'M2 the numbers of the reader come back (1 of 3 Error rows empty, waited until 900 ms)' (-not $m.read.ok -and $m.read.reason -eq 'blank-error-rows' -and $m.read.blankErrors -eq 1 -and $m.read.blankSeen -eq 1 -and $m.read.blankWaitMs -ge 100) (J $m.read)
     Check 'M3 the wait: busyRetries handed on, a new row without text is category blank (not build, not a log row)' ($m.wait.busyRetries -eq 3 -and $m.wait.newRows[0].category -eq 'blank') (J $m.wait)
 
@@ -435,8 +435,9 @@ try {
         try { Get-TcErrorListSummary -Source UIA } finally { Set-Item function:script:Get-TcBuildErrors $real }
     }
     Check 'V8 Get-TcErrorListSummary with an empty Error row from another source: errorListError set, the row is not in errorItems' ($sum.errorListError -eq 'ERRORLIST_UNVERIFIED' -and @($sum.errorItems).Count -eq 1) (J $sum)
-    $v = & $mod { @($script:TcErrorListErrorsMaxMs, $script:TcErrorListRetryMs, $script:TcErrorListZeroHoldMs, $script:TcBuildErrorListReadTimeoutSec) }
+    $v = & $mod { @($script:TcErrorListErrorsMaxMs, $script:TcErrorListRetryMs, $script:TcErrorListZeroHoldMs, $script:TcBuildErrorListReadTimeoutSec, $script:TcErrorListErrorsObserveMs) }
     Check 'V9 the limit of the Error rows is 60 s, the whole read has more than that, a list without rows is watched for longer than 0.7 s' ($v[0] -eq 60000 -and $v[3] * 1000 * 5 / 6 -ge 60000 -and $v[2] -gt 700) (J $v)
+    Check 'V9b round 5: the Error rows are watched 15 s after their first result (longer than the 7.0 s a load row was missing), inside the 60 s' ($v[4] -eq 15000 -and $v[4] -gt 2 * 7000 -and $v[4] -lt $v[0]) (J $v)
 
     # the caller knows there are errors, the list showed none: never 0 errors
     Set-Com @(); $global:Ub.Com.ok = $false; $global:Ub.Com.reason = 'expected-errors-none-read'; $global:Ub.Com.errorsComplete = $false; $global:Ub.Com.errorCount = -1
