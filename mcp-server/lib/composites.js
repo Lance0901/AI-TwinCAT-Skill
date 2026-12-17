@@ -54,7 +54,7 @@ export const RunLifecycle = {
       TargetAmsNetId: { type: 'string', description: 'AmsNetId to select with SetTarget after ConnectIde and before BuildProject/EnableConfig (e.g. the UmRT or CX you want to activate on). Omit to keep the target the IDE/solution already has (reported as ConnectIde data.amsNetId).' },
       Platform: { type: 'string', description: 'Optional solution platform passed to SetTarget and EnableConfig (e.g. "TwinCAT OS (x64)" for a Usermode Runtime / UmRT or TwinCAT/BSD, "TwinCAT RT (x64)" for a Windows RT target). Needed only when the target does not report its platform (TARGETINFO, ADS 0x702); omit it and EnableConfig follows the platform the target reports.' },
       SkipBuild: { type: 'boolean', description: 'Skip BuildProject (default false). After a solution platform switch EnableConfig still refuses to activate (BUILD_REQUIRED) until a complete BuildProject (data.completeBuild=true).' },
-      TimeoutSec: { type: 'integer', minimum: 10, maximum: 3600, description: 'EnableConfig timeout in seconds (default 120, 10..3600).' },
+      TimeoutSec: { type: 'integer', minimum: 10, maximum: 3600, description: 'EnableConfig timeout in seconds (default 300, 10..3600).' },
       NoLogin: { type: 'boolean', description: 'EnableConfig: activate only, skip PLC login/download/Run. The GetPlcState readback then only reports the state.' },
       PlcProjectPath: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'EnableConfig PlcProjectPath: PLC project(s) to log into and start (name, e.g. "FrameworkUnitTest", or tree path). Default: every enabled PLC project.' },
       ExpectedProject: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'BuildProject ExpectedProject: PLC project(s) that must be part of the build (PROJECT_SKIPPED_BY_CONFIGURATION / EXPECTED_PROJECT_NOT_FOUND otherwise). Not derived from PlcProjectPath.' },
@@ -148,7 +148,7 @@ export const RunLifecycle = {
       }
     }
 
-    const enableArgs = { Force: true, TimeoutSec: args.TimeoutSec ?? 120 };
+    const enableArgs = { Force: true, TimeoutSec: args.TimeoutSec ?? 300 };
     if (args.NoLogin !== undefined) enableArgs.NoLogin = args.NoLogin;
     // Same Platform as SetTarget: without it EnableConfig skips its platform check on runtimes
     // without TARGETINFO and returns the long "-Platform was not given" data.warning (task 1.8).

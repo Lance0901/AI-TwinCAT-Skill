@@ -12,12 +12,23 @@ const GRACE_MS = 30000;
 // back CODE_NOT_VERIFIED, the bug #107 fixed.
 // #352: the pre-build modal gate runs BEFORE the build wait: first scan 5 s (+ up to 60 s prepare on a cold
 // bridge) and, when it timed out, a retry of ModalScanTimeoutSec (default and maximum 60 s, + 5 s prepare) =
-// 130 s. Together 130 + 30 + 75 + 15 s readbacks = 250 s (#345; 135 s before did not cover the sum).
+// 130 s. The Build() call itself has 60 s. Together 130 + 60 + 30 + 75 + 15 s readbacks = 310 s (#345; 135 s before did
+// not cover the sum).
 // CleanProject reads the Error List (30 s) after a failed clean as well: 30 s more than the default.
 // #229: GetPackageInfo runs up to 6 tcpkg calls of TimeoutSec each (list -i + list -a per id, at
 // most 5 ids, TimeoutSec <= 120: 6 x 120 = 720 s = 120 s + 600 s, + 30 s margin); InstallPackage runs 3 tcpkg list
 // calls of 120 s around the install of TimeoutSec (<= 6600 s, so the total stays under the 7200 s cap).
-export const TOOL_GRACE_MS = Object.freeze({ BuildProject: 250000, CleanProject: 60000, GetPackageInfo: 630000, InstallPackage: 400000 });
+// #354: EnableConfig works outside its TimeoutSec (with Force) / ActivateTimeoutSec (without Force: Activate only) too.
+// 1115 s = 895 s rebuild after an automatic platform switch (Build-TcProject: modal gate 130 + Build call 60 +
+// build wait 600 + Error List settle 30 + read 75) + 130 s modal gate before Activate without Force (no deadline
+// there) + 90 s margin (checks, platform switch, readbacks, diagnostics). The limits are read from the module
+// source and compared in test/tools.test.js.
+export const TOOL_GRACE_MS = Object.freeze({ BuildProject: 310000, EnableConfig: 1115000, CleanProject: 60000, GetPackageInfo: 630000, InstallPackage: 400000 });
+// #354: RunTestCycle has no time limit for its test cases. tools.json covers the fixed steps; every test case adds its
+// wait (waitTimeoutMs with waitUntil, default 5000 as in Invoke-TcTest; else waitMs) + 10 s for each read / write it
+// names (allowance for a slow ADS answer, not measured).
+const TEST_CASE_OP_MS = 10000;
+const TEST_CASE_WAIT_MS = 5000;
 export { MAX_CALL_TIMEOUT_MS, MIN_CALL_TIMEOUT_MS };
 
 /** Read tools.json and return Map<name, tool>. */
@@ -172,17 +183,37 @@ function num(v) {
   return Number.isFinite(n) ? n : undefined;
 }
 
+/** Upper bound of the test cases of one RunTestCycle call in ms (names as in PowerShell: case-insensitive). */
+function testCasesMs(testCases) {
+  let total = 0;
+  for (const tc of Array.isArray(testCases) ? testCases : [testCases]) {
+    if (!isPlainObject(tc)) continue;
+    const f = new Map(Object.entries(tc).map(([k, v]) => [k.toLowerCase(), v]));
+    const count = (v) => (Array.isArray(v) ? v.length : isPlainObject(v) ? 1 : 0);
+    const conditions = count(f.get('waituntil'));
+    const wait = conditions > 0 ? num(f.get('waittimeoutms')) ?? TEST_CASE_WAIT_MS : num(f.get('waitms')) ?? 0;
+    const ops = conditions + count(f.get('setup')) + count(f.get('assertions')) + count(f.get('teardown'));
+    total += Math.max(wait, 0) + ops * TEST_CASE_OP_MS;
+  }
+  return total;
+}
+
 /**
  * Node-side timeout for one call. When the caller passes the cmdlet's own
  * TimeoutSec / TimeoutMs / DurationMs, that budget plus a 30 s grace (TOOL_GRACE_MS for the
- * tools listed there: BuildProject 250 s, CleanProject 60 s) wins when larger,
- * so the bridge is only killed when the cmdlet itself is stuck.
+ * tools listed there: BuildProject 310 s, EnableConfig 1115 s, CleanProject 60 s) wins when larger,
+ * so the bridge is only killed when the cmdlet itself is stuck. EnableConfig: the larger of TimeoutSec and
+ * ActivateTimeoutSec counts. RunTestCycle: tools.json + the time its test cases may take.
  * The result is clamped to [MIN_CALL_TIMEOUT_MS, MAX_CALL_TIMEOUT_MS] (1 s .. 2 h): a value
  * above 2^31-1 ms would make setTimeout fire immediately and report BRIDGE_TIMEOUT at once.
  */
 export function computeTimeoutMs(tool, args = {}) {
   const base = tool?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const timeoutSec = num(args?.TimeoutSec);
+  let timeoutSec = num(args?.TimeoutSec);
+  if (tool?.name === 'EnableConfig') {
+    const activateSec = num(args?.ActivateTimeoutSec);
+    if (activateSec !== undefined) timeoutSec = Math.max(timeoutSec ?? 0, activateSec);
+  }
   const timeoutMs = num(args?.TimeoutMs);
   const durationMs = num(args?.DurationMs);
   const untilTimeoutMs = num(args?.UntilTimeoutMs);
@@ -193,6 +224,7 @@ export function computeTimeoutMs(tool, args = {}) {
   if (timeoutMs !== undefined || untilTimeoutMs !== undefined || durationMs !== undefined) {
     result = Math.max(result, (timeoutMs ?? 0) + (untilTimeoutMs ?? 0) + (durationMs ?? 0) + grace);
   }
+  if (tool?.name === 'RunTestCycle') result += testCasesMs(args?.TestCases);
   if (!Number.isFinite(result)) result = MAX_CALL_TIMEOUT_MS;
   return Math.min(Math.max(result, MIN_CALL_TIMEOUT_MS), MAX_CALL_TIMEOUT_MS);
 }

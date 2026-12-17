@@ -89,7 +89,7 @@ $descriptionOverrides = @{
     # tcauto-allow(startrestart,writecontrol): tool text that names the ADS state write and says StartRestartTwinCAT is NOT used
     'SetSystemState'  = 'Switch TwinCAT to Run or Config via ADS WriteControl (no dialog) and poll until the state is reached and holds for SettleSec (default 3 s); Config stops the runtime and all outputs go to zero. Does not download the PLC program: EnableConfig Force=true is the usual choice. A runtime that falls back to Config -> SYSTEM_STATE_MISMATCH (data.readbackState, data.stateTrace, data.diagnostics: dialog, Error List, bootPackage, licenses; error.hint follows them). LICENSE_MISSING: stop and report, never press the dialog. Local UmRT process gone -> RUNTIME_CRASHED (data.runtimeCrash fields lastError, lastState, unreachableMs): the user restarts the UmRT, then EnableConfig Force=true. Any failure after the request was sent records a lifecycle block. data: originalState, finalState / currentState (Unreachable when the last read failed), lastState, reached, held, leftOriginal, unreachableSeen, sentAdsState, latencyMs. Details GetGuide(''recovery'').'
     'SendPlcProgram'  = 'Download the compiled PLC program to the target (alias of PlcLogin LoginMode=Download: Login+Download without dialogs). Refused with BUILD_REQUIRED like PlcLogin. When the code is unchanged since the running program XAE skips the download: data.downloaded=false (measured 2026-10-28, _AppInfo.AppTimestamp unchanged). After a real download the PLC is left in Stop (data.plcStateAfter): SetPlcState State=Run to start it.'
-    'RunTestCycle'    = 'Builds, activates (TwinCAT restart) and runs the PLC: changes the running machine. Full automated test cycle: build (unless SkipBuild), activate configuration, login, run every test case from NewTestCase, then stop the PLC (unless KeepRunning). Returns per-test results; can take many minutes (timeout 900 s). RUNTIME_CRASHED during activation is returned as it is (data.runtimeCrash). A test case that waits with the deprecated WaitMs has data.warning (listed in data.warnings). Details GetGuide(''testing'').'
+    'RunTestCycle'    = 'Builds, activates (TwinCAT restart) and runs the PLC: changes the running machine. Full automated test cycle: build (unless SkipBuild), activate configuration, login, run every test case from NewTestCase, then stop the PLC (unless KeepRunning). Returns per-test results; can take many minutes (timeout 2850 s + the time of the test cases). RUNTIME_CRASHED during activation is returned as it is (data.runtimeCrash). A test case that waits with the deprecated WaitMs has data.warning (listed in data.warnings). Details GetGuide(''testing'').'
     'RunTest'         = 'Execute one test case created with NewTestCase (setup writes -> wait -> assertions -> teardown writes) against the connected PLC. Requires ConnectAds.'
     'NewTestCase'     = 'Build a test case object for RunTest/RunTestCycle. Setup/Teardown are arrays of {Path, Value} writes; Assertions are {Path, Operator, Expected} with Operator one of Equal (default), NotEqual, GreaterThan, LessThan, GreaterThanOrEqual, LessThanOrEqual, Contains, IsTrue, IsFalse. WaitUntil (preferred) = array of {Path, Operator, Expected} polled until all hold (WaitTimeoutMs, default 5000); on timeout RunTest reports Fail with waitTimedOut, lastValues, waitMs. WaitMs is a deprecated fixed blind wait. Pure data, no IDE/PLC access. Without WaitUntil the result has waitMs and a warning that WaitMs is deprecated (RunTest / RunTestCycle results carry it too); with WaitUntil there is no waitMs (an explicit WaitMs is reported as waitMsIgnored + warning).'
     'OpenProject'     = 'Open a solution (.sln) in the connected IDE and wait until the TwinCAT project is loaded.'
@@ -134,12 +134,21 @@ $consentNotes['SetTcComParameter'] = $consentRuntimeNote.Replace('Any other targ
 # Per-tool timeouts in ms (Node side kills and restarts the bridge when exceeded).
 $defaultTimeoutMs = 120000
 $timeoutOverrides = @{
-    'BuildProject'   = 850000   # default TimeoutSec 600 + 250 s (Error List wait 30 s + read 75 s + readbacks 15 s, #107 / #138 / #345; pre-build modal gate up to 130 s with ModalScanTimeoutSec 60, #352; mcp-server/lib/tools.js TOOL_GRACE_MS)
+    'BuildProject'   = 910000   # default TimeoutSec 600 + 310 s (Build() call 60 s + Error List wait 30 s + read 75 s + readbacks 15 s, #107 / #138 / #345; pre-build modal gate up to 130 s with ModalScanTimeoutSec 60, #352; mcp-server/lib/tools.js TOOL_GRACE_MS)
     'CleanProject'   = 360000   # default TimeoutSec 300 + 60 s (Error List after a failed clean; lib/tools.js TOOL_GRACE_MS, #138)
     'CheckAllObjects' = 600000
     'GenerateBootProject' = 600000
-    'EnableConfig'   = 600000
-    'RunTestCycle'   = 900000
+    'EnableConfig'   = 1415000  # #354: default TimeoutSec 300 + 1115 s (rebuild after a platform switch 895, modal gate 130, margin 90; lib/tools.js TOOL_GRACE_MS)
+    # #354: Build 895 + EnableConfig 1415 + login 300 + port 851 30 + PLC Run 30 + 30 + PLC Stop 30 + margin 120 = 2850 s; the test
+    # cases come on top (lib/tools.js testCasesMs). Checked against the module source by mcp-server/test/tools.test.js.
+    'RunTestCycle'   = 2850000
+    # #354: end of the dialog scans 240 s ($script:TcPlcObjectCallDeadlineSec, New-TcPlcObject.ps1) + Project.Save 60 s + 30 s
+    # margin, for any ModalScanTimeoutSec. Checked against the module source by mcp-server/test/tools.test.js.
+    'AddPou'         = 330000
+    'AddDut'         = 330000
+    'AddGvl'         = 330000
+    'AddInterface'   = 330000
+    'AddPouMember'   = 330000
     # #249: worst case of a cold launch (Connect-TcIde stage deadlines: launch poll 60 + ROT 10 + modal
     # scan with the #230 retry 85 + solution load 60 + ITcSysManager 10 + reads ~5 = 230 s, plus a check
     # before the launch: own pending IDE wait 60 s or #235 empty-orphan check up to 115 s) = 345 s + margin.
@@ -160,7 +169,7 @@ $timeoutOverrides = @{
     'GetPackageInfo' = 420000   # default: up to 6 tcpkg calls x TimeoutSec 60 (list -i + list -a per id, at most 5 ids) + margin; lib/tools.js TOOL_GRACE_MS covers TimeoutSec up to 120
     'InstallPackage' = 2200000  # default TimeoutSec 1800 for the install + 3 x 120 s tcpkg list + margin; lib/tools.js TOOL_GRACE_MS
     # #321 (review M1): the module's call deadline ($script:TcTreeItemCallDeadlineSec, TreeItemPath.ps1:
-    # Export 145 s, Remove 265 s; no dialog scan or COM call - retries and the readback included - starts after
+    # Export 145 s, Remove 265 s; no dialog scan or Invoke-TcComRetry call - retries and the readback included - starts after
     # it, review r2) + $script:TcTreeItemAfterDeadlineSec (35 s). The timeout runs over the whole call: the last
     # COM call, started before the module deadline, has the rest of it to return; no per-COM-call timeout.
     # The deadlines hold every gate at ModalScanTimeoutSec 60 + the 60 s prepare cap. computeTimeoutMs only
@@ -282,6 +291,13 @@ $paramDescriptionOverrides = @{
     'BuildProject.AllowUnresolvedLibrary' = 'Accept a build whose Error List shows unresolved libraries as success (data.warningCode=LIBRARY_UNRESOLVED, codeVerified=false) instead of returning LIBRARY_UNRESOLVED. It is not a complete build (data.completeBuild=false): BUILD_REQUIRED stays recorded and EnableConfig / PlcLogin / RunLifecycle still refuse to activate or download it (#61); install the missing libraries for that.'
     'BuildProject.ModalScanTimeoutSec' = 'Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the build (#352). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget. Right after ConnectIde / SetTarget a visible IDE with a large solution answers UI Automation slowly (Polar2: 12-17 s per scan for 1-2 min, small solution 0.3 s). The scan returns as soon as it is done. Still not done -> MODAL_SCAN_INCOMPLETE, nothing built (never read as no dialog). data.modalScanMs / modalScanBudgetSec report the last completed scan.'
     'BuildProject.ExpectedProject' = 'PLC project name(s) that must be compiled, e.g. ["FrameworkUnitTest"] (the .plcproj file name without extension). Skipped by the active solution configuration -> PROJECT_SKIPPED_BY_CONFIGURATION (build not started); not in the solution -> EXPECTED_PROJECT_NOT_FOUND; disabled in the TwinCAT project -> EXPECTED_PROJECT_DISABLED.'
+    'AddPou.ModalScanTimeoutSec' = 'Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the object is created and again before the project file is saved (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget (a visible IDE with a large solution needs 12-21 s). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing created; with data.createdInMemory = true the object exists in XAE but the .plcproj is not saved: do not add it again, see error.hint.'
+    'AddDut.ModalScanTimeoutSec' = 'Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the object is created and again before the project file is saved (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget (a visible IDE with a large solution needs 12-21 s). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing created; with data.createdInMemory = true the object exists in XAE but the .plcproj is not saved: do not add it again, see error.hint.'
+    'AddGvl.ModalScanTimeoutSec' = 'Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the object is created and again before the project file is saved (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget (a visible IDE with a large solution needs 12-21 s). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing created; with data.createdInMemory = true the object exists in XAE but the .plcproj is not saved: do not add it again, see error.hint.'
+    'AddInterface.ModalScanTimeoutSec' = 'Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the object is created and again before the project file is saved (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget (a visible IDE with a large solution needs 12-21 s). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing created; with data.createdInMemory = true the object exists in XAE but the .plcproj is not saved: do not add it again, see error.hint.'
+    'AddPouMember.ModalScanTimeoutSec' = 'Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the object is created (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget (a visible IDE with a large solution needs 12-21 s). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing created.'
+    'EnableConfig.TimeoutSec' = 'Time limit in seconds of the whole Force=true cycle, dialog scans included (10..3600, default 300). Used up -> CYCLE_TIMEOUT before the next step.'
+    'EnableConfig.ModalScanTimeoutSec' = 'Upper bound in seconds (1..60, default 60) of the second modal-dialog scan at every check of the cycle: before set-config, activate, login, the login of each PLC, and the final check (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget, at most the rest of TimeoutSec (a visible IDE with a large solution needs 12-21 s per scan). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, the next step is not started. data.dialogScans lists every scan.'
     'EnableConfig.PlcProjectPath'  = 'PLC project(s) to log in and start, by name (["FrameworkUnitTest"]) or tree path. Default: every PLC project of the solution.'
     'AddLibrary.PlcProjectPath'    = 'PLC name (FrameworkUnitTest) or tree path (TIPC^FrameworkUnitTest^FrameworkUnitTest Project). Required when the solution has more than one PLC project.'
     'PlcLogin.PlcProjectPath'      = 'PLC name (FrameworkUnitTest) or tree path (TIPC^FrameworkUnitTest^FrameworkUnitTest Project). Required when the solution has more than one PLC project.'
@@ -323,6 +339,12 @@ $schemaOverrides = @{
     # rounding); over MCP it is an integer 1..60 (validateParams refuses a fraction itself)
     'ExportChild.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
     'BuildProject.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
+    'AddPou.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
+    'AddDut.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
+    'AddGvl.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
+    'AddInterface.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
+    'AddPouMember.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
+    'EnableConfig.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
     'DeleteChild.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
     'DisconnectIde.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }
     'CaptureOnlineView.ModalScanTimeoutSec' = [ordered]@{ type = 'integer'; minimum = 1; maximum = 60 }

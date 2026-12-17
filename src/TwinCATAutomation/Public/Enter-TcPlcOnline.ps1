@@ -257,7 +257,27 @@
         Write-Verbose "Login to: $PlcProjectPath"
 
         # A modal dialog makes Login() block forever (no COM error) - refuse up front.
-        $dialog = Find-TcIdeModalDialog
+        # #354: inside Enable-TcConfig ($script:TcLoginModalScan) the scan is repeated once with the caller's
+        # -ModalScanTimeoutSec and shares its -TimeoutSec; called on its own: one 5 s scan as before.
+        $cycleScan = $script:TcLoginModalScan
+        $loginTimeoutSec = $TimeoutSec
+        if ($null -ne $cycleScan) {
+            $dialog = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $cycleScan.RetrySec -Deadline $cycleScan.Deadline
+            $cycleScan.Info = $script:TcLastModalScanInfo
+            if (Test-TcModalScanIncomplete $dialog) {
+                return New-TcModalScanIncompleteResult -Scan $dialog -Operation 'Login' -Data ([PSCustomObject]@{ plcProjectPath = $PlcProjectPath }) -HintSuffix $cycleScan.HintSuffix
+            }
+            if ($null -eq $dialog) {
+                # the scan used part of the caller's time: Login() gets the rest, without any left it is not called
+                $leftSec = [int][Math]::Floor(($cycleScan.Deadline - (Get-Date)).TotalSeconds)
+                if ($leftSec -lt 1) {
+                    return New-TcResult -Success $false -ErrorCode 'CYCLE_TIMEOUT' -Hint (Get-TcErrorHint -Code 'CYCLE_TIMEOUT') -Data ([PSCustomObject]@{ plcProjectPath = $PlcProjectPath }) `
+                        -ErrorMessage "Login to '$PlcProjectPath' not attempted: the time of the calling cycle was used up by the modal-dialog scan."
+                }
+                $loginTimeoutSec = [Math]::Min($TimeoutSec, $leftSec)
+            }
+        }
+        else { $dialog = Find-TcIdeModalDialog }
         if ($null -ne $dialog) {
             return New-TcModalDialogResult -Dialog $dialog -Operation 'Login' -Data ([PSCustomObject]@{ plcProjectPath = $PlcProjectPath })
         }
@@ -278,7 +298,7 @@
             Write-Warning 'Enter-TcPlcOnline: ITcAutomationSettings.SilentMode is not enabled on this IDE; Login may block on a dialog when the runtime has no application.'
         }
         Write-Verbose "Login flags: $loginFlags ($LoginMode$(if ($SilentFlag) { ' | SILENT' }))"
-        Invoke-TcComRetry -OperationName "Login($loginFlags)" -TimeoutSec $TimeoutSec -ScriptBlock { $plcProject.Login($loginFlags) } | Out-Null
+        Invoke-TcComRetry -OperationName "Login($loginFlags)" -TimeoutSec $loginTimeoutSec -ScriptBlock { $plcProject.Login($loginFlags) } | Out-Null
 
         $stateAfter = Get-TcQuietPlcState -NetId $netId -Port $plcPort
 

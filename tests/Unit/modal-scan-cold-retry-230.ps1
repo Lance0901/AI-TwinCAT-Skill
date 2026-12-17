@@ -7,6 +7,8 @@
 #   5  a complete first scan is not repeated
 #   6  Connect-TcIde and Build-TcProject use the retrying gate
 #   7  #352: -RetryTimeoutSec is passed to the retry scan (Build-TcProject: -ModalScanTimeoutSec, default 60)
+#   8  #354: -Deadline caps the retry at the time left (under 1 s: no retry, the first result stands);
+#      -RetryAnyReason repeats a scan that ended with error / prepare-timeout too (Enable-TcConfig verify)
 #   powershell.exe -NoProfile -File tests/Unit/modal-scan-cold-retry-230.ps1
 # Exit code = number of failed checks.
 $ErrorActionPreference = 'Stop'
@@ -61,6 +63,25 @@ Check '7 -RetryTimeoutSec 60 -> scans 5 s then 60 s' ($null -eq $r -and ($global
 $global:ScanPlan = @('timeout', 'timeout'); $global:ScanCalls = @(); $global:PrepCalls = @()
 $r = & $mod { Find-TcIdeModalDialogColdRetry -RetryTimeoutSec 60 }
 Check '7 -RetryTimeoutSec 60, both time out -> still incomplete (fail closed), no third scan' ((Inc $r) -and $global:ScanCalls.Count -eq 2) "calls=$($global:ScanCalls -join ',')"
+
+# 8 #354: the retry shares the caller's deadline
+function RunArgs([string[]]$Plan, [hashtable]$P) {
+    $global:ScanPlan = $Plan; $global:ScanCalls = @(); $global:PrepCalls = @()
+    & $mod { param($a) Find-TcIdeModalDialogColdRetry @a } $P
+}
+$r = RunArgs @('timeout', 'none') @{ RetryTimeoutSec = 60; Deadline = (Get-Date).AddSeconds(30.9) }
+Check '8 30 s left -> retry gets the time left, not 60 s' ($null -eq $r -and $global:ScanCalls.Count -eq 2 -and $global:ScanCalls[1] -ge 25 -and $global:ScanCalls[1] -le 30) "calls=$($global:ScanCalls -join ',')"
+$i = & $mod { $script:TcLastModalScanInfo }
+Check '8 TcLastModalScanInfo: retried, complete, the budget really used' ($i.retried -eq $true -and $i.complete -eq $true -and $i.budgetSec -eq $global:ScanCalls[1]) ($i | ConvertTo-Json -Compress)
+$r = RunArgs @('timeout', 'none') @{ RetryTimeoutSec = 60; Deadline = (Get-Date).AddSeconds(-1) }
+Check '8 no time left -> no retry, still incomplete (never "no dialog")' ((Inc $r) -and $global:ScanCalls.Count -eq 1) "calls=$($global:ScanCalls -join ',')"
+$r = RunArgs @('none') @{ RetryTimeoutSec = 60; Deadline = (Get-Date).AddSeconds(30) }
+$i = & $mod { $script:TcLastModalScanInfo }
+Check '8 fast first scan -> one scan, budget 5' ($null -eq $r -and $global:ScanCalls.Count -eq 1 -and $i.retried -eq $false -and $i.budgetSec -eq 5) ($i | ConvertTo-Json -Compress)
+foreach ($reason in @('error', 'prepare-timeout')) {
+    $r = RunArgs @($reason, 'none') @{ RetryTimeoutSec = 60; RetryAnyReason = $true; Deadline = (Get-Date).AddSeconds(40) }
+    Check "8 -RetryAnyReason: $reason is scanned once more" ($null -eq $r -and $global:ScanCalls.Count -eq 2) "calls=$($global:ScanCalls -join ',')"
+}
 
 $src = Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\Public'
 foreach ($f in @('Connect-TcIde.ps1', 'Build-TcProject.ps1')) {

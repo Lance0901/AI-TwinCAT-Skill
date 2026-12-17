@@ -359,6 +359,13 @@ actions:
         type: string
         description: "Tree path of the folder the POU is created in, e.g. TIPC^<Plc>^<Plc> Project^POUs (same on 4024 and 4026). Omit to auto-detect (<Plc> Project^POUs, else the <Plc> Project node; see data.folderPath)."
         required: false
+      ModalScanTimeoutSec:
+        type: integer
+        minimum: 1
+        maximum: 60
+        description: "Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the object is created and again before the project file is saved (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget (a visible IDE with a large solution needs 12-21 s). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing created; with data.createdInMemory = true the object exists in XAE but the .plcproj is not saved: do not add it again, see error.hint."
+        required: false
+        default: 60
 
   - name: AddGvl
     description: "Create a GVL in <Plc> Project^GVLs, write VAR_GLOBAL ... END_VAR from Variables, save the project files and read it back. Variables is an ARRAY in declaration order: [{\"name\":\"bStart\",\"type\":\"BOOL\"},{\"name\":\"nCount\",\"type\":\"INT\",\"init\":\"0\",\"comment\":\"...\"}]; the object form {\"bStart\":\"BOOL\"} or an invalid entry (name not an identifier, duplicate, missing type, unknown key) -> INVALID_PARAMS, nothing created. The variable order read back must equal the input, else MEMBER_ORDER_MISMATCH (data.expectedOrder, data.actualOrder; the GVL exists: fix it with WritePouCode). data: path, objectKind (GVL), itemType 615, declaration, memberOrder, projectSaved. Name exists or declaration reads back different -> GVL_CREATE_FAILED. Change it later with WritePouCode Declaration only. Saved only in XAE memory -> PROJECT_SAVE_FAILED / PROJECT_SAVE_TIMEOUT (data.objectPath, createdInMemory; follow error.hint). PLC still logged in -> PLC_LOGGED_IN, nothing created: PlcLogout first, then call it again. A dialog -> IDE_MODAL_DIALOG. Records BUILD_REQUIRED: BuildProject before EnableConfig / PlcLogin. Details mcp-server/guide/change-code.md."
@@ -373,6 +380,13 @@ actions:
           type: object
         description: "Variables in declaration order (array; the order is kept and verified on readback, #47): [{\"name\":\"bStart\",\"type\":\"BOOL\"},{\"name\":\"nCount\",\"type\":\"INT\",\"init\":\"0\",\"comment\":\"counter\"}] (name and type required)."
         required: false
+      ModalScanTimeoutSec:
+        type: integer
+        minimum: 1
+        maximum: 60
+        description: "Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the object is created and again before the project file is saved (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget (a visible IDE with a large solution needs 12-21 s). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing created; with data.createdInMemory = true the object exists in XAE but the .plcproj is not saved: do not add it again, see error.hint."
+        required: false
+        default: 60
 
   - name: AddDut
     description: "Create a DUT (Struct / Enum / Union / Alias) in <Plc> Project^DUTs, write its declaration (TYPE ... END_TYPE from Fields / AliasType), save the project files and read it back. Fields is an ARRAY in declaration order: [{\"name\":\"bStart\",\"type\":\"BOOL\"},{\"name\":\"nCount\",\"type\":\"INT\",\"init\":\"0\",\"comment\":\"...\"}]; the object form {\"bStart\":\"BOOL\"} or an invalid entry (name not an identifier, duplicate, missing type, unknown key) -> INVALID_PARAMS, nothing created. Enum: [{\"name\":\"eIdle\",\"value\":0},{\"name\":\"eRun\",\"value\":1}]. The member order read back must equal the input, else MEMBER_ORDER_MISMATCH (data.expectedOrder, data.actualOrder; the DUT exists: fix it with WritePouCode). data: path, objectKind (DUT), itemType (605 Enum / 606 Struct / 607 Union / 623 Alias), declaration, memberOrder, projectSaved. Name exists or declaration reads back different -> DUT_CREATE_FAILED. Change it later with WritePouCode Declaration only. Saved only in XAE memory -> PROJECT_SAVE_FAILED / PROJECT_SAVE_TIMEOUT (data.objectPath, createdInMemory; follow error.hint). PLC still logged in -> PLC_LOGGED_IN, nothing created: PlcLogout first, then call it again. A dialog -> IDE_MODAL_DIALOG. Records BUILD_REQUIRED: BuildProject before EnableConfig / PlcLogin. Details mcp-server/guide/change-code.md."
@@ -396,6 +410,13 @@ actions:
         type: string
         description: "Base type for Alias DUT."
         required: false
+      ModalScanTimeoutSec:
+        type: integer
+        minimum: 1
+        maximum: 60
+        description: "Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the object is created and again before the project file is saved (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget (a visible IDE with a large solution needs 12-21 s). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing created; with data.createdInMemory = true the object exists in XAE but the .plcproj is not saved: do not add it again, see error.hint."
+        required: false
+        default: 60
 
   - name: AddLibrary
     description: "Add a library reference to the PLC project: ITcPlcLibraryManager.AddLibrary(Name, Version, Vendor) on TIPC^<Plc>^<Plc> Project^References (TE1000 6.5.14). Version * = newest installed (.plcproj gets LibraryReference Include=\"<name>,newest,<vendor>\"). Already referenced (also as placeholder #<name>): success with data.alreadyPresent=true, nothing added, no BUILD_REQUIRED. Not installed: LIBRARY_ADD_FAILED with data.notInstalled=true and an install hint; nothing is saved, the .plcproj is unchanged. Several PLC projects: pass PlcProjectPath (else PLC_PROJECT_AMBIGUOUS). BUILD_REQUIRED (#65): the added reference (also when AddLibrary failed for another reason) records kind code-changed for the open solution (data.buildRequired names the tool and the library; data.stateWarning when the state file could not be written): EnableConfig / PlcLogin / SendPlcProgram then refuse with BUILD_REQUIRED until BuildProject returns data.completeBuild=true. Project file (#76): the reference is stored in the .plcproj, which is saved (DTE Project.Save of the .tsproj, deadline: PROJECT_SAVE_TIMEOUT) and read back from disk: success only when it lists a library reference named Name (data.projectSaved); otherwise PROJECT_SAVE_FAILED or IDE_MODAL_DIALOG. What else Project.Save writes (measured 2026-10-28, 4026 VS2022): a dirty plain text document is NOT saved; whether unsaved content of a PLC editor (a POU edited in the GUI) is written was NOT verified."
@@ -434,6 +455,13 @@ actions:
         type: string
         description: "Tree path of the folder the interface is created in, e.g. TIPC^<Plc>^<Plc> Project^POUs (same as AddPou PlcProjectPath). Omit to auto-detect (<Plc> Project^POUs, else the <Plc> Project node; see data.folderPath)."
         required: false
+      ModalScanTimeoutSec:
+        type: integer
+        minimum: 1
+        maximum: 60
+        description: "Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the object is created and again before the project file is saved (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget (a visible IDE with a large solution needs 12-21 s). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing created; with data.createdInMemory = true the object exists in XAE but the .plcproj is not saved: do not add it again, see error.hint."
+        required: false
+        default: 60
 
   - name: AddPouMember
     description: "Add a Method, Property, Action, or a property Get / Set accessor below a PROGRAM / FUNCTION_BLOCK / INTERFACE (Get / Set: below a property) and read it back. ParentPath: full tree path (TIPC^<Plc>^<Plc> Project^POUs^FB_Motor) or a name as for GetPouCode (FB_Motor, FB_Motor.P_Speed). ReturnType: required for a Property, optional for a Method, not allowed for Action / Get / Set; Name is not needed for Get / Set. Access PUBLIC / PRIVATE / PROTECTED / INTERNAL (not on interface members). A property gets no Get / Set by itself: add them with Kind Get / Set. data.path = full tree path of the member: pass it as PouPath to GetPouCode / WritePouCode. Nothing created on: POU_MEMBER_INVALID, POU_MEMBER_UNSUPPORTED, POU_MEMBER_EXISTS (data.existingPath), POU_AMBIGUOUS (data.candidates), IDE_MODAL_DIALOG, PLC_LOGGED_IN (PlcLogout first). POU_MEMBER_CREATE_FAILED = the member stays in the tree (error.hint). Records BUILD_REQUIRED. Details mcp-server/guide/change-code.md."
@@ -466,6 +494,13 @@ actions:
         description: "Implementation language of a method / action / accessor: ST (default), IL, SFC, FBD, CFC or LD."
         required: false
         default: "ST"
+      ModalScanTimeoutSec:
+        type: integer
+        minimum: 1
+        maximum: 60
+        description: "Upper bound in seconds (1..60, default 60) of the second modal-dialog scan before the object is created (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget (a visible IDE with a large solution needs 12-21 s). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, nothing created."
+        required: false
+        default: 60
 
   - name: GetLibraries
     description: "Lists the library references and placeholders of a PLC project, or with -Repository the libraries installed on this machine."
@@ -1397,9 +1432,9 @@ actions:
         type: integer
         minimum: 10
         maximum: 3600
-        description: "Overall time limit for the whole -Force cycle (single deadline). Default 120. The platform-fix / platform-fix-build steps run before the deadline starts."
+        description: "Time limit in seconds of the whole Force=true cycle, dialog scans included (10..3600, default 300). Used up -> CYCLE_TIMEOUT before the next step."
         required: false
-        default: 120
+        default: 300
       NoPlatformFix:
         type: boolean
         description: "true = do not switch the solution platform; a mismatch with the target (or Platform) platform returns PLATFORM_MISMATCH before anything is activated."
@@ -1421,6 +1456,13 @@ actions:
         description: "Deadline in seconds for ActivateConfiguration() (default 180, also bounded by TimeoutSec with Force). On timeout ACTIVATE_TIMEOUT with data.activateDiagnostics (dialog, dialogSeenDuringWait, ideAlive, ideResponding, runtimeAlive, runtimeCheck, systemState (may be skipped:), elapsedSec, diagnosticsSec) instead of waiting forever; returns within ActivateTimeoutSec + 10 s diagnostics budget + about 1 s."
         required: false
         default: 180
+      ModalScanTimeoutSec:
+        type: integer
+        minimum: 1
+        maximum: 60
+        description: "Upper bound in seconds (1..60, default 60) of the second modal-dialog scan at every check of the cycle: before set-config, activate, login, the login of each PLC, and the final check (#354, same as BuildProject ModalScanTimeoutSec). The first scan has 5 s; only when it runs out of time is the IDE scanned once more with this budget, at most the rest of TimeoutSec (a visible IDE with a large solution needs 12-21 s per scan). The scan returns as soon as it finished. Still incomplete -> MODAL_SCAN_INCOMPLETE, the next step is not started. data.dialogScans lists every scan."
+        required: false
+        default: 60
 
   - name: StartLifecycle
     description: "Full PLC lifecycle in one call (#27): ConnectIde -> SetTarget (only with TargetAmsNetId or Platform) -> BuildProject (unless SkipBuild) -> EnableConfig (Force) -> ConnectAds -> GetPlcState readback (must be Run unless NoLogin, else RUNTIME_STATE_MISMATCH). Changes the running machine (TwinCAT restarts, PLC program downloaded and started). Runtime-change consent (#307): data.targetKind (ConnectIde / SetTarget / GetStatus) = local-umrt -> no need to ask. Anything else is a real machine (including a Windows XAR on this PC): before the first runtime-changing call of this session to that target, tell the user what can happen (TwinCAT restarts, the PLC stops and starts, outputs switch, axes can move) and ask once; after the user agrees, do not ask again for that target in this session unless going beyond what was agreed. Fail closed (#68): stops at the first failing step, error = that step's error as it is (LIFECYCLE_BLOCKED: stop and report, data.lifecycleBlock), never retry through another channel. ADS port: AdsPort, else the adsPort of EnableConfig data.plcs when they have exactly one distinct port, else 851; with PlcProjectPath an AdsPort that is not one of the selected PLC ports -> PLC_PORT_MISMATCH (not connected, allowed ports in the message). data: steps[] {name, success, code, durationMs, result}, failedStep, plcProjects, adsPort, loggedIn, plcState, lifecycleBlock, targetKind, targetKindSource. On MCP this is the composite RunLifecycle (same parameters)."
@@ -1453,9 +1495,9 @@ actions:
         type: integer
         minimum: 10
         maximum: 3600
-        description: "EnableConfig timeout in seconds (10..3600, default 120)."
+        description: "EnableConfig timeout in seconds (10..3600, default 300)."
         required: false
-        default: 120
+        default: 300
       NoLogin:
         type: boolean
         description: "EnableConfig: activate only, no PLC login / download / Run; the readback only reports the PLC state."
@@ -1791,7 +1833,7 @@ actions:
         required: true
 
   - name: RunTestCycle
-    description: "Builds, activates (TwinCAT restart) and runs the PLC: changes the running machine. Confirmation: targetKind local-umrt never asks. Any other target (local-xar, remote, unknown) is a real machine: before the first such call of this session to that target tell the user what can happen (TwinCAT restarts, the PLC stops and starts, outputs switch, axes can move). Through the MCP server the server then asks the user in a confirmation form (MCP elicitation): you cannot answer it and a chat answer is not consent. Without the MCP server (PowerShell) ask once yourself. CONSENT_DECLINED (the user did not approve) / CONSENT_REQUIRED (no form possible, failed or timed out) = nothing ran: stop and report, do not retry or work around it. Fail closed: success=true only after the readback reached the requested state. LIFECYCLE_BLOCKED (an earlier runtime-changing request failed: data.lifecycleBlock) = this tool does nothing: stop, report data.lifecycleBlock to the user, never switch to another control channel (raw ADS, COM, DTE, GUI, console); ClearLifecycleBlock only after the user agreed. Full automated test cycle: build (unless SkipBuild), activate configuration, login, run every test case from NewTestCase, then stop the PLC (unless KeepRunning). Returns per-test results; can take many minutes (timeout 900 s). RUNTIME_CRASHED during activation is returned as it is (data.runtimeCrash). A test case that waits with the deprecated WaitMs has data.warning (listed in data.warnings). Details mcp-server/guide/testing.md."
+    description: "Builds, activates (TwinCAT restart) and runs the PLC: changes the running machine. Confirmation: targetKind local-umrt never asks. Any other target (local-xar, remote, unknown) is a real machine: before the first such call of this session to that target tell the user what can happen (TwinCAT restarts, the PLC stops and starts, outputs switch, axes can move). Through the MCP server the server then asks the user in a confirmation form (MCP elicitation): you cannot answer it and a chat answer is not consent. Without the MCP server (PowerShell) ask once yourself. CONSENT_DECLINED (the user did not approve) / CONSENT_REQUIRED (no form possible, failed or timed out) = nothing ran: stop and report, do not retry or work around it. Fail closed: success=true only after the readback reached the requested state. LIFECYCLE_BLOCKED (an earlier runtime-changing request failed: data.lifecycleBlock) = this tool does nothing: stop, report data.lifecycleBlock to the user, never switch to another control channel (raw ADS, COM, DTE, GUI, console); ClearLifecycleBlock only after the user agreed. Full automated test cycle: build (unless SkipBuild), activate configuration, login, run every test case from NewTestCase, then stop the PLC (unless KeepRunning). Returns per-test results; can take many minutes (timeout 2850 s + the time of the test cases). RUNTIME_CRASHED during activation is returned as it is (data.runtimeCrash). A test case that waits with the deprecated WaitMs has data.warning (listed in data.warnings). Details mcp-server/guide/testing.md."
     parameters:
       TestCases:
         type: array

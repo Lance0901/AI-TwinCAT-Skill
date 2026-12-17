@@ -643,7 +643,7 @@
 
         # Error List: COM (DTE2 ErrorList.ErrorItems, early-bound C# helper) first, UI Automation as the fallback
         # (Get-TcBuildErrors; PowerShell late binding reads a fake 0 there, 實測 2026-11-23).
-        # Every build gets the full Error List budget ($script:TcBuildErrorListTimeoutSec, 30 s):
+        # Every build gets the full Error List budget ($script:TcBuildErrorListReadTimeoutSec, 75 s):
         # the success path used to get 8 s, but the scan (show the pane, switch the scope, toggle
         # the severities, read the grid) took 16.5-17.8 s on a 4026 VS2022 XAE after a build that
         # succeeded, so a good build came back CODE_NOT_VERIFIED (#107, 實測 by the issue reporter).

@@ -98,6 +98,10 @@ function Test-TcMappingHasLink {
     return $false
 }
 
+# #325: an error the module threw itself starts with its own code ("IDE_BUSY: ...", "CALL_DEADLINE_EXCEEDED: ...").
+# Names of COM / TwinCAT HRESULTs (TSM_E_..., RPC_E_..., E_...) have the same shape and are not module codes.
+$script:TcModuleErrorPattern = '^\s*(?!TSM_|RPC_|E_|ADSERR_)[A-Z][A-Z0-9]*(_[A-Z0-9]+)+:'
+
 function ConvertTo-TcTsmErrorCode {
     <#
     .SYNOPSIS
@@ -107,6 +111,11 @@ function ConvertTo-TcTsmErrorCode {
         and TSM_E_MISMATCHINGITEMS. The manual gives no numeric values; 0x98510001 =
         TSM_E_ITEMNOTFOUND is 實測 2026-10-28 (4026 XAE in VS2022, LookupTreeItem on a missing
         path: "Item '...' not found"). The other two are matched by HRESULT name / message text.
+        #325: an error the module threw itself (IDE_*, CALL_DEADLINE_EXCEEDED, MODAL_SCAN_INCOMPLETE ...;
+        $script:TcModuleErrorPattern) is always $DefaultCode: its text quotes the tree path and the original
+        error, so a node named 'Task not found' used to turn a busy IDE into "the item does not exist".
+        'TREEITEM_NOT_FOUND' needs HRESULT 0x98510001 anywhere in the exception chain (any UI language), or a
+        message that as a whole is "Item '...' not found" / TSM_E_ITEMNOTFOUND (an error without its HRESULT).
         Returns 'TREEITEM_NOT_FOUND', 'LINK_INVALID_ITEM_TYPE', 'LINK_TYPE_MISMATCH' or $DefaultCode.
     .PARAMETER InputObject
         ErrorRecord or Exception.
@@ -119,26 +128,32 @@ function ConvertTo-TcTsmErrorCode {
         [Parameter()][string]$DefaultCode = 'LINK_FAILED'
     )
     $ex = if ($InputObject -is [System.Management.Automation.ErrorRecord]) { $InputObject.Exception } else { $InputObject }
-    $hr = 0
-    $msg = ''
+    $hrs = [System.Collections.Generic.List[int]]::new()
+    $texts = [System.Collections.Generic.List[string]]::new()
     while ($null -ne $ex -and $ex -is [System.Exception]) {
-        if ($ex.HResult -ne 0 -and $hr -eq 0 -and $ex.HResult -ne -2146233087 -and $ex.HResult -ne -2146233088) { $hr = $ex.HResult }
-        $msg += ' ' + $ex.Message
+        $hrs.Add([int]$ex.HResult)
+        $texts.Add([string]$ex.Message)
         $ex = $ex.InnerException
     }
-    if ($null -eq $InputObject -or $InputObject -is [string]) { $msg = [string]$InputObject }
-    if ($hr -eq [int]0x98510001 -or $msg -match 'ITEMNOTFOUND|Item .* not found') { return 'TREEITEM_NOT_FOUND' }
+    if ($null -eq $InputObject -or $InputObject -is [string]) { $texts.Add([string]$InputObject) }
+    foreach ($t in $texts) { if ($t -cmatch $script:TcModuleErrorPattern) { return $DefaultCode } }
+    if ($hrs.Contains([int]0x98510001)) { return 'TREEITEM_NOT_FOUND' }
+    foreach ($t in $texts) {
+        if ($t -match "^\s*(TSM_E_)?ITEMNOTFOUND\b|^\s*Item\s+'.*'\s+not found[\s.!]*(\([^()]*\))?\s*$") { return 'TREEITEM_NOT_FOUND' }
+    }
+    $msg = $texts -join ' '
     if ($msg -match 'INVALIDITEMTYPE|not a variable|invalid item type') { return 'LINK_INVALID_ITEM_TYPE' }
     # 0x98510004 "'<a>' and '<b>' do not match": input linked to input (measured 2026-11-01 4026 VS2022,
     # self-built client, verification/phase3-probe.md question 5)
-    if ($hr -eq [int]0x98510004 -or $msg -match 'MISMATCHINGITEMS|not compatible|mismatch|do not match') { return 'LINK_TYPE_MISMATCH' }
+    if ($hrs.Contains([int]0x98510004) -or $msg -match 'MISMATCHINGITEMS|not compatible|mismatch|do not match') { return 'LINK_TYPE_MISMATCH' }
     return $DefaultCode
 }
 
 function Test-TcTreeItemExists {
     <#
     .SYNOPSIS
-        Returns $null when the tree path exists (ITcSysManager.LookupTreeItem), else the exception message.
+        Returns $null when the tree path exists (ITcSysManager.LookupTreeItem), else the "not found" message.
+        Any other error (IDE busy ...) is rethrown.
     .PARAMETER SysManager
         ITcSysManager.
     .PARAMETER Path

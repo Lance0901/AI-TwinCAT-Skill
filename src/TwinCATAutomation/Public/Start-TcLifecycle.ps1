@@ -59,7 +59,7 @@ function Start-TcLifecycle {
         Skip Build-TcProject. Enable-TcConfig still refuses with BUILD_REQUIRED when no complete build
         was recorded.
     .PARAMETER TimeoutSec
-        Enable-TcConfig -TimeoutSec (default 120, 10..3600).
+        Enable-TcConfig -TimeoutSec (default 300, 10..3600).
     .PARAMETER NoLogin
         Enable-TcConfig -NoLogin: activate only, no PLC login / download / Run. The readback then only
         reports the PLC state.
@@ -111,7 +111,7 @@ function Start-TcLifecycle {
 
         [Parameter()]
         [ValidateRange(10, 3600)]
-        [int]$TimeoutSec = 120,
+        [int]$TimeoutSec = 300,
 
         [Parameter()]
         [switch]$NoLogin,

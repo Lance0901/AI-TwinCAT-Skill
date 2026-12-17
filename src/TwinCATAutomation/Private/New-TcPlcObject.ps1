@@ -1,3 +1,42 @@
+# #354: time limits of one Add-TcPou / Add-TcDut / Add-TcGvl / Add-TcInterface / Add-TcPouMember call.
+# CallDeadlineSec: end of the modal-dialog scans, counted from the start of the cmdlet. SaveReserveSec: kept free
+# for the scan before Project.Save (5 s + 60 s retry + 5 s preparation), so CreateChild is not called when that
+# scan could no longer run. Project.Save has its own 60 s on top; mcp-server/tools.json timeoutMs =
+# 240 + 60 + 30 s margin (mcp-server/test/tools.test.js compares them).
+$script:TcPlcObjectCallDeadlineSec = 240
+$script:TcPlcObjectSaveReserveSec = 75
+
+function Get-TcPlcObjectDeadline {
+    <#
+    .SYNOPSIS
+        Now + $script:TcPlcObjectCallDeadlineSec: the -Deadline an Add-Tc* cmdlet passes on (#354).
+    #>
+    [CmdletBinding()]
+    param()
+    (Get-Date).AddSeconds($script:TcPlcObjectCallDeadlineSec)
+}
+
+function New-TcPlcObjectDialogResult {
+    <#
+    .SYNOPSIS
+        Failed result of an Add-Tc* cmdlet for New-TcPlcObject's @{ ModalDialog; DialogScan }: nothing was created.
+        IDE_MODAL_DIALOG for a dialog; MODAL_SCAN_INCOMPLETE with a hint that names -ModalScanTimeoutSec for a
+        scan that did not finish (#354).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Created,
+        [Parameter(Mandatory)][string]$Operation,
+        [Parameter(Mandatory)][string]$Command,
+        [Parameter(Mandatory)][int]$ModalScanTimeoutSec
+    )
+    $data = [PSCustomObject]@{ dialogScan = $Created.DialogScan }
+    if (Test-TcModalScanIncomplete $Created.ModalDialog) {
+        return New-TcModalScanIncompleteResult -Scan $Created.ModalDialog -Operation $Operation -Data $data -HintSuffix (Get-TcTreeItemScanHint -Command $Command -TimeoutSec $ModalScanTimeoutSec -Scan $Created.ModalDialog)
+    }
+    New-TcModalDialogResult -Dialog $Created.ModalDialog -Operation $Operation -Data $data
+}
+
 function New-TcPlcObject {
     <#
     .SYNOPSIS
@@ -24,9 +63,11 @@ function New-TcPlcObject {
                        folders do not count). Above -MaxNodes tree nodes only the target path is
                        checked (DuplicateCheckScope 'folder' instead of 'project').
                        -SkipProjectNameCheck: only the target path (DuplicateCheckScope 'parent').
-          -  dialog    a modal dialog in the IDE (Find-TcIdeModalDialog): returns
-                       @{ ModalDialog = <dialog> } without calling CreateChild; the caller returns
-                       New-TcModalDialogResult (IDE_MODAL_DIALOG), as Build-TcProject does.
+          -  dialog    a modal dialog in the IDE, or a scan that did not finish
+                       (Find-TcIdeModalDialogColdRetry: 5 s, then once more up to
+                       -ModalScanTimeoutSec, #354): returns @{ ModalDialog; DialogScan } without
+                       calling CreateChild; the caller returns New-TcPlcObjectDialogResult
+                       (IDE_MODAL_DIALOG / MODAL_SCAN_INCOMPLETE).
                        Invoke-TcComRetry only classifies a call after it returned, so a dialog
                        must be caught before the synchronous CreateChild.
           2. create    CreateChild (no deadline: it returns within 1 s on 4024 and 4026 when no
@@ -44,7 +85,8 @@ function New-TcPlcObject {
         From step 3 on the object has been created and stays in the tree: the messages say so
         and name the way out (Write-TcPouCode -PouPath <path> to correct it, or delete it in XAE).
         Returns @{ Item; Path; ItemType; Declaration; Language; DuplicateCheckScope;
-        DuplicateCheckSkippedNodes; DuplicateCheckNote } or @{ ModalDialog }.
+        DuplicateCheckSkippedNodes; DuplicateCheckNote; DialogScan } or @{ ModalDialog; DialogScan }
+        (DialogScan = $script:TcLastModalScanInfo of the dialog step).
     .PARAMETER SysManager
         ITcSysManager object (from Get-TcSysManager).
     .PARAMETER ParentPath
@@ -76,6 +118,12 @@ function New-TcPlcObject {
         created, so the caller records no BUILD_REQUIRED (task 1.8). When that error is XAE's
         "... affects a device you are currently logged into" the exception is rethrown as
         "PLC_LOGGED_IN: ..." (ConvertTo-TcAdsErrorCode -> PLC_LOGGED_IN).
+    .PARAMETER ModalScanTimeoutSec
+        Upper bound of the second dialog scan before CreateChild (#354).
+    .PARAMETER Deadline
+        End of the whole Add-Tc* call (Get-TcPlcObjectDeadline; default: counted from here). The dialog
+        scan ends $script:TcPlcObjectSaveReserveSec before it; later than that nothing is created
+        (ModalDialog = incomplete record, reason 'no-budget').
     #>
     [CmdletBinding()]
     param(
@@ -115,9 +163,19 @@ function New-TcPlcObject {
         [int]$MaxNodes = 3000,
 
         [Parameter()]
-        [hashtable]$Progress
+        [hashtable]$Progress,
+
+        [Parameter()]
+        [ValidateRange(1, 60)]
+        [int]$ModalScanTimeoutSec = 60,
+
+        [Parameter()]
+        [AllowNull()]
+        [Nullable[DateTime]]$Deadline = $null
     )
 
+    if ($null -eq $Deadline) { $Deadline = Get-TcPlcObjectDeadline }
+    $createDeadline = $Deadline.AddSeconds(-$script:TcPlcObjectSaveReserveSec)
     $sm = $SysManager
     $ideErrorPattern = 'IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT'
     $path = "$ParentPath^$Name"
@@ -141,8 +199,13 @@ function New-TcPlcObject {
     $parent = Invoke-TcComRetry -OperationName "LookupTreeItem $ParentPath" -ScriptBlock { Write-Output -NoEnumerate $sm.LookupTreeItem($ParentPath) }
 
     # dialog check right before the synchronous CreateChild (it cannot be interrupted)
-    $dialog = Find-TcIdeModalDialog
-    if ($null -ne $dialog) { return @{ ModalDialog = $dialog } }
+    $dialog = Find-TcIdeModalDialogColdRetry -RetryTimeoutSec $ModalScanTimeoutSec -Deadline $createDeadline
+    $dialogScan = $script:TcLastModalScanInfo
+    if ($null -eq $dialog -and (Get-Date) -ge $createDeadline) {
+        # no time left for the scan before Project.Save: the object would stay in XAE memory, not in the .plcproj
+        $dialog = New-TcModalScanIncomplete -Reason 'no-budget' -Message "the scan finished, but less than $($script:TcPlcObjectSaveReserveSec) s of this call are left, not enough to check for dialogs again and save the project file after CreateChild"
+    }
+    if ($null -ne $dialog) { return @{ ModalDialog = $dialog; DialogScan = $dialogScan } }
 
     # 2. create
     $vi = $VInfo
@@ -213,6 +276,7 @@ function New-TcPlcObject {
     return @{
         Item = $item; Path = $path; ItemType = $itemType; Declaration = $decl; Language = $kind.Language
         DuplicateCheckScope = $conflict.Scope; DuplicateCheckSkippedNodes = $conflict.Skipped; DuplicateCheckNote = $conflict.Note
+        DialogScan = $dialogScan
     }
 }
 
