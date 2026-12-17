@@ -92,6 +92,7 @@ namespace TcAutomation
         public bool ErrorsExpected = false; // the caller knows there are Error rows (a failed check / build): none is never the answer
         public int ZeroHoldMs = 0;         // a list without rows must stay so for so long before it is believed (0 = two readings); $script:TcErrorListZeroHoldMs
         public int ErrorsObserveMs = 0;    // re #345 round 5: after the first result the Error rows are watched this long more; every Error row seen in that time must be in the result; $script:TcErrorListErrorsObserveMs
+        public int AllCatchUpMs = 0;       // re #345 round 6: an all-on Count equal to the Error rows and below the sum of the three views is counted again every 500 ms for this long (both rounds together) until it equals the sum; $script:TcErrorListAllCatchUpMs
         public int MaxRowsPerSeverity = 0; // > 0: at most this many rows are fetched per severity (the first ones); the COUNT stays the full one, *Truncated says rows were left (re #345: 500)
     }
 
@@ -152,6 +153,8 @@ namespace TcAutomation
         public double ErrorsObservedMs; // re #345 round 5: from the first result of the Error rows to the one taken (ErrorsObserveMs)
         public int ErrorsSeen;       // Error rows seen in that time (the result has all of them)
         public int ErrorsCameAndWent;// results of the Error rows not taken because an Error row seen before was missing from them
+        public List<ErrorListComLackingRow> ErrorsLacking = new List<ErrorListComLackingRow>();   // round 6: at most 5 rows the last result lacked
+        public int ErrorsUnconfirmed;// round 6: keys in a whole reading since the first result that were never in two readings in a row the same (not counted as seen)
         public bool ErrorsTruncated;   // the error rows were capped (MaxRowsPerSeverity): ErrorCount is the full count, Errors holds the first rows
         public bool WarningsTruncated; // same for warnings
         public bool MessagesTruncated; // same for messages
@@ -294,10 +297,23 @@ namespace TcAutomation
     // re #345 round 5: what the reads of the Error rows have seen since their first result (ErrorsObserveMs). Kept over the second round of a read.
     sealed class ErrorsWatch
     {
-        public readonly HashSet<string> Seen = new HashSet<string>();
+        public readonly HashSet<string> Seen = new HashSet<string>();   // keys of two readings in a row that were the same (round 6 review)
+        public readonly Dictionary<string, int> Readings = new Dictionary<string, int>();   // whole readings since the first result with the key
+        public readonly Dictionary<string, ErrorListComRow> Rows = new Dictionary<string, ErrorListComRow>();
+        public List<string> LastLacking = new List<string>();   // the seen keys the last result lacked
         public double FirstAt = -1;
         public int CameAndWent;      // how often a result lacked a row seen before, after one that had them all
         public bool Lacking;
+    }
+
+    // re #345 round 6: a row seen in the watch time that the last result lacked (data.comRead.listRefilled.errorsLacking)
+    public sealed class ErrorListComLackingRow
+    {
+        public string Description;
+        public string FileName;
+        public int Line;
+        public string Project;
+        public int Readings;         // whole readings since the first result that had it
     }
 
     public static class ErrorListComCore
@@ -318,6 +334,7 @@ namespace TcAutomation
             public bool Over { get { return sw.ElapsedMilliseconds > limit - reserve; } }
             // rows that are fetched get time of their own, up to the hard cap (the fixed work stays on MaxMs)
             public void Extend(long ms) { limit = Math.Min(cap, limit + Math.Max(0L, ms)); }
+            public double LeftToLimit { get { return Math.Max(0.0, (double)(limit - reserve - sw.ElapsedMilliseconds)); } }
             public double LeftToCap { get { return Math.Max(0.0, (double)(cap - reserve - sw.ElapsedMilliseconds)); } }
             public int Limit { get { return (int)Math.Min((long)int.MaxValue, limit); } }
         }
@@ -485,8 +502,13 @@ namespace TcAutomation
                         }
                         else
                         {
-                            if (watch != null && watch.FirstAt >= 0) Remember(watch, into);
-                            if (last != null && lastCount == count && SameRows(into, last) && Watched(watch, into, o, s)) return null;   // the Count too: with a row cap the rows are only the first ones
+                            // the Count too: with a row cap the rows are only the first ones
+                            bool stable = last != null && lastCount == count && SameRows(into, last);
+                            // re #345 round 6 (measured 2026-12-17, 0.3 Hz log, step 4): 16 / 17 keys seen with 14 rows on the list, the extra 2..3 never
+                            // again in about 600 readings (58 s): a row read while the list was refilled (its fields come from two rows, 4 COM calls per
+                            // row) or a warning row for a moment. A key counts as seen only from two readings in a row that were the same.
+                            if (watch != null && watch.FirstAt >= 0) { Note(watch, into); if (stable) Remember(watch, into); }
+                            if (stable && Watched(watch, into, o, s)) return null;
                             last = new List<ErrorListComRow>(into);
                             lastCount = count;
                             // a short list is read in a few ms: not twice in the same moment
@@ -551,12 +573,14 @@ namespace TcAutomation
         {
             if (watch == null || o.ErrorsObserveMs <= 0) return true;
             double now = s.Clock.Elapsed.TotalMilliseconds;
-            if (watch.FirstAt < 0) watch.FirstAt = now;
+            if (watch.FirstAt < 0) { watch.FirstAt = now; Note(watch, rows); }
             Remember(watch, rows);
             var have = new HashSet<string>();
             foreach (var r in rows) have.Add(Key(r));
-            bool lacking = false;
-            foreach (var k in watch.Seen) if (!have.Contains(k)) { lacking = true; break; }
+            var missing = new List<string>();
+            foreach (var k in watch.Seen) if (!have.Contains(k)) missing.Add(k);
+            watch.LastLacking = missing;
+            bool lacking = missing.Count > 0;
             if (lacking && !watch.Lacking) watch.CameAndWent++;
             watch.Lacking = lacking;
             return !lacking && now - watch.FirstAt >= o.ErrorsObserveMs;
@@ -565,6 +589,22 @@ namespace TcAutomation
         static void Remember(ErrorsWatch watch, List<ErrorListComRow> rows)
         {
             foreach (var r in rows) if (!IsBlank(r)) watch.Seen.Add(Key(r));
+        }
+
+        // every whole reading since the first result: how often each key was there (diagnostics only, it decides nothing)
+        static void Note(ErrorsWatch watch, List<ErrorListComRow> rows)
+        {
+            var once = new HashSet<string>();
+            foreach (var r in rows)
+            {
+                if (IsBlank(r)) continue;
+                string k = Key(r);
+                if (!once.Add(k)) continue;
+                int n;
+                watch.Readings.TryGetValue(k, out n);
+                watch.Readings[k] = n + 1;
+                if (!watch.Rows.ContainsKey(k)) watch.Rows[k] = r;
+            }
         }
 
         static string Key(ErrorListComRow r) { return r.Description + "\u0001" + r.FileName + "\u0001" + r.Line + "\u0001" + r.Project; }
@@ -628,6 +668,23 @@ namespace TcAutomation
         }
 
         // The all-on count after the isolated reads. Lower than 'before': polled a few times more (it may still be the view before), then count-unstable.
+        // re #345 round 6 (FUT, measured 2026-12-17): all-on 7, 7, 7 under 7 error + 100 warning rows read whole; round 5 measured the all-on Count standing
+        // on 7 for up to 17.5 s before it went to the whole list. The all-on Count is counted again (every 500 ms, while the budget lasts) until it equals
+        // the sum: nothing is taken on the sum alone, the caller's check below decides as before.
+        static int AllCountCatchUp(TimedSource s, int target, int current, ErrorListComOptions o, Budget b, ref double left)
+        {
+            const int pollMs = 500;
+            int c = current;
+            while (c != target && left >= pollMs && b.LeftToLimit > pollMs + 4.0 * o.SettleMs)
+            {
+                double from = s.Clock.Elapsed.TotalMilliseconds;
+                s.Sleep(pollMs);
+                c = StableCount(s, o.SettleMs, b);
+                left -= s.Clock.Elapsed.TotalMilliseconds - from;
+            }
+            return c;
+        }
+
         static int AllCountAgain(TimedSource s, int before, ErrorListComOptions o, Budget b)
         {
             int c = SettledCount(s, o, b, before > 0);
@@ -832,6 +889,7 @@ namespace TcAutomation
                 double errorsUntil = Math.Min(o.ErrorsMaxMs > 0 ? o.ErrorsMaxMs : double.MaxValue, s.Clock.Elapsed.TotalMilliseconds + budget.LeftToCap * 5 / 6);
                 double othersUntil = s.Clock.Elapsed.TotalMilliseconds + budget.LeftToCap * 0.9;   // the rest: the sum check
                 var errorsWatch = o.ErrorsObserveMs > 0 ? new ErrorsWatch() : null;   // over both rounds
+                double catchUpLeft = o.AllCatchUpMs;   // over both rounds
                 for (int pass = 0; pass < 2; pass++)
                 {
                     res.Errors.Clear(); res.Warnings.Clear(); res.Messages.Clear();
@@ -846,6 +904,19 @@ namespace TcAutomation
                     {
                         res.ErrorsSeen = errorsWatch.Seen.Count;
                         res.ErrorsCameAndWent = errorsWatch.CameAndWent;
+                        res.ErrorsLacking.Clear();
+                        foreach (var k in errorsWatch.LastLacking)
+                        {
+                            if (res.ErrorsLacking.Count >= 5) break;
+                            ErrorListComRow row;
+                            if (!errorsWatch.Rows.TryGetValue(k, out row)) continue;
+                            int n;
+                            errorsWatch.Readings.TryGetValue(k, out n);
+                            res.ErrorsLacking.Add(new ErrorListComLackingRow { Description = row.Description, FileName = row.FileName, Line = row.Line, Project = row.Project, Readings = n });
+                        }
+                        int unconfirmed = 0;
+                        foreach (var k in errorsWatch.Readings.Keys) if (!errorsWatch.Seen.Contains(k)) unconfirmed++;
+                        res.ErrorsUnconfirmed = unconfirmed;
                         res.ErrorsObservedMs = errorsWatch.FirstAt < 0 ? 0 : s.Clock.Elapsed.TotalMilliseconds - errorsWatch.FirstAt;
                     }
                     res.ErrorsTruncated = o.MaxRowsPerSeverity > 0 && res.ErrorCount > o.MaxRowsPerSeverity;
@@ -855,7 +926,9 @@ namespace TcAutomation
                     res.WarningsChanged = false; res.OthersUnfinished = false;
                     bool messagesChanged = false;
                     res.Stage = "warnings"; s.BeginStage(res.Stage);
-                    bool more = res.AllCount > res.ErrorCount;   // rows are left for the two other views: their Count of 0 must last
+                    // rows are left for the two other views: their Count of 0 must last. re #345 round 6 (Polar2, 1-1: all-on 7 under 152 error rows, the
+                    // messages counted 4 and then 0, sum 252 against 256): an all-on Count BELOW the rows read is old, it proves nothing is left: hold the 0 too
+                    bool more = res.AllCount != res.ErrorCount;
                     if (!o.FetchWarnings) { res.WarningCount = CountView(s, true, false, res.ErrorCount, o, budget, more); res.WarningsComplete = res.WarningCount >= 0; if (!res.WarningsComplete) res.OthersUnfinished = true; }
                     else
                     {
@@ -866,7 +939,7 @@ namespace TcAutomation
                         if (why != null) { res.OthersUnfinished = true; s.EndStage(false); }
                     }
                     res.Stage = "messages"; s.BeginStage(res.Stage);
-                    more = res.AllCount > res.ErrorCount + res.WarningCount;
+                    more = res.AllCount != res.ErrorCount + res.WarningCount;
                     if (!o.FetchMessages) { res.MessageCount = CountView(s, false, true, res.WarningCount, o, budget, more); res.MessagesComplete = res.MessageCount >= 0; if (!res.MessagesComplete) res.OthersUnfinished = true; }
                     else
                     {
@@ -893,6 +966,7 @@ namespace TcAutomation
                     res.Stage = "recount"; s.BeginStage(res.Stage);
                     SetFlags(s, true, true, true);
                     int all = AllCountAgain(s, res.AllCount, o, budget);
+                    if (sumDecides && catchUpLeft > 0 && all == res.ErrorCount && all < sum) all = AllCountCatchUp(s, sum, all, o, budget, ref catchUpLeft);
                     // as many Error rows as the all-on view had before: that can be the all-on list itself (the filter was late), not taken by the sum
                     // re #345 round 5 (item 4, measured 2026-12-17: all-on count 7 twice, then 107 = 7 errors + 100 warnings): unless the Error rows share no row
                     // with the warnings and messages that were read whole (ErrorsAreOwnRows): then they are not the all-on list

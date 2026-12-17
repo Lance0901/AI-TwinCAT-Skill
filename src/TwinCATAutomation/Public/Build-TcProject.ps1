@@ -408,8 +408,13 @@
         if ($null -ne $plcList) {
             $missingNodes = @(Find-TcPlcNodesWithoutCoverage -Entries @($coverage.projects) -PlcList $plcList -SolutionPath ([string]$script:TcSolutionPath))
             foreach ($n in $missingNodes) {
+                # round 6 step 7-3: a node whose name could not be read is still named (its .plcproj, else its tree path): never ''
+                $label = [string]$n.name
+                if ([string]::IsNullOrWhiteSpace($label)) { $label = [string]$n.projectFile }
+                if ([string]::IsNullOrWhiteSpace($label)) { $label = [string]$n.nodePath }
+                if ([string]::IsNullOrWhiteSpace($label)) { $label = '(a PLC tree item without a name)' }
                 $coverage.projects = @($coverage.projects) + @([PSCustomObject]@{
-                    name = [string]$n.name; uniqueName = [string]$n.projectFile; configuration = $null; platform = $null
+                    name = $label; uniqueName = [string]$n.projectFile; configuration = $null; platform = $null
                     shouldBuild = $null; status = 'missing'; disabled = $false
                 })
             }

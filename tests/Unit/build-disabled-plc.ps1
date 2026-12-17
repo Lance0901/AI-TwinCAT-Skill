@@ -58,6 +58,14 @@ $smList | Add-Member -MemberType ScriptMethod -Name LookupTreeItem -Value { para
 $list = @(& $mod { param($s) Get-TcPlcProjectList -SysManager $s } $smList)
 Check 'Get-TcPlcProjectList projectFile: absolute PlcProjectDef/ProjectPath, XML-decoded' ($list[0].projectFile -eq 'C:\Sol\Main\Legacy.plcproj' -and $list[1].projectFile -eq 'C:\Sol\R&D\Main.plcproj' -and $list[1].disabled -eq $true) (J $list)
 Check 'Get-TcPlcProjectList projectFile: relative path or no PlcProjectDef -> null' ($null -eq $list[2].projectFile -and $null -eq $list[3].projectFile -and $list[3].adsPort -eq 853) (J $list)
+# round 6 step 7-3 (re #345): the tree item answered Name = '' once; the PLC must still be named (the last part of its PathName)
+$nn = New-PlcNode 'ScienTech_Polar2' 0 '<TreeItem><PlcProjectDef><ProjectPath>C:\Sol\P\P.plcproj</ProjectPath></PlcProjectDef></TreeItem>'; $nn.Name = ''
+$tipc2 = [PSCustomObject]@{ ChildCount = 1; Nodes = @($nn) }
+$tipc2 | Add-Member -MemberType ScriptMethod -Name Child -Value { param($i) $this.Nodes[$i - 1] }
+$sm2 = [PSCustomObject]@{ Tipc = $tipc2 }
+$sm2 | Add-Member -MemberType ScriptMethod -Name LookupTreeItem -Value { param($p) $this.Tipc }
+$l2 = @(& $mod { param($s) Get-TcPlcProjectList -SysManager $s } $sm2)
+Check 'N1 Get-TcPlcProjectList: an empty Name -> the name from the PathName (TIPC^ScienTech_Polar2), projectPath built from it' ($l2[0].name -eq 'ScienTech_Polar2' -and $l2[0].projectPath -eq 'TIPC^ScienTech_Polar2^ScienTech_Polar2 Project') (J $l2)
 
 & $mod {
     param($s)
@@ -348,6 +356,13 @@ Reset-State
 Set-Scenario @((PU 'Line2' $true 'A\Line2.plcproj')) @((@{ name = 'Line1'; disabled = $false; file = (Join-Path $slnDir2 'A\Line2.plcproj') }), (@{ name = 'Line2'; disabled = $false; file = (Join-Path $slnDir2 'B\Line2.plcproj') }))
 $r = Build-TcProject -WarningAction SilentlyContinue
 Check 'R6a Build-TcProject: completeBuild false, missingProjects Line2' ($r.data.completeBuild -eq $false -and (@($r.data.missingProjects) -join ',') -eq 'Line2') "$(Status $r)"
+
+# round 6 step 7-3: a missing PLC whose name could not be read is still listed, under its .plcproj (or tree path), never as ''
+Reset-State
+Set-Scenario @() @((@{ name = ''; disabled = $false; file = (Join-Path $slnDir2 'ScienTech_Polar2\ScienTech_Polar2.plcproj') }), (T 'RobustSolutionFramework' $false), (@{ name = ''; disabled = $false; file = $null }))
+$r = Build-TcProject -WarningAction SilentlyContinue
+$mp = @($r.data.missingProjects)
+Check 'N2 missing PLCs without a name: 3 listed, none empty; the first by its .plcproj path, the one without a path by its tree path' ($mp.Count -eq 3 -and @($mp | Where-Object { [string]::IsNullOrWhiteSpace([string]$_) }).Count -eq 0 -and $mp[0] -like '*ScienTech_Polar2.plcproj' -and $mp[2] -eq 'TIPC^' -and $r.data.completeBuild -eq $false -and $r.data.warning -notmatch 'project\(s\) ,') "$(J $mp) $($r.data.warning)"
 
 # --- round 5 item 3 (re #345): data.buildAutoShow is there on every build that got past the options, also when nothing was changed. 5 of 5 builds of
 # round 5 had no such field, so it could not be told whether the options were off already or could not be read.

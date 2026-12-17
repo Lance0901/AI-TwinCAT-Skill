@@ -808,6 +808,7 @@ function Read-TcErrorListCom {
     $opts.ErrorsExpected = [bool]$script:TcErrorListErrorsExpected
     $opts.ZeroHoldMs = [int]$script:TcErrorListZeroHoldMs
     $opts.ErrorsObserveMs = [int]$script:TcErrorListErrorsObserveMs
+    $opts.AllCatchUpMs = [int]$script:TcErrorListAllCatchUpMs
     $ctx = @{ orig = $null; last = $null; created = $false; hiddenOk = $true; attempts = 0 }
     $callWatch = [System.Diagnostics.Stopwatch]::StartNew()
     $prevDeadline = $script:TcComCallDeadline
@@ -864,7 +865,7 @@ function Read-TcErrorListCom {
             errorsTruncated = $false; warningsTruncated = $false; messagesTruncated = $false
             errorsConfirmed = $false; warningsChanged = $false; othersUnfinished = $false
             blankErrors = 0; blankWarnings = 0; blankMessages = 0; blankSeen = 0; blankWaitMs = 0; indexErrors = 0; falseZeros = 0; zeroHeldMs = 0
-            errorsObservedMs = 0; errorsSeen = 0; errorsCameAndWent = 0
+            errorsObservedMs = 0; errorsSeen = 0; errorsCameAndWent = 0; errorsLacking = @(); errorsUnconfirmed = 0
             created = [bool]$ctx.created; hiddenRestored = [bool]$ctx.hiddenOk
             errors = @(); warnings = @(); messages = @()
         }
@@ -896,6 +897,9 @@ function Read-TcErrorListCom {
         errorsObservedMs = [Math]::Round([double]$r.ErrorsObservedMs, 0)
         errorsSeen       = [int]$r.ErrorsSeen
         errorsCameAndWent = [int]$r.ErrorsCameAndWent
+        # re #345 round 6: the rows the last result lacked (at most 5) and the keys never seen in two readings in a row
+        errorsLacking    = @($r.ErrorsLacking | ForEach-Object { [PSCustomObject]@{ description = [string]$_.Description; file = [string]$_.FileName; line = [int]$_.Line; project = [string]$_.Project; readings = [int]$_.Readings } })
+        errorsUnconfirmed = [int]$r.ErrorsUnconfirmed
         flagsRestored = [bool]$r.FlagsRestored
         flagsChanged  = [bool]$r.FlagsChanged
         flagsBefore   = @($r.FlagsBefore)
@@ -1046,7 +1050,8 @@ function Get-TcErrorListViaCom {
         }
         # the same cause, seen in other ways: the list was shorter than its Count, or stood at 0 for a moment
         $listRefilled = [PSCustomObject]@{ indexErrors = [int](& $getProp $com 'indexErrors' 0); falseZeros = [int](& $getProp $com 'falseZeros' 0); zeroHeldMs = (& $getProp $com 'zeroHeldMs' 0)
-            errorsObservedMs = (& $getProp $com 'errorsObservedMs' 0); errorsSeen = [int](& $getProp $com 'errorsSeen' 0); errorsCameAndWent = [int](& $getProp $com 'errorsCameAndWent' 0) }
+            errorsObservedMs = (& $getProp $com 'errorsObservedMs' 0); errorsSeen = [int](& $getProp $com 'errorsSeen' 0); errorsCameAndWent = [int](& $getProp $com 'errorsCameAndWent' 0)
+            errorsLacking = @(& $getProp $com 'errorsLacking' @()); errorsUnconfirmed = [int](& $getProp $com 'errorsUnconfirmed' 0) }
         $rowsWithText = @{ Error = @(& $textOf $com.errors); Warning = @(& $textOf $com.warnings); Message = @(& $textOf $com.messages) }
         $readWhole = ([bool]$com.ok -and $blankRows.errors -eq 0)
         $comTiming = [PSCustomObject]@{
@@ -1223,6 +1228,10 @@ $script:TcErrorListZeroHoldMs = 2000         # no Error row: the list must stay 
 # for up to 7.0 s at a time (and the all-on Count stood still for up to 17.5 s before it changed again). After the first result the Error rows are watched this long
 # more and the result must have every Error row seen in that time (2 x 7.0 s, rounded up). Part of TcErrorListErrorsMaxMs, not on top of it.
 $script:TcErrorListErrorsObserveMs = 15000
+# re #345 round 6 (FUT, 2026-12-17: all-on 7, 7, 7 under 7 error + 100 warning rows read whole): an all-on Count equal to the Error rows and below the sum
+# of the three views is counted again every 500 ms this long (both rounds together, only while the budget lasts) until it equals the sum. Round 5 measured
+# the all-on Count standing for up to 17.5 s. Nothing is taken on the sum alone: the all-on Count has to reach it.
+$script:TcErrorListAllCatchUpMs = 20000
 $script:TcErrorListRowCap = 500              # rows read per severity after a build (data.rowCap)
 $script:TcBuildErrorListReadTimeoutSec = 75  # limit of the whole read (Build-TcProject, Test-TcPlcProject): the Error rows (TcErrorListErrorsMaxMs) and what warnings, messages and the sum check need after it
 

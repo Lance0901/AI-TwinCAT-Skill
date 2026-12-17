@@ -70,6 +70,12 @@ function Get-TcPlcProjectList {
                 if (-not [string]::IsNullOrWhiteSpace($pf) -and [IO.Path]::IsPathRooted($pf)) { $projectFile = $pf }
             }
         }
+        # round 6 step 7-3 (re #345, measured 2026-12-17, an IDE that had just opened the solution): Name answered '' once while
+        # PathName / ProduceXml of the same item were read. The node's name is the last part of its PathName (TIPC^<Plc>).
+        if ([string]::IsNullOrWhiteSpace($info.Name) -and -not [string]::IsNullOrWhiteSpace($info.Path)) {
+            $tail = ([string]$info.Path).Split('^')[-1]
+            if (-not [string]::IsNullOrWhiteSpace($tail)) { $info.Name = $tail }
+        }
         $list += [PSCustomObject]@{
             name        = $info.Name
             nodePath    = $info.Path

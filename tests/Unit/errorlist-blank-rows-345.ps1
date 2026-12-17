@@ -435,9 +435,10 @@ try {
         try { Get-TcErrorListSummary -Source UIA } finally { Set-Item function:script:Get-TcBuildErrors $real }
     }
     Check 'V8 Get-TcErrorListSummary with an empty Error row from another source: errorListError set, the row is not in errorItems' ($sum.errorListError -eq 'ERRORLIST_UNVERIFIED' -and @($sum.errorItems).Count -eq 1) (J $sum)
-    $v = & $mod { @($script:TcErrorListErrorsMaxMs, $script:TcErrorListRetryMs, $script:TcErrorListZeroHoldMs, $script:TcBuildErrorListReadTimeoutSec, $script:TcErrorListErrorsObserveMs) }
+    $v = & $mod { @($script:TcErrorListErrorsMaxMs, $script:TcErrorListRetryMs, $script:TcErrorListZeroHoldMs, $script:TcBuildErrorListReadTimeoutSec, $script:TcErrorListErrorsObserveMs, $script:TcErrorListAllCatchUpMs) }
     Check 'V9 the limit of the Error rows is 60 s, the whole read has more than that, a list without rows is watched for longer than 0.7 s' ($v[0] -eq 60000 -and $v[3] * 1000 * 5 / 6 -ge 60000 -and $v[2] -gt 700) (J $v)
     Check 'V9b round 5: the Error rows are watched 15 s after their first result (longer than the 7.0 s a load row was missing), inside the 60 s' ($v[4] -eq 15000 -and $v[4] -gt 2 * 7000 -and $v[4] -lt $v[0]) (J $v)
+    Check 'V9c round 6: a stale all-on Count is counted again for 20 s (longer than the 17.5 s it was measured standing)' ($v[5] -eq 20000 -and $v[5] -gt 17500) (J $v)
 
     # the caller knows there are errors, the list showed none: never 0 errors
     Set-Com @(); $global:Ub.Com.ok = $false; $global:Ub.Com.reason = 'expected-errors-none-read'; $global:Ub.Com.errorsComplete = $false; $global:Ub.Com.errorCount = -1
