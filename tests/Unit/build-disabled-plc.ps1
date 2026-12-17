@@ -210,7 +210,8 @@ Check 'M1 B: -ExpectedProject Legacy -> PROJECT_SKIPPED_BY_CONFIGURATION (not EX
 # an entry matching two tree items (case-only duplicates)
 Set-Scenario @((P 'plc' $true), (P 'demo' $false)) @((T 'plc' $false), (T 'demo' $true), (T 'DEMO' $false))
 $r = Build-TcProject -WarningAction SilentlyContinue
-Check 'M1: an entry matching two tree items -> fail closed' ((Status $r) -eq 'plc=built/False,demo=skipped/False' -and $r.data.disabledCheckError -match "entry 'Demo\\demo\\demo.plcproj' matches 2") "$(Status $r) $($r.data.disabledCheckError)"
+# round 6 review: the one entry covers one node only, the enabled DEMO is missing (it was taken as covered before)
+Check 'M1: an entry matching two tree items -> fail closed' ((Status $r) -eq 'plc=built/False,demo=skipped/False,DEMO=missing/False' -and $r.data.completeBuild -eq $false -and $r.data.disabledCheckError -match "entry 'Demo\\demo\\demo.plcproj' matches 2") "$(Status $r) $($r.data.disabledCheckError)"
 # no disabled node at all: no one-to-one check, no disabledCheckError (an enabled node with another file name is fine)
 Set-Scenario @((P 'plc' $true), (P 'Legacy' $true)) @((T 'plc' $false), (T 'Main' $false))
 $r = Build-TcProject -WarningAction SilentlyContinue
@@ -257,7 +258,8 @@ Check 'path: a node without ProjectPath -> name match (disabledMatchBy name)' ((
 Set-Scenario @((PU 'plc' $true 'plc\plc.plcproj'), (PU 'demo' $false 'demo\demo.plcproj')) `
              @((TF 'plc' $false (Join-Path $slnDir 'elsewhere\plc.plcproj')), (TF 'demo' $true (Join-Path $slnDir 'demo\demo.plcproj')))
 $r = Build-TcProject -WarningAction SilentlyContinue
-Check 'path: a node path without entry -> name match' ($r.data.disabledMatchBy -eq 'name' -and (Status $r) -eq 'plc=built/False,demo=disabled/True') "$(Status $r) by=$($r.data.disabledMatchBy)"
+# round 6 review: for coverage the node with a path is missing (an entry of another path does not stand in), disabled marking still by name
+Check 'path: a node path without entry -> name match' ($r.data.disabledMatchBy -eq 'name' -and (Status $r) -eq 'plc=built/False,demo=disabled/True,plc=missing/False' -and $r.data.completeBuild -eq $false) "$(Status $r) by=$($r.data.disabledMatchBy)"
 # two nodes on the same path -> not one to one -> name match
 Set-Scenario @((PU 'plc' $true 'plc\plc.plcproj'), (PU 'demo' $false 'demo\demo.plcproj')) `
              @((TF 'plc' $false (Join-Path $slnDir 'demo\demo.plcproj')), (TF 'demo' $true (Join-Path $slnDir 'demo\demo.plcproj')))
@@ -320,6 +322,32 @@ Reset-State
 Set-Scenario @((P 'plc' $true)) @((T 'plc' $false), (T 'late' $false))
 $r = Build-TcProject -ExpectedProject 'late' -WarningAction SilentlyContinue
 Check 'R5: -ExpectedProject of a missing PLC -> BUILD_COVERAGE_UNKNOWN after the build' ((-not $r.success) -and $r.error.code -eq 'BUILD_COVERAGE_UNKNOWN') (J $r.error)
+
+# --- round 6 review item 1 (re #345): the node/entry match must not let one entry stand in for two nodes.
+# E = SolutionContexts entry (name, uniqueName relative to the .sln), N = PLC tree node (name, disabled, projectFile).
+function E([string]$Name, [string]$Unique) { [PSCustomObject]@{ name = $Name; uniqueName = $Unique } }
+function N([string]$Name, [bool]$Disabled, [string]$File) { [PSCustomObject]@{ name = $Name; disabled = $Disabled; projectFile = $(if ($File) { Join-Path $slnDir2 $File } else { $null }) } }
+function Missing($Entries, $Nodes) { (@(& $mod { param($e, $n, $s) Find-TcPlcNodesWithoutCoverage -Entries $e -PlcList $n -SolutionPath $s } @($Entries) @($Nodes) $sln | ForEach-Object { $_.name })) -join ',' }
+# a: Line2 knows its path B\Line2.plcproj, no entry has it; the only entry is Line1's, whose file is also named Line2.plcproj
+$m = Missing @((E 'Line2' 'A\Line2.plcproj')) @((N 'Line1' $false 'A\Line2.plcproj'), (N 'Line2' $false 'B\Line2.plcproj'))
+Check 'R6a a node with a path takes only the entry of that path (no name fallback onto an entry of another path) -> Line2 missing' ($m -eq 'Line2') "missing='$m'"
+# b: one entry, two nodes without path whose names both match it
+$m = Missing @((E 'plc' 'plc\plc.plcproj')) @((N 'plc' $false $null), (N 'PLC' $false $null))
+Check 'R6b one entry matched by name covers one node only -> the second is missing' ($m -eq 'PLC') "missing='$m'"
+# c: the disabled SimPLC has the entry (file Sim, no name match), the enabled Machine has none; neither node knows its path
+$m = Missing @((E 'Sim' 'Sim\Sim.plcproj')) @((N 'Machine' $false $null), (N 'SimPLC' $true $null))
+Check 'R6c a disabled node claims a leftover entry before an enabled one -> Machine missing' ($m -eq 'Machine') "missing='$m'"
+# d: the name match finds an entry that a path match used already (the name node listed first)
+$m = Missing @((E 'Line1' 'Line1\Line1.plcproj')) @((N 'Line1' $false $null), (N 'Main' $false 'Line1\Line1.plcproj'))
+Check 'R6d the name match skips an entry a path match took -> Line1 missing' ($m -eq 'Line1') "missing='$m'"
+# still covered: path case / ..\ differences, a disabled node with a path, a name node and a leftover node
+$m = Missing @((E 'plc' 'PLC\PLC.PLCPROJ'), (E 'demo' 'demo\demo.plcproj'), (E 'x' 'x\Other.plcproj')) @((N 'plc' $false 'plc\..\plc\plc.plcproj'), (N 'demo' $true 'demo\demo.plcproj'), (N 'Legacy' $false $null))
+Check 'R6e path case and ..\ still match; a leftover entry still covers a node without path -> none missing' ($m -eq '') "missing='$m'"
+# through Build-TcProject: case a gives completeBuild false and names Line2
+Reset-State
+Set-Scenario @((PU 'Line2' $true 'A\Line2.plcproj')) @((@{ name = 'Line1'; disabled = $false; file = (Join-Path $slnDir2 'A\Line2.plcproj') }), (@{ name = 'Line2'; disabled = $false; file = (Join-Path $slnDir2 'B\Line2.plcproj') }))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'R6a Build-TcProject: completeBuild false, missingProjects Line2' ($r.data.completeBuild -eq $false -and (@($r.data.missingProjects) -join ',') -eq 'Line2') "$(Status $r)"
 
 # --- round 5 item 3 (re #345): data.buildAutoShow is there on every build that got past the options, also when nothing was changed. 5 of 5 builds of
 # round 5 had no such field, so it could not be told whether the options were off already or could not be read.

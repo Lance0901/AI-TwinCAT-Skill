@@ -543,7 +543,10 @@ namespace TcAutomation
         // readings in a row that are the same, or a Count that stands still for any time measured, can be the moment without that row.
         // So a result of the Error rows (two readings the same, or 0 held) is taken only when ErrorsObserveMs have passed since the FIRST result and every
         // Error row seen in a whole reading since then is in it: a row that came and went is a row, the result without it is not taken. Rows seen
-        // before the first result do not count (the view may still show the list of the view before, the buttons lag).
+        // before the first result do not count (the view may still show the list of the view before, the buttons lag); the rows OF the first result do.
+        // Round 6 review, not changed: when the Error view still shows the all-on list at the first result, its warning rows count as seen and the read
+        // ends in list-changing (fail closed). Telling them from an Error row that came and went needs ErrorLevel (2 on 4026) or the warning rows (read
+        // later), and an Error row can equal a warning row: either way an Error row could be dropped. tests/Unit/errorlist-flip-r5.ps1 Q6.
         static bool Watched(ErrorsWatch watch, List<ErrorListComRow> rows, ErrorListComOptions o, TimedSource s)
         {
             if (watch == null || o.ErrorsObserveMs <= 0) return true;

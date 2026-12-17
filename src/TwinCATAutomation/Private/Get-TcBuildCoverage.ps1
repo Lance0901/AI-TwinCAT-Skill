@@ -191,10 +191,16 @@ function Find-TcPlcNodesWithoutCoverage {
     .DESCRIPTION
         re #345 round 5 (measured 2026-12-17, 4026 VS2022, an IDE that had just opened the solution): SolutionContexts
         listed 2 of 3 PLC projects, or none, so "every entry built" did not mean "every PLC compiled".
-        A node is covered by the entry of its .plcproj path (projectFile, the same normalisation as
-        Resolve-TcPlcCoverageNodes), else by an entry of the same name. A node without projectFile and without a name
-        match is covered by an entry no other node claimed (a PLC whose .plcproj has another name, #104), as long as
-        such entries are left; a node WITH a projectFile that no entry has is missing. Disabled nodes never count.
+        Every entry covers at most one node, matched in three passes over all nodes (round 6 review, re #345):
+        1. a node with projectFile takes only the unclaimed entry of the same path (the same normalisation as
+           Resolve-TcPlcCoverageNodes; an entry whose path cannot be built - no uniqueName or no solution path - may
+           be taken by name instead). No entry of that path: the node is missing, an entry of the same name but
+           another path does not stand in.
+        2. a node without projectFile takes an unclaimed entry of the same name.
+        3. the entries nobody claimed cover the nodes left without projectFile (a PLC whose .plcproj has another
+           name, #104), the disabled nodes first, so that an entry is never lent to an enabled node while a disabled
+           node may own it.
+        Disabled nodes claim entries but are never reported missing.
     .OUTPUTS
         PSCustomObject[] of the uncovered enabled nodes (empty array when none).
     #>
@@ -218,22 +224,35 @@ function Find-TcPlcNodesWithoutCoverage {
         & $normPath $abs
     })
     $claimed = New-Object 'bool[]' $entries.Count
-    $open = @()
-    foreach ($n in @($PlcList)) {
-        if ($null -eq $n) { continue }
-        $np = & $normPath ([string]$n.projectFile)
-        $hit = -1
-        if ($null -ne $np) { for ($i = 0; $i -lt $entries.Count; $i++) { if ($entryPaths[$i] -eq $np) { $hit = $i; break } } }
-        if ($hit -lt 0) { for ($i = 0; $i -lt $entries.Count; $i++) { if ([string]$entries[$i].name -ieq [string]$n.name) { $hit = $i; break } } }
-        if ($hit -ge 0) { $claimed[$hit] = $true; continue }
-        if ($n.disabled -eq $true) { continue }
-        $open += ,[PSCustomObject]@{ Node = $n; HasPath = ($null -ne $np) }
+    $nodes = @(@($PlcList) | Where-Object { $null -ne $_ } | ForEach-Object {
+        [PSCustomObject]@{ Node = $_; Path = (& $normPath ([string]$_.projectFile)); Covered = $false }
+    })
+    $take = {
+        param($o, [scriptblock]$Match)
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            if (-not $claimed[$i] -and (& $Match $i)) { $claimed[$i] = $true; $o.Covered = $true; return }
+        }
     }
+    # 1. path: a node that knows its .plcproj accepts only that path (or an entry of unknown path with its name)
+    foreach ($o in $nodes) {
+        if ($null -eq $o.Path) { continue }
+        & $take $o { param($i) $entryPaths[$i] -eq $o.Path }
+        if (-not $o.Covered) { & $take $o { param($i) $null -eq $entryPaths[$i] -and [string]$entries[$i].name -ieq [string]$o.Node.name } }
+    }
+    # 2. name: nodes without a path, unclaimed entries only
+    foreach ($o in $nodes) {
+        if ($null -ne $o.Path -or $o.Covered) { continue }
+        & $take $o { param($i) [string]$entries[$i].name -ieq [string]$o.Node.name }
+    }
+    # 3. leftover entries: nodes without a path, disabled ones first
     $free = @(for ($i = 0; $i -lt $entries.Count; $i++) { if (-not $claimed[$i]) { $i } }).Count
+    foreach ($o in @($nodes | Where-Object { $_.Node.disabled -eq $true }) + @($nodes | Where-Object { $_.Node.disabled -ne $true })) {
+        if ($o.Covered -or $null -ne $o.Path -or $free -le 0) { continue }
+        $free--; $o.Covered = $true
+    }
     $missing = @()
-    foreach ($o in $open) {
-        if (-not $o.HasPath -and $free -gt 0) { $free--; continue }
-        $missing += ,$o.Node
+    foreach ($o in $nodes) {
+        if (-not $o.Covered -and $o.Node.disabled -ne $true) { $missing += ,$o.Node }
     }
     return $missing
 }
