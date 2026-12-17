@@ -506,8 +506,16 @@ function Get-TcErrorListComVerdict {
         $notes.Add("warning / message rows not verified: $warnWhy")
     }
     elseif ($null -ne $Com.PSObject.Properties['othersUnfinished'] -and [bool]$Com.othersUnfinished) {
-        # re #345: the Error rows were read twice with the same result; the warnings / messages were not read in the time that was left. They do not decide.
-        $warnWhy = "the warning / message rows were not read to the end in time; the $ErrorRows error row(s) were (two readings in a row with the same rows)"
+        # re #345: the Error rows were read twice with the same result; the warnings / messages were not read in the time that was left. Review of PR #362
+        # (B1): then the three views were never added up against the all-on count, and that sum is what shows the Error view held every Error row. Accepted
+        # only like a sum that does not fit (#340, below): the summary of THIS build gives the same error count and the error read was complete. Else not verified.
+        $errorsReadWhole = (-not $RowsTruncated) -and ($null -eq $Com.PSObject.Properties['errorsComplete'] -or [bool]$Com.errorsComplete)
+        $summaryErrors = $null
+        if ($RequireBuildSummary -and $null -ne $PaneSummary -and [bool]$PaneSummary.found -and $null -ne $PaneSummary.errors) { $summaryErrors = [int]$PaneSummary.errors }
+        if ($null -eq $summaryErrors -or $summaryErrors -ne $ErrorRows -or -not $errorsReadWhole) {
+            return (& $verdict $false "others-unfinished: the warning / message rows were not read to the end in time, so the three views were not added up against the all-on count ($([int]$Com.allCount)) and nothing shows that the $ErrorRows Error row(s) read are all of them")
+        }
+        $warnWhy = "the warning / message rows were not read to the end in time; the $ErrorRows error row(s) were (two readings in a row with the same rows) and match the build summary of this build"
         $notes.Add($warnWhy)
     }
     elseif ($IsolatedTotal -ne [int]$Com.allCount) {
@@ -1214,6 +1222,9 @@ $script:TcErrorListSettlePollMs = 1000       # one Count read per poll
 $script:TcErrorListSettleStableMs = 5000     # the count must not change for this long
 $script:TcErrorListSettleMaxMs = 30000       # give up after this long (ERRORLIST_NOT_SETTLED)
 $script:TcErrorListSettleSampleRows = 5      # when it never settles: the first rows that came in
+# review of PR #362: a count that dropped to 0 during the wait counts as settled only when the 0 lasts this long (XAE cleared the list and can fill it
+# again: measured 2026-12-16, 202 -> 0 for 21.5 s, then 202 again). Otherwise the wait ends not settled and the build is ERRORLIST_NOT_SETTLED.
+$script:TcErrorListSettleZeroAfterDropMs = 25000
 # The second look at the Error rows (only when rows arrived during the read) waits this long in the Error view first. Measured 2026-12-16 (VS2022 + XAE
 # 4026, about 450 - 500 rows, with and without a log): the first Count after a button change takes 0.74 s (median) to 0.88 s; 5 s = more than 5 times that,
 # and the time the list must stand still after a build. How long a view can lack a few rows was never measured.
@@ -1283,6 +1294,8 @@ function Wait-TcErrorListSettled {
     if (-not ([System.Management.Automation.PSTypeName]'TcAutomation.ErrorListSettleOptions').Type) { return (& $fail 'com-helper-unavailable' 'ErrorListSettleOptions is not in the compiled helper') }
     $o = [TcAutomation.ErrorListSettleOptions]::new()
     $o.PollMs = $PollMs; $o.StableMs = $StableMs; $o.MaxWaitMs = $MaxWaitMs; $o.SampleRows = $SampleRows
+    # the property is new: a compiled helper of an older build may not have it (then the old rule)
+    if ($null -ne $o.PSObject.Properties['ZeroAfterDropMs']) { $o.ZeroAfterDropMs = [int]$script:TcErrorListSettleZeroAfterDropMs }
     $dte = $script:TcDte
     $prevDeadline = $script:TcComCallDeadline
     $mine = (Get-TcComClockUtc).AddMilliseconds($MaxWaitMs + 15000)

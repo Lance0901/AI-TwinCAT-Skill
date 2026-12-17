@@ -531,8 +531,7 @@
     # restored a minimized VS2022 and gave it the foreground on the first BuildProject. Both options are off during the build and
     # put back after the Error List read (TcBuildAutoShow.ps1; the finally block puts them back on every other way out).
     $autoShow = $null
-    $autoShowRestore = $null
-    $autoShowRead = $null
+    $autoShowInfo = $null
     try {
         $autoShow = Disable-TcBuildAutoShow -Dte $script:TcDte
         $rowsBefore = Get-TcErrorListRowCount    # re #345: compared with the first Count after the build, $null = unknown
@@ -709,6 +708,21 @@
             $els = Get-TcErrorListSummary -TimeoutSec $script:TcBuildErrorListReadTimeoutSec -SplitRuntimeLog -FallbackErrorCount $fallbackErrors -FallbackWarningCount $fallbackWarnings `
                 -ExpectErrors:$elExpectErrors -BuildPaneText $elPaneText -RequireBuildSummary -MaxRowsPerSeverity $script:TcErrorListRowCap -ErrorsStableMs $(if ($onlyGrew) { [int]$script:TcErrorListSettleStableMs } else { 0 })
         }
+        # the user's "show window on build" options back, read back, and the object of data.buildAutoShow (on every build that got past the options:
+        # re #345 round 5; review of PR #362: the ERRORLIST_NOT_SETTLED way out did not have it)
+        $restoreAutoShow = {
+            $restore = Restore-TcBuildAutoShow -Dte $script:TcDte -State $autoShow
+            $changed = @(if ($null -ne $autoShow) { @($autoShow.changed) })
+            $info = $null
+            if ($null -ne $autoShow) {
+                $asError = if (-not [string]::IsNullOrWhiteSpace([string]$autoShow.error)) { [string]$autoShow.error } elseif ($null -ne $restore) { $restore.error } else { $null }
+                $info = [PSCustomObject]@{
+                    read = [bool]$autoShow.read; before = $(if ([bool]$autoShow.read) { [PSCustomObject]$autoShow.before } else { $null })
+                    suppressed = @($changed); restored = [bool]($null -eq $restore -or $restore.restored); error = $asError }
+            }
+            Set-Variable -Name autoShow -Value $null -Scope 1
+            $info
+        }
         if ($neverSettled -and ($null -eq $els -or $null -ne $els.errorListError)) {
             $waitedSec = [math]::Round([double]$settle.waitedMs / 1000, 1)
             $nsData = [PSCustomObject]@{
@@ -729,16 +743,15 @@
                 if ($null -ne $els.comRead) { $nsData | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
                 if ($null -ne $els.blankRows) { $nsData | Add-Member -NotePropertyName 'errorListBlankRows' -NotePropertyValue $els.blankRows }
             }
+            $asInfo = & $restoreAutoShow
+            if ($null -ne $asInfo) { $nsData | Add-Member -NotePropertyName 'buildAutoShow' -NotePropertyValue $asInfo }
             & $recordUnverified 'ERRORLIST_NOT_SETTLED' $nsData
             $newText = @($nsData.newRows | Select-Object -First 3 | ForEach-Object { "[$($_.category)] $($_.text)" }) -join ' | '
             return New-TcResult -Success $false -ErrorCode 'ERRORLIST_NOT_SETTLED' -Hint (Get-TcErrorHint -Code 'ERRORLIST_NOT_SETTLED') -Data $nsData `
                 -ErrorMessage "ERRORLIST_NOT_SETTLED: the build is over, but the Error List kept getting rows for $waitedSec s ($($nsData.startCount) -> $($nsData.endCount) rows)$(if ($null -ne $els) { " and the Error rows could not be confirmed ($([string]$els.errorListFallbackReason))" } else { ", so it was not read ($notRead)" }); the PLC code is not verified (codeVerified = null, completeBuild = false). First new rows: $newText"
         }
         # the build is over and its windows decision is made: the user's options back now (read back, data.buildAutoShow)
-        $autoShowRestore = Restore-TcBuildAutoShow -Dte $script:TcDte -State $autoShow
-        $autoShowChanged = @(if ($null -ne $autoShow) { @($autoShow.changed) })
-        $autoShowRead = $autoShow
-        $autoShow = $null
+        $autoShowInfo = & $restoreAutoShow
         # re #345 (real machine 2b, 3 Hz log): the list stood still for 5 s, then grew again while it was read -> the row read gave up with
         # count-unstable / count-changed. Same cause as a list that never settles, so the same answer (not "Error List unreadable").
         if ($null -ne $els.errorListError -and [string]$els.errorListFallbackReason -match '^com-read-failed:count-(unstable|changed)') {
@@ -955,14 +968,11 @@
         if ($null -ne $decidedBy) {
             $data | Add-Member -NotePropertyName 'decidedBy' -NotePropertyValue $decidedBy
         }
-        if ($null -ne $autoShowRead) {
+        if ($null -ne $autoShowInfo) {
             # which "show window on build" options were off for the build, and whether they read back as before. On every build (re #345 round 5: 5 of 5
             # builds had no such field, so "both off already" and "options not readable" could not be told apart): read = the user's values were read,
             # before = those values, error = why reading / turning off (else putting back) failed
-            $asError = if (-not [string]::IsNullOrWhiteSpace([string]$autoShowRead.error)) { [string]$autoShowRead.error } elseif ($null -ne $autoShowRestore) { $autoShowRestore.error } else { $null }
-            $data | Add-Member -NotePropertyName 'buildAutoShow' -NotePropertyValue ([PSCustomObject]@{
-                read = [bool]$autoShowRead.read; before = $(if ([bool]$autoShowRead.read) { [PSCustomObject]$autoShowRead.before } else { $null })
-                suppressed = @($autoShowChanged); restored = [bool]($null -eq $autoShowRestore -or $autoShowRestore.restored); error = $asError })
+            $data | Add-Member -NotePropertyName 'buildAutoShow' -NotePropertyValue $autoShowInfo
         }
         # #219: a build pane that was not read is stated, never an empty list that looks like "no output"
         if ($buildPaneTruncated) {
@@ -1061,15 +1071,17 @@
             $data | Add-Member -NotePropertyName 'loadErrorFiles' -NotePropertyValue @($loadErrorItems | ForEach-Object { ([string]$_.file).Trim() } | Select-Object -Unique)
         }
 
-        # re #345: the first 500 Error rows are all runtime / system log rows and more were left unread: a compile error can be among them, so
-        # a build that looks successful is not proven (a build that already failed stays BUILD_FAILED below)
-        $truncatedRuntimeOnly = ($els.errorsTruncated -and @($errorItems).Count -eq 0 -and $buildSucceeded -ne $false)
+        # re #345: more Error rows than were read (500) and nothing read so far fails the build: a compile or load error can be among the rows left
+        # unread, so a build that looks successful is not proven (a build that already failed stays BUILD_FAILED below; a load error that was read is
+        # PROJECT_LOAD_ERRORS below). Review of PR #362 (B4): this used to need 'no Error row at all' besides the log rows, so ONE row that does not
+        # fail a build (TE1200 Static Analysis) among the 500 let a build with unread rows through as complete.
+        $truncatedRuntimeOnly = ($els.errorsTruncated -and $buildSucceeded -ne $false -and $loadErrorItems.Count -eq 0)
         if ($truncatedRuntimeOnly) {
             $data.codeVerified = $null
             $data | Add-Member -NotePropertyName 'completeBuild' -NotePropertyValue $false
             & $recordUnverified 'ERRORLIST_TRUNCATED' $data
             New-TcResult -Success $false -ErrorCode 'ERRORLIST_TRUNCATED' -Hint (Get-TcErrorHint -Code 'ERRORLIST_TRUNCATED') -Data $data `
-                -ErrorMessage "ERRORLIST_TRUNCATED: the Error List has $($els.errorsTotal) Error rows; the first $($els.rowCap.errorsRead) read are all runtime / system log rows (data.runtimeMessages), the rest were not read and may hold a compile error. The PLC code is not verified (codeVerified = null, completeBuild = false)."
+                -ErrorMessage "ERRORLIST_TRUNCATED: the Error List has $($els.errorsTotal) Error rows; none of the first $($els.rowCap.errorsRead) read fails the build ($(@($els.runtimeMessages).Count) runtime / system log row(s) in data.runtimeMessages, $(@($errorItems).Count) other row(s) in data.errorItems), the rest were not read and may hold a compile or load error. The PLC code is not verified (codeVerified = null, completeBuild = false)."
         }
         elseif ($null -eq $buildSucceeded) {
             $why = if ($null -ne $errorListError) { "LastBuildInfo not readable and Error List not readable ($errorListError)" }

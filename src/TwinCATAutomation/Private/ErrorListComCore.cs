@@ -174,6 +174,9 @@ namespace TcAutomation
         public int StableMs = 5000;     // the count must not change for this long
         public int MaxWaitMs = 30000;   // give up after this long
         public int SampleRows = 5;      // when it never settles: how many of the rows that came in after the first Count are fetched
+        // review of PR #362: a count that dropped to 0 during the wait is XAE clearing the list; it can fill it again much later (measured 2026-12-16:
+        // 202 -> 0 for 21.5 s, then 202 again). Such a 0 has to last this long to count as settled; 0 = only StableMs (the old rule)
+        public int ZeroAfterDropMs = 0;
     }
 
     public sealed class ErrorListSettleResult
@@ -784,12 +787,14 @@ namespace TcAutomation
                 int last = WhileBusy(() => source.Count(), sw, o, r);
                 r.StartCount = last; r.EndCount = last; r.Polls = 1;
                 hist.Add(last);
-                // the stable time counts from a Count that was read: nothing is known about the list while the IDE rejected the calls
-                long lastChange = r.BusyRetries > 0 ? sw.ElapsedMilliseconds : 0;
+                // the stable time counts from the first Count that was read (review of PR #362: from the start of the wait, one slow first Count was
+                // already 'stable'), and again from a busy retry: nothing is known about the list while the IDE rejected the calls
+                long lastChange = sw.ElapsedMilliseconds;
                 while (true)
                 {
                     long now = sw.ElapsedMilliseconds;
-                    if (now - lastChange >= o.StableMs) { r.Settled = true; break; }
+                    long stableFor = (r.Decreased && last == 0 && o.ZeroAfterDropMs > o.StableMs) ? o.ZeroAfterDropMs : o.StableMs;
+                    if (now - lastChange >= stableFor) { r.Settled = true; break; }
                     if (now >= o.MaxWaitMs) break;
                     long sleep = Math.Min((long)o.PollMs, (long)o.MaxWaitMs - now);
                     if (sleep > 0) System.Threading.Thread.Sleep((int)sleep);
@@ -808,6 +813,7 @@ namespace TcAutomation
                     try
                     {
                         int c = source.Count();
+                        if (c < last) r.Decreased = true;   // review of PR #362: a drop at this Count is a drop too
                         r.EndCount = c;
                         int from = r.StartCount + 1;
                         int to = Math.Min(c, r.StartCount + o.SampleRows);

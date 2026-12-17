@@ -452,15 +452,24 @@ try {
     $b = Build-TcProject -WarningAction SilentlyContinue
     Check 'V11 the build summary says 2 errors and no Error row came: the reader was told, not verified, errors is not 0' (@($global:Ub.Expected)[-1] -eq $true -and $b.data.completeBuild -ne $true -and $b.data.codeVerified -ne $true -and -not ($null -ne $b.data.errors -and $b.data.errors -eq 0)) (J $b)
     $global:Ub.Pane = $null
-    # the time was over before the warnings were read: they do not decide
+    # The time was over before the warnings / messages were read (othersUnfinished): the sum of the three views is not checked then, and that sum is
+    # what shows that the Error view held every Error row (40 rows all on, 0 + 3 read). Review of PR #362 (B1): these cases used to say passed true /
+    # completeBuild true (a PLC that writes log rows must not make every Check unverified); not proven is not verified. A build whose summary of THIS
+    # build gives the same error count stays accepted with WARNINGS_INCOMPLETE: the same rule as a sum that does not fit (#340, kept as on master).
     foreach ($known in $true, $false) {
         Set-Com @() (@(1..3 | ForEach-Object { Row "unused x$_" })); $global:Ub.Com.warningsComplete = $false; $global:Ub.Com.messageCount = -1; $global:Ub.Com.messagesComplete = $false; $global:Ub.Com.allCount = 40
         $global:Ub.Com | Add-Member othersUnfinished $known
         $c = Test-TcPlcProject
+        $global:Ub.Pane = "Generate code...`r`n========== Build: 1 succeeded =========="   # no 'Build complete -- N errors' line
         $b = Build-TcProject -WarningAction SilentlyContinue
+        $global:Ub.Pane = $null
         if ($known) {
-            Check 'V12 warnings not read in time, 0 Error rows read: Check passed true with WARNINGS_INCOMPLETE in the text, and the tree was walked' ($c.data.passed -eq $true -and $c.data.treeScan.complete -and (@($c.data.warningTexts) -join ' ') -match 'WARNINGS_INCOMPLETE') (J $c.data)
-            Check 'V12 Build: completeBuild true, WARNINGS_INCOMPLETE' ($b.data.completeBuild -eq $true -and @($b.data.warningCodes) -contains 'WARNINGS_INCOMPLETE') (J $b.data)
+            Check 'V12 warnings not read in time, 0 Error rows read: Check not verified (passed null, others-unfinished), no tree walk' ($null -eq $c.data.passed -and [string]$c.data.errorListFallbackReason -match '^others-unfinished' -and $null -eq $c.data.treeScan) (J $c.data)
+            Check 'V12 Build without a build summary: not verified, completeBuild false' ($b.data.completeBuild -ne $true -and $b.data.codeVerified -ne $true) (J @{ cb = $b.data.completeBuild; cv = $b.data.codeVerified; by = $b.data.decidedBy; src = $b.data.errorListSource; err = $b.data.errorListError; fb = $b.data.errorListFallbackReason; codes = $b.data.warningCodes })
+            $global:Ub.Pane = "Generate code...`r`nBuild complete -- 0 errors, 0 warnings : Ready for download"
+            $b = Build-TcProject -WarningAction SilentlyContinue
+            $global:Ub.Pane = $null
+            Check 'V12c Build whose summary says 0 errors, 0 Error rows read whole: completeBuild true, WARNINGS_INCOMPLETE (the #340 rule)' ($b.data.completeBuild -eq $true -and @($b.data.warningCodes) -contains 'WARNINGS_INCOMPLETE') (J $b.data)
         }
         else { Check 'V12b the same numbers without that reason are still a mismatch: not verified' ($null -eq $c.data.passed -and [string]$c.data.errorListFallbackReason -match '^severity-isolation-mismatch') (J $c.data) }
     }
@@ -468,8 +477,10 @@ try {
     Set-Com @() @(); $global:Ub.Com.warningsComplete = $false; $global:Ub.Com.messagesComplete = $false; $global:Ub.Com.warningCount = -1; $global:Ub.Com.messageCount = -1; $global:Ub.Com.allCount = 40
     $global:Ub.Com | Add-Member othersUnfinished $true
     $c = Test-TcPlcProject
+    $global:Ub.Pane = "Generate code...`r`n========== Build: 1 succeeded =========="
     $b = Build-TcProject -WarningAction SilentlyContinue
-    Check 'V13 the warnings were not reached at all: passed true, warnings null and not 0 or -1, Build the same' ($c.data.passed -eq $true -and $null -eq $c.data.warnings -and $b.data.completeBuild -eq $true -and $null -eq $b.data.warnings -and @($b.data.warningCodes) -contains 'WARNINGS_INCOMPLETE') "$(J $c.data) $(J $b.data)"
+    $global:Ub.Pane = $null
+    Check 'V13 the warnings were not reached at all: Check not verified (passed null), Build without a summary not complete either' ($null -eq $c.data.passed -and $b.data.completeBuild -ne $true) "$(J $c.data) $(J $b.data)"
 
     # --- U: the UI Automation scan ---
     function Set-Uia($Rows, $ErrTotal, [int]$Junk = 0) {

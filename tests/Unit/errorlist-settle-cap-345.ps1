@@ -49,6 +49,8 @@ namespace TcAutomation
         public int CountCalls;
         public int RowCalls;
         public bool ThrowOnCount;
+        public int[] Script;              // review of PR #362: when set, the n-th Count returns Script[n - 1] (the last one again after the end)
+        public int FirstCountDelayMs;     // the first Count takes this long (a slow IDE right after the build)
     }
 
     sealed class SeqSource : IErrorListSource
@@ -64,6 +66,8 @@ namespace TcAutomation
         {
             st.CountCalls++;
             if (st.ThrowOnCount) throw new System.Runtime.InteropServices.COMException("busy", unchecked((int)0x80010001));
+            if (st.CountCalls == 1 && st.FirstCountDelayMs > 0) System.Threading.Thread.Sleep(st.FirstCountDelayMs);
+            if (st.Script != null) return st.Script[System.Math.Min(st.CountCalls, st.Script.Length) - 1];
             return st.Start + st.Step * System.Math.Min(st.CountCalls - 1, st.GrowCalls);
         }
         public ErrorListComRow RowAt(int i, bool withLevel)
@@ -237,11 +241,40 @@ try {
     $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
     Check 'A5 a COM error in Count: ok = false, reason com-error (the caller reads anyway), never thrown' (-not $w.Ok -and $w.Reason -eq 'com-error' -and $w.HResult -ne 0) (J @{ ok = $w.Ok; reason = $w.Reason; hr = $w.HResult })
 
+    # review of PR #362 (B3): a list that dropped to 0 during the wait is not settled after the usual stable time: XAE clears it and fills it
+    # again (measured: 202 -> 0 for 21.5 s). The 0 has to last ZeroAfterDropMs, else the wait ends not settled (the caller does not read).
+    $st = Reset-Seq; $st.Script = @(40, 0)
+    $o = New-WaitOptions; $o.ZeroAfterDropMs = 2000
+    $w = [TcAutomation.Fakes]::Wait($o)
+    Check 'A7 40 -> 0 and 0 for the rest of the wait (0 has to last 2000 ms, the wait 800 ms): not settled, decreased, end 0' ($w.Ok -and -not $w.Settled -and $w.Decreased -and $w.EndCount -eq 0) (J @{ settled = $w.Settled; dec = $w.Decreased; e = $w.EndCount; ms = $w.WaitedMs })
+    $st = Reset-Seq; $st.Script = @(40, 0, 0, 0, 0, 40)
+    $o = New-WaitOptions; $o.ZeroAfterDropMs = 2000
+    $w = [TcAutomation.Fakes]::Wait($o)
+    Check 'A7b 40 -> 0 -> 40 again: settled at 40 after the stable time' ($w.Ok -and $w.Settled -and $w.EndCount -eq 40 -and $w.Counts -eq '40,0,40') (J @{ settled = $w.Settled; e = $w.EndCount; counts = $w.Counts })
+    $st = Reset-Seq; $st.Script = @(40, 0)
+    $o = New-WaitOptions; $o.ZeroAfterDropMs = 300
+    $w = [TcAutomation.Fakes]::Wait($o)
+    Check 'A7c 40 -> 0 and the 0 lasts ZeroAfterDropMs (300 ms) inside the wait: settled, end 0 (an empty list that is really empty)' ($w.Ok -and $w.Settled -and $w.EndCount -eq 0 -and $w.WaitedMs -ge 300) (J @{ settled = $w.Settled; e = $w.EndCount; ms = $w.WaitedMs })
+    $st = Reset-Seq; $st.Script = @(30, 25, 25)
+    $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
+    Check 'A7d a drop to another count than 0 (rows of an earlier build removed): settled after the usual stable time' ($w.Ok -and $w.Settled -and $w.EndCount -eq 25 -and $w.WaitedMs -lt 600) (J @{ settled = $w.Settled; e = $w.EndCount; ms = $w.WaitedMs })
+    # M1: the stable time counts from the first Count that was read, not from the start of the wait (a slow first Count is no stable time)
+    $st = Reset-Seq; $st.Script = @(5, 6); $st.FirstCountDelayMs = 300
+    $w = [TcAutomation.Fakes]::Wait((New-WaitOptions))
+    Check 'A8 the first Count takes 300 ms (stable time 200 ms): not taken as stable, the change to 6 is seen, end 6' ($w.Ok -and $w.Settled -and $w.Polls -gt 1 -and $w.EndCount -eq 6) (J @{ polls = $w.Polls; e = $w.EndCount; counts = $w.Counts })
+    # B3: the Count read again after the wait (for the sample rows) is lower: that is a drop as well
+    $st = Reset-Seq; $st.Script = @(10, 11, 12, 5)
+    $w = [TcAutomation.Fakes]::Wait((New-WaitOptions -Poll 400 -Stable 500 -Max 800))
+    Check 'A9 10, 11, 12 in the wait, 5 at the Count after it: decreased, end 5' ($w.Ok -and -not $w.Settled -and $w.Decreased -and $w.EndCount -eq 5) (J @{ settled = $w.Settled; dec = $w.Decreased; e = $w.EndCount; calls = $st.CountCalls })
+
     # the real defaults of the task: 1 s poll, 5 s stable, 30 s at most
     $d = New-Object TcAutomation.ErrorListSettleOptions
     Check 'A6 defaults: poll 1000 ms, stable 5000 ms, wait limit 30000 ms, 5 sample rows' ($d.PollMs -eq 1000 -and $d.StableMs -eq 5000 -and $d.MaxWaitMs -eq 30000 -and $d.SampleRows -eq 5) (J $d)
     $v = & $mod { @($script:TcErrorListSettlePollMs, $script:TcErrorListSettleStableMs, $script:TcErrorListSettleMaxMs, $script:TcErrorListRowCap, $script:TcBuildErrorListReadTimeoutSec) }
     Check 'A6 module settings: 1000 / 5000 / 30000 ms, row cap 500, read limit 75 s (60 s for the Error rows)' ((J $v) -eq '[1000,5000,30000,500,75]') (J $v)
+
+    $z = & $mod { $script:TcErrorListSettleZeroAfterDropMs }
+    Check 'A6b a 0 after a drop has to last 25 s (longer than the 21.5 s measured), inside the 30 s wait' ($z -eq 25000 -and $z -gt 21500 -and $z -lt 30000) (J $z)
 
     # --- B: the row cap ---
     # 3 verdict shapes of the cap, in the reader: errors and warnings capped / only warnings capped / nothing capped
@@ -669,6 +702,7 @@ try {
     $d = $r.data
     Check 'E1 completeBuild false, codeVerified null (both present), buildSucceeded null' ($d.completeBuild -eq $false -and $null -ne $d.PSObject.Properties['codeVerified'] -and $null -eq $d.codeVerified -and $null -eq $d.buildSucceeded) (J $d)
     Check 'E1 data: startCount 40, endCount 213, newRows with category and text, waitedSec 30' ($d.startCount -eq 40 -and $d.endCount -eq 213 -and @($d.newRows).Count -eq 2 -and $d.newRows[0].category -eq 'runtime' -and $d.newRows[0].text -match 'cycle 41' -and $d.newRows[1].category -eq 'build' -and $d.waitedSec -eq 30) (J $d)
+    Check 'E1 review of PR #362: the build window options are reported on this way out as well (data.buildAutoShow)' ($null -ne $d.PSObject.Properties['buildAutoShow'] -and $null -ne $d.buildAutoShow.PSObject.Properties['restored']) (J $d.buildAutoShow)
     Check 'E1 the Error List was not read (Get-TcBuildErrors not called), BUILD_REQUIRED recorded' ((Get-Calls) -eq 0 -and $null -ne $d.buildRequired) "calls=$(Get-Calls) $($d.buildRequired)"
     # the list only grew (a log): the Error rows may still be read, twice and 5 s apart
     $grew = $ns.PSObject.Copy(); $grew | Add-Member -NotePropertyName decreased -NotePropertyValue $false
@@ -765,6 +799,17 @@ try {
     Set-Scenario (LogRows 500) @() 1 (CapObj $true 1300 500 $false 0 0)
     $r = Build-TcProject -WarningAction SilentlyContinue
     Check 'E3c LastBuildInfo 1 (build failed) + 500 log rows: BUILD_FAILED stays (not ERRORLIST_TRUNCATED), rowCap and errorItemsTruncated in data' (-not $r.success -and $r.error.code -eq 'BUILD_FAILED' -and $r.data.errorItemsTruncated -eq $true -and $r.data.rowCap.errorsTotal -eq 1300) (J @{ code = $r.error.code; t = $r.data.errorItemsTruncated })
+
+    # review of PR #362 (B4): 499 log rows and ONE Error row that does not fail a build (TE1200 Static Analysis, a Library Manager row), more rows left
+    # unread, LastBuildInfo 0: the unread rows can hold a load error, so this is not proven either (the test used to be 'no Error row at all')
+    $sa = BRow 'Error' 'SA0033: unused variable' 'C:\Demo345\plc\POUs\MAIN.TcPOU' 5 'SA0033' 'plc'
+    Set-Scenario (@(LogRows 499) + $sa) @() 0 (CapObj $true 1300 500 $false 0 0)
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E3d 499 log rows + 1 static analysis row read, 1300 in the list, LastBuildInfo 0: ERRORLIST_TRUNCATED, completeBuild false' (-not $r.success -and $r.error.code -eq 'ERRORLIST_TRUNCATED' -and $r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified) (J @{ ok = $r.success; code = $r.error.code; cb = $r.data.completeBuild; cv = $r.data.codeVerified })
+    $lib = BRow 'Error' "Library 'Tc2_Foo' could not be found" 'Library Manager' 0 $null 'plc'
+    Set-Scenario (@(LogRows 499) + $lib) @() 0 (CapObj $true 1300 500 $false 0 0)
+    $r = Build-TcProject -WarningAction SilentlyContinue -AllowUnresolvedLibrary
+    Check 'E3e 499 log rows + 1 Library Manager row read (AllowUnresolvedLibrary), more left: not complete' ($r.data.completeBuild -ne $true -and $r.data.codeVerified -ne $true) (J @{ ok = $r.success; code = $r.error.code; cb = $r.data.completeBuild; cv = $r.data.codeVerified })
 
     # E4: a compile error among the rows that were read -> the build failed, those Error rows come back
     Set-Scenario (@(LogRows 499) + $c0046) @() 1 (CapObj $true 900 500 $false 0 0)
