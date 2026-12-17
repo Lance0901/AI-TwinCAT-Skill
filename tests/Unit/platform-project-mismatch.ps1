@@ -126,6 +126,46 @@ try {
     $r = & $mod { Set-TcSolutionPlatform -Platform 'TwinCAT OS (x64)' -Configuration 'Release' }
     Check 'festo-already-active' ($r.error.code -eq 'PLATFORM_PROJECT_MISMATCH' -and $global:MockState.Activations.Count -eq 0) "$($r.error.code)"
 
+    # --- the platform reads back empty for a moment (measured 2026-12-17, 4026.22 VS2022: Set-TcTarget right after a build, "already active but reads
+    # back as solution platform '' / project platform ''", fine 8 minutes later) ---
+    $plain = @(
+        @{ Name = 'Release'; Sol = $OS; Proj = $OS; SB = $true }
+        @{ Name = 'Release'; Sol = $RT; Proj = $RT; SB = $true }
+        @{ Name = 'Debug'; Sol = $OS; Proj = $OS; SB = $true }
+    )
+    # Reads: what the reads of the platform answer, in order; 'real' = the mock DTE, '' = nothing readable, else that platform; the last one repeats
+    $blankRun = {
+        param($Reads, [string]$Platform = 'TwinCAT OS (x64)')
+        $script:UtReads = $Reads; $script:UtReadNo = 0; $script:UtSleeps = 0
+        $realGet = ${function:Get-TcSolutionPlatform}; $script:UtRealGet = $realGet
+        function script:Get-TcSolutionPlatform {
+            [CmdletBinding()] param()
+            $a = $script:UtReads[[Math]::Min($script:UtReadNo, $script:UtReads.Count - 1)]; $script:UtReadNo++
+            if ($a -eq 'real') { return (& $script:UtRealGet) }
+            if ($a -eq '') { return [PSCustomObject]@{ platform = $null; configuration = $null; projectPlatform = $null; platformSource = $null } }
+            $noProject = $a.StartsWith('-')   # '-<platform>': the solution platform alone
+            [PSCustomObject]@{ platform = $a.TrimStart('-'); configuration = 'Release'; projectPlatform = $(if ($noProject) { $null } else { $a }); platformSource = 'ActiveConfig' }
+        }
+        function script:Start-Sleep { [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds) $script:UtSleeps++ }
+        try { $r = Set-TcSolutionPlatform -Platform $Platform -Configuration 'Release' }
+        finally { Set-Item function:script:Get-TcSolutionPlatform $realGet; Remove-Item function:script:Start-Sleep -ErrorAction SilentlyContinue }
+        [PSCustomObject]@{ r = $r; reads = $script:UtReadNo; sleeps = $script:UtSleeps; activations = $global:MockState.Activations.Count }
+    }
+    New-MockDte -Rows $plain -Active 0
+    $t = & $mod $blankRun @('real', '', '', 'real')
+    Check 'blank-readback-retried' ($t.r.success -and $t.r.platform -eq $OS -and $t.reads -eq 4 -and $t.activations -eq 0) "reads=$($t.reads) sleeps=$($t.sleeps) $($t.r.error.code): $($t.r.error.message)"
+    $t = & $mod $blankRun @('real', '')
+    Check 'blank-readback-stays-blank-fails' (-not $t.r.success -and $t.r.error.code -eq 'PLATFORM_SET_FAILED' -and $t.sleeps -ge 5 -and $t.sleeps -le 100) "sleeps=$($t.sleeps) $($t.r.error.code): $($t.r.error.message)"
+    $t = & $mod $blankRun @('real', $RT)
+    Check 'other-platform-readback-fails-at-once' (-not $t.r.success -and $t.r.error.code -eq 'PLATFORM_SET_FAILED' -and $t.sleeps -eq 0 -and $t.reads -eq 2) "reads=$($t.reads) sleeps=$($t.sleeps) $($t.r.error.code): $($t.r.error.message)"
+    $t = & $mod $blankRun @('real', "-$RT")
+    Check 'other-platform-without-project-fails-at-once' (-not $t.r.success -and $t.sleeps -eq 0) "sleeps=$($t.sleeps)"
+    $t = & $mod $blankRun @('real', "-$OS", 'real')
+    Check 'blank-project-platform-retried' ($t.r.success -and $t.reads -eq 3) "reads=$($t.reads) $($t.r.error.message)"
+    $t = & $mod $blankRun @('', '', 'real')
+    Check 'blank-before-read-retried-no-switch' ($t.r.success -and $t.r.previousPlatform -eq $OS -and -not $t.r.platformChanged -and $t.activations -eq 0) "reads=$($t.reads) act=$($t.activations) prev=$($t.r.previousPlatform)"
+    New-MockDte -Rows $festo -Active 3 -Folder 'TwinCAT_Festo'   # the cases below read this one
+
     # --- (e) Get-TcSolutionPlatform: real solution platform + project platform ---
     $s = & $mod { Get-TcSolutionPlatform }
     Check 'get-solution-platform' ($s.platform -eq $OS -and $s.configuration -eq 'Release' -and $s.platformSource -eq 'ActiveConfig') ($s | ConvertTo-Json -Compress)

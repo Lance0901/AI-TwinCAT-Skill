@@ -139,7 +139,7 @@
     )
 
     $reliableSources = @('ActiveConfig', 'PlatformName')
-    $before = Get-TcSolutionPlatform
+    $before = Read-TcSolutionPlatformRetry
     $out = [PSCustomObject]@{
         success                  = $false
         error                    = $null
@@ -321,7 +321,8 @@
     }
 
     if ($alreadyActive) {
-        $after = Get-TcSolutionPlatform
+        # $before was read from a reliable source a moment ago: a read without one is an IDE that does not answer now, not another platform
+        $after = Read-TcSolutionPlatformRetry -Source $reliableSources -NeedProjectFor $(if ($requireProj) { $Platform } else { '' })
         $out.platform = $after.platform
         $out.projectPlatform = $after.projectPlatform
         if (-not (& $isOk $after)) {
@@ -383,7 +384,7 @@
         if ($null -ne $prevCom) {
             try {
                 Invoke-TcComRetry -OperationName 'SolutionConfiguration.Activate (restore)' -ScriptBlock { $prevCom.Activate() } | Out-Null
-                $back = Get-TcSolutionPlatform
+                $back = Read-TcSolutionPlatformRetry
                 $restoredOk = ([string]$back.platform -ieq [string]$before.platform) -and ([string]$back.configuration -ieq [string]$before.configuration)
                 $out.platform = $back.platform
                 $out.projectPlatform = $back.projectPlatform
