@@ -79,6 +79,8 @@ function Test-TcPlcProject {
         data: treeScan, unloadedObjects (only when the tree was walked), plcProjectPath, passed ($true / $false / $null = not verified), codeVerified, checkSec, errors (code error count), warnings (warning count),
         errorItems, codeErrors, libraryErrorItems, staleErrorItems, runtimeMessages (runtime / system
         log rows '<source>' (<number>): ..., e.g. TcUnit output; never in errorItems, #66), warningItems, codeWarnings;
+        errorListBlankRows { errors; warnings; messages; seen; waitedMs } (rows that came back without text, re #345; errors > 0 = the
+        Error List was not read: errorListError, errors $null, never in staleErrorItems),
         errorListError, errorListComRead (where the time of a failed Error List read went), callError, checkReturned
         (raw return value, not the verdict), errorListTruncatedByIde,
         warningTexts, warningCodes / warningCode / warning only when they apply.
@@ -158,7 +160,7 @@ function Test-TcPlcProject {
         # Error List: the full budget on every path, as Build-TcProject (#107: 8 s on the passed
         # path was too short for the VS2022 Error List scan; an upper bound, not a wait).
         # item 88: COM first; CheckAllObjects returned False -> a COM list without an error row is not accepted (UIA reads)
-        $els = Get-TcErrorListSummary -TimeoutSec $script:TcBuildErrorListTimeoutSec -SplitRuntimeLog -ExpectErrors:($passed -eq $false) -ZeroErrorsKnown:($passed -eq $true)
+        $els = Get-TcErrorListSummary -TimeoutSec $script:TcBuildErrorListReadTimeoutSec -SplitRuntimeLog -ExpectErrors:($passed -eq $false) -ZeroErrorsKnown:($passed -eq $true)
         if ($null -ne $els.errorListSource) { $data | Add-Member -NotePropertyName errorListSource -NotePropertyValue $els.errorListSource -Force }
         if ($null -ne $els.errorListFallbackReason) { $data | Add-Member -NotePropertyName errorListFallbackReason -NotePropertyValue $els.errorListFallbackReason -Force }
         # stale = left over from earlier operations: no file (category other) AND no compiler code
@@ -263,6 +265,7 @@ function Test-TcPlcProject {
             if ($partialLoad -and $loadRows.Count -gt 0) { $warningTexts += "the Error List was not read to the end ($($els.errorListError): $([string]$els.errorListFallbackReason)); its error rows were, and data.loadErrorItems are among them; warnings are unknown" }
             elseif (-not $notVerified) { $warningTexts += "the Error List could not be read ($($els.errorListError): $($els.errorListMessage)); the result comes from the CheckAllObjects return value only" }
         }
+        if ($null -ne $els.blankRows) { $data | Add-Member -NotePropertyName errorListBlankRows -NotePropertyValue $els.blankRows }
         if ($els.incomplete) { $data | Add-Member -NotePropertyName missingRows -NotePropertyValue @($els.missingRows) }
         if ($null -ne $els.errorListNote) {
             # warnings (only) read short (#138): the error rows are complete, not a blocking failure

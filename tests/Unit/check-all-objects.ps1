@@ -104,7 +104,7 @@ try {
     $r = Test-TcPlcProject
     Check 'True -> success, passed true' ($r.success -and $r.data.passed -eq $true -and $global:C.Calls -eq 1) (J $r)
     Check 'True -> errorItems is an empty array' ($null -ne $r.data.PSObject.Properties['errorItems'] -and @($r.data.errorItems).Count -eq 0 -and @($r.data.codeErrors).Count -eq 0) (J $r.data)
-    Check 'True -> Error List read anyway (full 30 s budget, #107), warnings returned' ($global:C.ElCalls.Count -eq 1 -and $global:C.ElCalls[0] -eq '30|True' -and @($r.data.warningItems).Count -eq 1 -and $r.data.warnings -eq 1 -and @($r.data.codeWarnings).Count -eq 1) "$($global:C.ElCalls -join ';') $(J $r.data.warningItems)"
+    Check 'True -> Error List read anyway (full budget, 75 s, #107 / #345), warnings returned' ($global:C.ElCalls.Count -eq 1 -and $global:C.ElCalls[0] -eq '75|True' -and @($r.data.warningItems).Count -eq 1 -and $r.data.warnings -eq 1 -and @($r.data.codeWarnings).Count -eq 1) "$($global:C.ElCalls -join ';') $(J $r.data.warningItems)"
     Check 'True -> plcProjectPath, checkSec' ($r.data.plcProjectPath -eq $PrjPath -and $null -ne $r.data.checkSec) (J $r.data)
 
     Reset-Mock; $global:C.Rows = @($rowStale)
@@ -152,7 +152,7 @@ try {
     Check 'False -> CHECK_FAILED, passed false' ((-not $r.success) -and $r.error.code -eq 'CHECK_FAILED' -and $r.data.passed -eq $false) (J $r.error)
     Check 'False -> errorItems has the located row, the stale row is separate' (@($r.data.errorItems).Count -eq 1 -and $r.data.errorItems[0].code -eq 'C0007' -and @($r.data.staleErrorItems).Count -eq 1 -and $r.data.errors -eq 1) (J $r.data)
     Check 'False -> message names the error, hint names the next cmdlet' ($r.error.message -match 'C0007' -and $r.error.message -match 'FB_P2Probe' -and $r.error.hint -match 'Test-TcPlcProject') "$($r.error.message) | $($r.error.hint)"
-    Check 'False -> Error List read with the default timeout' ($global:C.ElCalls[0] -eq '0|True' -or $global:C.ElCalls[0] -eq '30|True') ($global:C.ElCalls -join ';')
+    Check 'False -> Error List read with the default timeout' ($global:C.ElCalls[0] -eq '0|True' -or $global:C.ElCalls[0] -eq '75|True') ($global:C.ElCalls -join ';')
 
     Reset-Mock; $global:C.Mode = 'false'; $global:C.Rows = @($rowTask, $rowLib)
     $r = Test-TcPlcProject

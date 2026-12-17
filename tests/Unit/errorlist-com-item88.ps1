@@ -654,7 +654,7 @@ try {
     $build = [IO.File]::ReadAllText((Join-Path $pub 'Build-TcProject.ps1'))
     Check 'I1 Build-TcProject: ExpectErrors from LastBuildInfo > 0, the pane text of this build and -RequireBuildSummary go to the summary' ($build -match '-ExpectErrors:\$elExpectErrors -BuildPaneText\s+\$elPaneText -RequireBuildSummary' -and $build -match '\$elExpectErrors\s*=\s*\(\$null -ne \$failedProjects -and \[int\]\$failedProjects -gt 0\)') ''
     $test = [IO.File]::ReadAllText((Join-Path $pub 'Test-TcPlcProject.ps1'))
-    Check 'I2 Test-TcPlcProject (CheckAllObjects): ExpectErrors when the check returned False, ZeroErrorsKnown when it returned True' ($test -match 'Get-TcErrorListSummary\s+-TimeoutSec\s+\$script:TcBuildErrorListTimeoutSec\s+-SplitRuntimeLog\s+-ExpectErrors:\(\$passed -eq \$false\)\s+-ZeroErrorsKnown:\(\$passed -eq \$true\)') ''
+    Check 'I2 Test-TcPlcProject (CheckAllObjects): ExpectErrors when the check returned False, ZeroErrorsKnown when it returned True' ($test -match 'Get-TcErrorListSummary\s+-TimeoutSec\s+\$script:TcBuildErrorListReadTimeoutSec\s+-SplitRuntimeLog\s+-ExpectErrors:\(\$passed -eq \$false\)\s+-ZeroErrorsKnown:\(\$passed -eq \$true\)') ''
 
     # --- J: the C# files ---
     $priv = Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\Private'

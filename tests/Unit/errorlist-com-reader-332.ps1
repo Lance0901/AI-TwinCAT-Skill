@@ -206,14 +206,14 @@ try {
     Check 'N1 flags are written only when they differ: a normal read of (T,F,T) needs 8 writes (the first version wrote about 27, the all-off steps 10)' ($r.Ok -and $st.SetCalls -eq 8) "sets=$($st.SetCalls)"
     Check 'N1 the restore is read back: FlagsAfter equals FlagsBefore, FlagsMatchBefore, no note' ($r.FlagsRestored -and $r.FlagsMatchBefore -and $r.FlagsAfter[0] -and -not $r.FlagsAfter[1] -and $r.FlagsAfter[2] -and [string]::IsNullOrEmpty($r.RestoreNote)) (J @{ after = $r.FlagsAfter; note = $r.RestoreNote })
     Check 'N1 counts: errors 2 / warnings 1 / messages 1, all complete, not partial' ($r.ErrorCount -eq 2 -and $r.WarningCount -eq 1 -and $r.MessageCount -eq 1 -and $r.ErrorsComplete -and $r.WarningsComplete -and $r.MessagesComplete -and -not $r.Partial) (J @{ e = $r.ErrorCount; w = $r.WarningCount; m = $r.MessageCount })
-    Check 'N2 the timing text names every kind of call (flagSets / counts / rows / sleeps)' ($r.Timing -match 'flagSets=8 ' -and $r.Timing -match 'counts=\d+' -and $r.Timing -match 'rows=4 ' -and $r.Timing -match 'sleeps=\d+') $r.Timing
+    Check 'N2 the timing text names every kind of call (flagSets / counts / rows / sleeps)' ($r.Timing -match 'flagSets=8 ' -and $r.Timing -match 'counts=\d+' -and $r.Timing -match 'rows=8 ' -and $r.Timing -match 'sleeps=\d+') $r.Timing
     # PR #332 round 3 item 4 (measured 2026-11-28: the time is the refilter after each flag write, paid by the first Count): no Count
     # before the rows, and with all three buttons on the all-on count is read first and the final all-on step is left out
-    Check 'N7 (T,F,T): 11 Count calls and 4 refilters (all-on + 3 isolated reads, #336: no all-off baseline, was 14 / 7)' ($r.Timing -match 'counts=11 ' -and $r.Timing -match 'refilters=4 ') $r.Timing
+    Check 'N7 (T,F,T): 20 Count calls (two readings of each list, a Count before and after each, #345) and 4 refilters (all-on + 3 isolated reads, #336: no all-off baseline)' ($r.Timing -match 'counts=20 ' -and $r.Timing -match 'refilters=4 ') $r.Timing
     Reset-Fake -Flags @($true, $true, $true)
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
     Check 'N7 user has all three on: same rows and all-on count 4 (read before any flag change), buttons back to T,T,T' ($r.Ok -and (Descs $r.Errors) -eq 'e1,e2' -and (Descs $r.Warnings) -eq 'w1' -and (Descs $r.Messages) -eq 'm1' -and $r.AllCount -eq 4 -and $st.Flags[0] -and $st.Flags[1] -and $st.Flags[2] -and $r.FlagsRestored) (J @{ all = $r.AllCount; flags = $st.Flags; t = $r.Timing })
-    Check 'N7 all on: 3 refilters (the 3 isolated reads only, #336), the first Count is not a refilter' ($r.Timing -match 'refilters=3 ' -and $r.Timing -match 'counts=11 ') $r.Timing
+    Check 'N7 all on: 3 refilters (the 3 isolated reads only, #336), the first Count is not a refilter' ($r.Timing -match 'refilters=3 ' -and $r.Timing -match 'counts=20 ') $r.Timing
     Reset-Fake -Flags @($true, $true, $true) -Lag 1
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
     Check 'N7 all on with a Count that lags one read behind each flag change: still no swapped rows, all-on count 4' ($r.Ok -and (Descs $r.Errors) -eq 'e1,e2' -and (Descs $r.Warnings) -eq 'w1' -and (Descs $r.Messages) -eq 'm1' -and $r.AllCount -eq 4) ("e=$(Descs $r.Errors) w=$(Descs $r.Warnings) m=$(Descs $r.Messages) all=$($r.AllCount) $($r.Reason)")
@@ -236,13 +236,13 @@ try {
     $o = New-Object TcAutomation.ErrorListComOptions
     $o.SettleMs = 1; $o.MaxMs = 5000; $o.FetchWarnings = $false; $o.FetchMessages = $false; $o.ReadLevel = $false
     $r = [TcAutomation.ErrorListComReader]::Read($null, $o, $null)
-    Check 'N4 warnings / messages only counted: no rows fetched for them, the counts are there and the sum still equals the all-flags count' ($r.Ok -and $r.Warnings.Count -eq 0 -and $r.Messages.Count -eq 0 -and $r.WarningCount -eq 1 -and $r.MessageCount -eq 1 -and $r.AllCount -eq 4 -and $st.RowCalls -eq 2) (J @{ rowCalls = $st.RowCalls; all = $r.AllCount })
+    Check 'N4 warnings / messages only counted: no rows fetched for them, the counts are there and the sum still equals the all-flags count' ($r.Ok -and $r.Warnings.Count -eq 0 -and $r.Messages.Count -eq 0 -and $r.WarningCount -eq 1 -and $r.MessageCount -eq 1 -and $r.AllCount -eq 4 -and $st.RowCalls -eq 4) (J @{ rowCalls = $st.RowCalls; all = $r.AllCount })
     Check 'N4 ReadLevel = false: ErrorLevel is never read' ($st.LevelReads -eq 0) "levelReads=$($st.LevelReads)"
     Reset-Fake
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
-    Check 'N4 ReadLevel (default true): one level read per fetched row' ($st.LevelReads -eq 4 -and $st.RowCalls -eq 4) "levelReads=$($st.LevelReads)"
+    Check 'N4 ReadLevel (default true): one level read per fetched row (4 rows, read twice)' ($st.LevelReads -eq 8 -and $st.RowCalls -eq 8) "levelReads=$($st.LevelReads)"
 
-    # slow rows: 60 errors at 4 ms each = 240 ms of row time against a fixed budget of 80 ms
+    # slow rows: 60 errors at 4 ms each = 240 ms of row time against a fixed budget of 160 ms, half of it kept for the restore
     function Reset-Slow {
         Reset-Fake
         $st.Errs.Clear()
@@ -251,7 +251,7 @@ try {
     }
     Reset-Slow
     $o = New-Object TcAutomation.ErrorListComOptions
-    $o.SettleMs = 1; $o.MaxMs = 80
+    $o.SettleMs = 1; $o.MaxMs = 160   # twice the old value: 80 left 40 ms for everything, one slow timer tick used them up before the first row
     $r = [TcAutomation.ErrorListComReader]::Read($null, $o, $null)
     Check 'N5 the budget runs out in the middle of the rows: not ok, reason timeout, the rows read so far are KEPT (partial), errors not complete, buttons back' (-not $r.Ok -and $r.Reason -eq 'timeout' -and $r.Partial -and $r.Errors.Count -gt 0 -and $r.Errors.Count -lt 60 -and -not $r.ErrorsComplete -and $r.FlagsRestored) (J @{ ok = $r.Ok; reason = $r.Reason; partial = $r.Partial; rows = $r.Errors.Count })
     Check 'N5 the count that was reached is reported (60 errors expected), the others were not reached (-1)' ($r.ErrorCount -eq -1 -or $r.ErrorCount -eq 60) "errorCount=$($r.ErrorCount)"

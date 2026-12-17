@@ -54,6 +54,9 @@
                              (data.partialRead.errorsComplete; it gave up later, in the warnings), else @(). They are NOT in errorItems /
                              loadErrorItems; only Test-TcPlcProject uses them (refs #279)
           comRead            Get-TcBuildErrors data.comRead (where the read time went, also of a failed read), else $null
+          blankRows          Get-TcBuildErrors data.comRead.blankRows ({ errors; warnings; messages; seen; waitedMs }, re #345) when a row came back
+                             without text, else $null. Error rows that stayed that way: errorListError is set, errorCount is $null (neither the
+                             rows that had text nor the fallback is the number of errors); they are in no list here
           staticAnalysisItems errorItems with a TE1200 Static Analysis code SA<nnnn> (Test-TcStaticAnalysisItem, #275)
         errorListError = ERRORLIST_INCOMPLETE only when the ERROR rows are not proven complete
         (Get-TcErrorListReadState: errors / total shortfall, Errors total unreadable, or a filtered
@@ -143,6 +146,7 @@
         if ($null -ne $el.data.PSObject.Properties['warnings']) { $warningItems = @($el.data.warnings) }
         if ($null -ne $el.data.counts.warnings) { $warningCount = [int]$el.data.counts.warnings }
         elseif ($warningItems.Count -gt 0) { $warningCount = $warningItems.Count }
+        elseif ($null -ne $el.data.PSObject.Properties['warningsIncomplete'] -and [bool]$el.data.warningsIncomplete) { $warningCount = $null }   # not reached: unknown, not 0
         if ($null -ne $el.data.PSObject.Properties['severityUnknown']) { $severityUnknown = [bool]$el.data.severityUnknown }
         if ($null -ne $el.data.PSObject.Properties['unclassified']) { $unclassified = @($el.data.unclassified) }
         if ($null -ne $el.data.PSObject.Properties['truncated']) { $truncated = [bool]$el.data.truncated }
@@ -155,6 +159,23 @@
     else {
         $errorListError = [string]$el.error.code
         $errorListMessage = [string]$el.error.message
+    }
+    # re #345: rows without text were not read. The COM read does not hand them on; a row of any other source stops here: never an error item,
+    # a stale row or a log row
+    $isBlank = { param($i) [string]::IsNullOrWhiteSpace([string]$i.description) }
+    $blankRows = $null
+    if ($null -ne $elComRead -and $null -ne $elComRead.PSObject.Properties['blankRows'] -and $null -ne $elComRead.blankRows) {
+        $br = $elComRead.blankRows
+        if ([int]$br.errors + [int]$br.warnings + [int]$br.messages + [int]$br.seen -gt 0) { $blankRows = $br }
+    }
+    $blankLeft = @($errorItems | Where-Object { $null -ne $_ -and (& $isBlank $_) }).Count
+    if ($blankLeft -gt 0) {
+        $errorItems = @($errorItems | Where-Object { $null -ne $_ -and -not (& $isBlank $_) })
+        $blankRows = [PSCustomObject]@{ errors = $blankLeft; warnings = 0; messages = 0; seen = $blankLeft; waitedMs = 0 }
+        if ($null -eq $errorListError) {
+            $errorListError = 'ERRORLIST_UNVERIFIED'
+            $errorListMessage = "ERRORLIST_UNVERIFIED: $blankLeft Error row(s) came back without text"
+        }
     }
     $partialLoadErrorItems = @()
     if (-not $rs.usable -and $null -ne $el.data -and $null -ne $el.data.PSObject.Properties['partialRead'] -and [bool]$el.data.partialRead.errorsComplete) {
@@ -229,6 +250,11 @@
         # errors read in part: at least what was read, never fewer than the fallback count
         $errorCount = [Math]::Max($codeErrors.Count, $FallbackErrorCount)
     }
+    # No number when the rows are known to be too few: empty rows, a list that kept changing, or fewer rows (none) than the check / the build summary says
+    $noCount = ($null -ne $blankRows -and [int]$blankRows.errors -gt 0)
+    if ($null -ne $errorListError -and $null -ne $el.data -and $null -ne $el.data.PSObject.Properties['comReason'] -and
+        [string]$el.data.comReason -match '^(expected-errors-none-read|fewer-errors-than-build-summary|com-read-failed:(list-changing|count-))') { $noCount = $true }
+    if ($noCount) { $errorCount = $null }
     # Warnings: also drop rows without a file (the XAE build-summary row "... build for platform ...
     # failed" is listed as a Warning without project/file/line and survives the next successful build).
     $codeWarnings = @($warningItems | Where-Object { -not (Test-TcLibraryManagerItem $_) -and -not [string]::IsNullOrWhiteSpace([string]$_.file) -and -not (Test-TcProjectSettingWarningRow $_) })
@@ -282,5 +308,6 @@
         errorsTotal        = $(if ($null -ne $rowCap) { [int]$rowCap.errorsTotal } else { $null })
         warningsTotal      = $(if ($null -ne $rowCap) { [int]$rowCap.warningsTotal } else { $null })
         comRead            = $elComRead
+        blankRows          = $blankRows
     }
 }

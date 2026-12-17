@@ -134,7 +134,7 @@ $consentNotes['SetTcComParameter'] = $consentRuntimeNote.Replace('Any other targ
 # Per-tool timeouts in ms (Node side kills and restarts the bridge when exceeded).
 $defaultTimeoutMs = 120000
 $timeoutOverrides = @{
-    'BuildProject'   = 735000   # default TimeoutSec 600 + 135 s (Error List 30 s + readbacks, #107 / #138; pre-build modal gate up to 130 s with ModalScanTimeoutSec 60, #352; mcp-server/lib/tools.js TOOL_GRACE_MS)
+    'BuildProject'   = 850000   # default TimeoutSec 600 + 250 s (Error List wait 30 s + read 75 s + readbacks 15 s, #107 / #138 / #345; pre-build modal gate up to 130 s with ModalScanTimeoutSec 60, #352; mcp-server/lib/tools.js TOOL_GRACE_MS)
     'CleanProject'   = 360000   # default TimeoutSec 300 + 60 s (Error List after a failed clean; lib/tools.js TOOL_GRACE_MS, #138)
     'CheckAllObjects' = 600000
     'GenerateBootProject' = 600000

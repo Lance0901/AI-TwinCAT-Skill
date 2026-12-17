@@ -37,7 +37,7 @@
 // Rows that arrive during the read (re #345, measured 2026-12-16 on UmRT, one log row per 7.7 s, about 448 rows: 9 of 10 builds ended in
 // severity-isolation-mismatch by ONE row after two full rounds of 8-10 s each). What each check is for:
 //   StableCount, SameRows   a Count / list that has not followed the flag change yet
-//   Count after the rows    the list changed while its rows were read
+//   two readings the same   the IDE clears the list and fills it again while it is read: ReadTwice (rows without text, index errors, a Count that changes)
 //   sum == all-on count     a lag that stayed hidden (a list too short, e.g. empty), and rows that arrived between two reads
 // The last one cannot tell a lag from a new row. So when the sum does not fit, the all-on count is read AGAIN:
 //   (1) it grew and the sum fits it now: every row that arrived was seen by the read of its severity, nothing is missing. A missed row makes
@@ -87,6 +87,10 @@ namespace TcAutomation
         public bool ConfirmErrors = false; // true (a build): when rows arrive during the read the Error rows are read twice and may stand without the sum check; see the header
         public int ConfirmMinMs = 0;       // how long the Error view must have been shown in the second look before its rows are counted and read
         public bool ConfirmAlways = false; // the second look is always done, also when the sum fits (the list never stood still before the read)
+        public int ErrorsMaxMs = 0;        // the Error rows must be read this long after the start at the latest (0 = the cap alone limits it); $script:TcErrorListErrorsMaxMs
+        public int RetryMs = 0;            // pause before the list is read again because it was not whole; $script:TcErrorListRetryMs
+        public bool ErrorsExpected = false; // the caller knows there are Error rows (a failed check / build): none is never the answer
+        public int ZeroHoldMs = 0;         // a list without rows must stay so for so long before it is believed (0 = two readings); $script:TcErrorListZeroHoldMs
         public int MaxRowsPerSeverity = 0; // > 0: at most this many rows are fetched per severity (the first ones); the COUNT stays the full one, *Truncated says rows were left (re #345: 500)
     }
 
@@ -134,7 +138,16 @@ namespace TcAutomation
         public bool WarningsComplete;// every warning row was fetched, or warnings were not asked for (counted only)
         public bool MessagesComplete;// same for messages
         public bool ErrorsConfirmed; // the Error rows were read twice, from two button changes, with the same result (ConfirmErrors); the sum need not fit AllCount then
+        public bool OthersUnfinished;// the time was over before the warnings / messages were read: *Complete say which, the three counts were not added up
         public bool WarningsChanged; // rows arrived during every pass over the warnings (ConfirmErrors only): Warnings is what the last pass read, WarningCount the count after it
+        public int BlankErrors;      // Error rows that still had no text when the read gave up on them (Reason 'blank-error-rows')
+        public int BlankWarnings;    // same for warnings: WarningsComplete is false then, the read goes on
+        public int BlankMessages;    // same for messages
+        public int BlankSeen;        // the most rows from the first one without text to the end of the list that a pass met, also when all rows were read in the end
+        public double BlankWaitMs;   // time spent on reading again because of rows without text, index errors or a list that was cleared
+        public int IndexErrors;      // passes over the rows that ended with an index error (the list had become shorter)
+        public int FalseZeros;       // how often a Count of 0 did not last (ZeroHoldMs)
+        public double ZeroHeldMs;    // time spent on watching a Count of 0
         public bool ErrorsTruncated;   // the error rows were capped (MaxRowsPerSeverity): ErrorCount is the full count, Errors holds the first rows
         public bool WarningsTruncated; // same for warnings
         public bool MessagesTruncated; // same for messages
@@ -168,6 +181,7 @@ namespace TcAutomation
         public int EndCount;         // last Count
         public int Polls;
         public double WaitedMs;
+        public int BusyRetries;      // calls the busy IDE rejected and that were made again
         public string Caption;
         public bool[] FlagsBefore = new bool[3];   // ShowErrors / ShowWarnings / ShowMessages of the user's view while it was counted (read only, never written)
         public bool FlagsRead;
@@ -203,6 +217,9 @@ namespace TcAutomation
         public int FlagSets, Counts, Rows, Sleeps, Refilters, RowPasses;
         public double FlagSetMs, CountMs, RowMs, SleepMs, RefilterMs;
         public int LastCount = -1;   // of the current stage
+        public int BlankSeen;        // see ErrorListComResult
+        public double BlankWaitMs, ZeroHeldMs;
+        public int IndexErrors, FalseZeros;
         bool dirty;   // a flag was written since the last Count: the next Count pays the refilter
         public readonly Stopwatch Clock = Stopwatch.StartNew();
         readonly List<ErrorListComStage> stages;
@@ -288,6 +305,7 @@ namespace TcAutomation
             public bool Over { get { return sw.ElapsedMilliseconds > limit - reserve; } }
             // rows that are fetched get time of their own, up to the hard cap (the fixed work stays on MaxMs)
             public void Extend(long ms) { limit = Math.Min(cap, limit + Math.Max(0L, ms)); }
+            public double LeftToCap { get { return Math.Max(0.0, (double)(cap - reserve - sw.ElapsedMilliseconds)); } }
             public int Limit { get { return (int)Math.Min((long)int.MaxValue, limit); } }
         }
 
@@ -326,87 +344,235 @@ namespace TcAutomation
             }
         }
 
-        // Rows go into 'into' as they are read: a timeout leaves what was read in the list (Partial), it is not thrown away.
-        // The rows belong to the ErrorItems of the last Count (StableCount just read it twice equal): no Count before the rows.
-        // Returns true when the rows were capped (count > MaxRowsPerSeverity): only the first MaxRowsPerSeverity rows are fetched.
-        static bool ReadRows(TimedSource s, int count, List<ErrorListComRow> into, ErrorListComOptions o, Budget b)
+        // Count() == 0 is also what the list shows for a moment when the IDE clears it and fills it again (measured 2026-12-17 after CheckAllObjects: 15 of 43
+        // counts that were equal twice, 100 ms apart, were 0 with rows in the list). With 'hold' a 0 is taken only after every Count for ZeroHoldMs was 0.
+        static int SettledCount(TimedSource s, ErrorListComOptions o, Budget b, bool hold)
         {
-            int fetch = count;
-            bool capped = o.MaxRowsPerSeverity > 0 && count > o.MaxRowsPerSeverity;
-            if (capped) fetch = o.MaxRowsPerSeverity;
-            b.Extend((long)fetch * o.PerRowMs);
-            s.RowPasses++;
-            for (int i = 1; i <= fetch; i++)   // 1-based, inclusive
+            int c = StableCount(s, o.SettleMs, b);
+            if (c != 0 || !hold || o.ZeroHoldMs <= 0) return c;
+            double start = s.Clock.Elapsed.TotalMilliseconds;
+            double from = start;
+            try
             {
-                if (b.Over) throw new ReasonException("timeout");
-                into.Add(s.RowAt(i, o.ReadLevel));
+                while (true)
+                {
+                    double left = o.ZeroHoldMs - (s.Clock.Elapsed.TotalMilliseconds - from);
+                    if (left <= 0) return 0;
+                    if (b.Over) throw new ReasonException("timeout");
+                    double before = s.Clock.Elapsed.TotalMilliseconds;
+                    s.Sleep((int)Math.Max(1.0, Math.Min((double)o.SettleMs, left)));
+                    c = s.Count();
+                    b.Extend((long)(s.Clock.Elapsed.TotalMilliseconds - before) + 1);
+                    if (c == 0) continue;
+                    s.FalseZeros++;
+                    c = StableCount(s, o.SettleMs, b);
+                    if (c != 0) return c;
+                    from = s.Clock.Elapsed.TotalMilliseconds;
+                }
             }
-            // the list must not have changed while it was being read
-            if (s.Count() != count) throw new ReasonException("count-changed");
-            return capped;
+            finally { s.ZeroHeldMs += s.Clock.Elapsed.TotalMilliseconds - start; }
         }
 
+        // 0x80131508 (COR_E_INDEXOUTOFRANGE, measured: 34 of 92 times right after a new ErrorItems was taken), DISP_E_BADINDEX, and what .NET makes of an index
+        // that is too high: the list became shorter than the Count said.
+        static bool IsIndexError(Exception ex)
+        {
+            uint hr = unchecked((uint)ex.HResult);
+            return ex is IndexOutOfRangeException || ex is ArgumentException || hr == 0x80131508u || hr == 0x8002000Bu || hr == 0x80131502u || hr == 0x80070057u;
+        }
+
+        // One reading of the list: a new ErrorItems (Count takes it), all rows from the first one, the Count of another new ErrorItems.
+        // Returns null when that is one whole list, else what was wrong: "blank" (a row without text), "index" (the list was shorter than its Count),
+        // "shrunk" / "grew" (the Count after the rows). 'stopAtBlank': nothing after the first empty row is needed, the reading does not count anyway.
+        // Rows go into 'into' as they are read: a timeout leaves what was read in the list (Partial), it is not thrown away.
+        static string Pass(TimedSource s, List<ErrorListComRow> into, ErrorListComOptions o, Budget b, bool stopAtBlank, out int count)
+        {
+            count = s.Count();
+            into.Clear();
+            int fetch = o.MaxRowsPerSeverity > 0 ? Math.Min(count, o.MaxRowsPerSeverity) : count;
+            b.Extend((long)fetch * o.PerRowMs);
+            s.RowPasses++;
+            string wrong = null;
+            try
+            {
+                for (int i = 1; i <= fetch; i++)   // 1-based, inclusive
+                {
+                    if (b.Over) throw new ReasonException("timeout");
+                    var row = s.RowAt(i, o.ReadLevel);
+                    into.Add(row);
+                    if (!IsBlank(row) || wrong != null) continue;
+                    wrong = "blank";
+                    s.BlankSeen = Math.Max(s.BlankSeen, fetch - i + 1);
+                    if (stopAtBlank) break;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!IsIndexError(ex)) throw;
+                s.IndexErrors++;
+                wrong = "index";
+            }
+            int after = s.Count();
+            if (count == 0 && after > 0) s.FalseZeros++;
+            if (wrong != null) return wrong;
+            return after == count ? null : (after > count && count > 0 ? "grew" : "shrunk");
+        }
+
+        // Reads the list of the view until two readings in a row are whole and the same, row by row. The IDE clears the list and fills it again while it is
+        // read, the reading itself seems to start that (measured 2026-12-17, VS2022 + XAE 4026, after CheckAllObjects): the rows of an ErrorItems taken before are
+        // empty from one row on and stay empty (129 of 129 second looks at the same object). Read like this, 10 of 10 lists with rows ended with exactly
+        // the rows of the reference, after 3.3 s to 15.6 s; a fixed wait before the reading did not help.
+        // Returns the reason when 'until' (Clock) or the budget is over first, null when the list was read.
+        //   expectRows   the caller knows there are rows: 0 is never the answer
+        //   previous     the rows of the view before: a list equal to them is that view, the buttons have not reached the list yet
+        //   mayGrow      (warnings / messages of a build) rows that keep arriving end it: changed = true, 'into' is what was read, the count is the one after it
+        // Two empty readings in a row are no proof: a Count stood at 0 in 15 of 43 double checks 100 ms apart, with rows in the list. Every reading for
+        // zeroHoldMs must be empty (always for the Error rows; for the others when the all-on count leaves rows for them).
+        static string ReadTwice(TimedSource s, List<ErrorListComRow> into, List<ErrorListComRow> previous, ErrorListComOptions o, Budget b, double until, int zeroHoldMs, bool expectRows, bool mayGrow, out int count, out int blankLeft, out bool changed)
+        {
+            changed = false;
+            blankLeft = 0;
+            count = -1;
+            double start = s.Clock.Elapsed.TotalMilliseconds;
+            double zeroFrom = -1, trouble = -1;
+            int lagged = 0, grew = 0, lastCount = -1, known = -1;   // known: the last Count that was not 0
+            List<ErrorListComRow> last = null;
+            var best = new List<ErrorListComRow>();
+            string wrong = null;
+            try
+            {
+                StableCount(s, o.SettleMs, b);
+                while (true)
+                {
+                    double passFrom = s.Clock.Elapsed.TotalMilliseconds;
+                    int blankBefore = s.BlankSeen;
+                    s.BlankSeen = 0;
+                    try { wrong = Pass(s, into, o, b, true, out count); blankLeft = s.BlankSeen; }
+                    finally { s.BlankSeen = Math.Max(s.BlankSeen, blankBefore); }
+                    if (count > 0) { known = count; if (zeroFrom >= 0) s.FalseZeros++; }
+                    int pause = o.RetryMs;
+                    if (wrong == null && count == 0 && !expectRows)
+                    {
+                        if (zeroFrom < 0) zeroFrom = passFrom;
+                        double held = s.Clock.Elapsed.TotalMilliseconds - zeroFrom;
+                        if (last != null && last.Count == 0 && held >= zeroHoldMs) { s.ZeroHeldMs += held; return null; }
+                        last = new List<ErrorListComRow>();
+                        wrong = "unproven";
+                        pause = o.SettleMs;
+                    }
+                    else if (wrong == null && count > 0)
+                    {
+                        zeroFrom = -1;
+                        if (previous != null && SameRows(into, previous))
+                        {
+                            if (lagged++ >= 3) throw new ReasonException("flags-not-effective");
+                            last = null;
+                            pause = o.SettleMs;
+                        }
+                        else
+                        {
+                            if (last != null && lastCount == count && SameRows(into, last)) return null;   // the Count too: with a row cap the rows are only the first ones
+                            last = new List<ErrorListComRow>(into);
+                            lastCount = count;
+                            // a short list is read in a few ms: not twice in the same moment
+                            pause = (int)Math.Max(0.0, o.SettleMs - (s.Clock.Elapsed.TotalMilliseconds - passFrom));
+                        }
+                        wrong = "unproven";
+                    }
+                    else
+                    {
+                        if (wrong == null) wrong = "none";
+                        last = null;
+                        zeroFrom = -1;
+                        if (trouble < 0) trouble = passFrom;
+                        if (wrong == "grew" && ++grew >= 2 && mayGrow && (previous == null || !SameRows(into, previous))) { changed = true; count = s.LastCount; return null; }
+                    }
+                    if (Filled(into) > Filled(best)) best = new List<ErrorListComRow>(into);
+                    if (s.Clock.Elapsed.TotalMilliseconds + pause >= until) break;
+                    if (pause > 0) { s.Sleep(pause); b.Extend(pause); }
+                }
+                // given up. An empty row ended the last reading: one more to the end says how many there are (and which rows have text)
+                if (wrong == "blank")
+                {
+                    int c;
+                    if (Pass(s, into, o, b, false, out c) == "blank") { blankLeft = BlankCount(into); known = c; }
+                }
+                else blankLeft = 0;
+            }
+            catch (ReasonException ex)
+            {
+                if (ex.Reason != "timeout") throw;
+                if (wrong != "blank") { wrong = grew > 0 ? "grew" : "timeout"; blankLeft = 0; }
+            }
+            finally
+            {
+                if (trouble >= 0) s.BlankWaitMs += s.Clock.Elapsed.TotalMilliseconds - trouble;
+            }
+            if (Filled(best) > Filled(into)) { into.Clear(); into.AddRange(best); }
+            if (count <= 0 || wrong == "blank") count = known;
+            switch (wrong)
+            {
+                case "blank": return "blank-rows";
+                case "none": return "expected-errors-none-read";
+                case "index": case "shrunk": return "list-changing";
+                case "timeout": return "timeout";
+                default: return "count-unstable";
+            }
+        }
+
+        static int Filled(List<ErrorListComRow> rows) { return rows.Count - BlankCount(rows); }
+
+        // A row without text was not read, whatever else it has.
+        static bool IsBlank(ErrorListComRow r) { return string.IsNullOrWhiteSpace(r.Description); }
+
+        static int BlankCount(List<ErrorListComRow> rows)
+        {
+            int n = 0;
+            foreach (var r in rows) if (IsBlank(r)) n++;
+            return n;
+        }
+
+        // Two lists with a row without text are never the same: nothing is known about that row.
         static bool SameRows(List<ErrorListComRow> a, List<ErrorListComRow> b)
         {
             if (a.Count != b.Count) return false;
             for (int i = 0; i < a.Count; i++)
-                if (a[i].Description != b[i].Description || a[i].FileName != b[i].FileName || a[i].Line != b[i].Line || a[i].Project != b[i].Project) return false;
+                if (IsBlank(a[i]) || IsBlank(b[i]) || a[i].Description != b[i].Description || a[i].FileName != b[i].FileName || a[i].Line != b[i].Line || a[i].Project != b[i].Project) return false;
             return true;
         }
 
-        // Returns the stable count under the given flags; fetches the rows only when 'fetch' (otherwise they are only counted:
-        // the count still enters the isolation sum check). 'previous' = the rows of the isolated read before this one (null for
-        // the first): a non-empty list equal to it is the previous severity's Count that has not followed the flags yet.
-        // A count that is not fetched gets no row proof (the sum check is its proof).
-        // 'mayGrow' (warnings of a build): rows that arrive during the second pass too do not start a third one; the rows read so far and the
-        // new count are returned with changed = true.
-        static int ReadWithFlags(TimedSource s, bool e, bool w, bool m, bool fetch, List<ErrorListComRow> into, List<ErrorListComRow> previous, int previousCount, ErrorListComOptions o, Budget b, bool mayGrow, out bool truncated, out bool changed)
+        // One severity whose rows are not wanted: only its count, which still enters the isolation sum check (the sum check is its proof). A Count equal to the
+        // one of the view before is polled again, a few times (it may not have followed the buttons yet). -1 = no time left for it.
+        static int CountView(TimedSource s, bool w, bool m, int previousCount, ErrorListComOptions o, Budget b, bool holdZero)
         {
-            truncated = false;
-            changed = false;
-            SetFlags(s, e, w, m);
-            int laggedPolls = 0;
-            for (int attempt = 0; attempt < 3; attempt++)
+            SetFlags(s, false, w, m);
+            try
             {
-                int c = StableCount(s, o.SettleMs, b);
-                if (!fetch)
+                int c = SettledCount(s, o, b, holdZero);
+                for (int poll = 0; poll < 3 && c > 0 && c == previousCount; poll++)
                 {
-                    // not fetched: a Count equal to the previous non-empty one is polled again, a few times
-                    if (previous != null && c > 0 && c == previousCount && laggedPolls < 3) { laggedPolls++; s.Sleep(o.SettleMs); attempt--; continue; }
-                    return c;
-                }
-                into.Clear();
-                try { truncated = ReadRows(s, c, into, o, b); }
-                catch (ReasonException ex)
-                {
-                    if (ex.Reason != "count-changed") throw;
-                    if (!mayGrow || attempt < 1 || s.LastCount <= c) continue;
-                    if (previous != null && c > 0 && SameRows(into, previous)) continue;   // the list of the severity before: no reading of this one
-                    changed = true;
-                    truncated = o.MaxRowsPerSeverity > 0 && s.LastCount > o.MaxRowsPerSeverity;
-                    return s.LastCount;
-                }
-                if (previous != null && c > 0 && into.Count == previous.Count && SameRows(into, previous))
-                {
-                    if (laggedPolls++ >= 3) throw new ReasonException("flags-not-effective");
                     s.Sleep(o.SettleMs);
-                    attempt--;
-                    continue;
+                    c = SettledCount(s, o, b, holdZero);
                 }
                 return c;
             }
-            throw new ReasonException("count-unstable");
+            catch (ReasonException ex)
+            {
+                if (ex.Reason != "timeout") throw;
+                s.EndStage(false);
+                return -1;
+            }
         }
 
         // The all-on count after the isolated reads. Lower than 'before': polled a few times more (it may still be the view before), then count-unstable.
         static int AllCountAgain(TimedSource s, int before, ErrorListComOptions o, Budget b)
         {
-            int c = StableCount(s, o.SettleMs, b);
+            int c = SettledCount(s, o, b, before > 0);
             for (int poll = 0; c < before; poll++)
             {
                 if (poll >= 3) throw new ReasonException("count-unstable");
                 s.Sleep(o.SettleMs);
-                c = StableCount(s, o.SettleMs, b);
+                c = SettledCount(s, o, b, true);
             }
             return c;
         }
@@ -414,8 +580,9 @@ namespace TcAutomation
         // The second look at the Error rows: from the all-on view back to errors only, ConfirmMinMs in that view, then the same stable Count and the
         // same rows as before, and the Count still the same one settle interval later. The time runs from the first Count in the view: the IDE
         // filters the list in that call, not when the buttons are written, so a wait before it would prove nothing.
-        static bool ErrorsAreTheSame(TimedSource s, List<ErrorListComRow> first, int count, ErrorListComOptions o, Budget b)
+        static bool ErrorsAreTheSame(TimedSource s, List<ErrorListComRow> first, int count, ErrorListComOptions o, Budget b, out int blank)
         {
+            blank = 0;
             SetFlags(s, true, false, false);
             if (o.ConfirmMinMs > 0)
             {
@@ -427,17 +594,50 @@ namespace TcAutomation
                     s.Sleep((int)Math.Max(1.0, Math.Min(500.0, left)));
                 }
             }
-            for (int poll = 0; StableCount(s, o.SettleMs, b) != count; poll++)   // the view before may still be shown
+            // the view before may still be shown
+            for (int poll = 0; SettledCount(s, o, b, true) != count; poll++)
             {
                 if (poll >= 3) return false;
                 s.Sleep(o.SettleMs);
             }
+            if (count == 0) return true;
+            // the first look read the list twice, one whole reading that equals it is enough here
+            double until = s.Clock.Elapsed.TotalMilliseconds + Math.Min(o.ErrorsMaxMs > 0 ? o.ErrorsMaxMs : double.MaxValue, b.LeftToCap * 0.9);
             var again = new List<ErrorListComRow>();
-            try { ReadRows(s, count, again, o, b); }
-            catch (ReasonException ex) { if (ex.Reason != "count-changed") throw; return false; }
-            if (!SameRows(first, again)) return false;
+            while (true)
+            {
+                int c;
+                string wrong = Pass(s, again, o, b, true, out c);
+                if (wrong == null && c > 0) { if (!SameRows(first, again)) return false; break; }
+                if (wrong == "grew") return false;
+                if (s.Clock.Elapsed.TotalMilliseconds >= until)
+                {
+                    if (wrong != "blank") throw new ReasonException("list-changing");
+                    Pass(s, again, o, b, false, out c);
+                    blank = Math.Max(1, BlankCount(again));
+                    throw new ReasonException("blank-error-rows");
+                }
+                if (o.RetryMs > 0) { s.Sleep(o.RetryMs); b.Extend(o.RetryMs); }
+            }
             s.Sleep(o.SettleMs);
-            return s.Count() == count;
+            return s.Count() == count || SettledCount(s, o, b, true) == count;
+        }
+
+        // RPC_E_CALL_REJECTED / RPC_E_SERVERCALL_RETRYLATER: the IDE is busy (measured 2026-12-17: right after a build). The call is made again until the
+        // limit of the wait is over; everything else (a dead IDE) and a call that is still rejected then goes to the caller.
+        static T WhileBusy<T>(Func<T> call, Stopwatch sw, ErrorListSettleOptions o, ErrorListSettleResult r)
+        {
+            while (true)
+            {
+                try { return call(); }
+                catch (COMException ex)
+                {
+                    uint hr = unchecked((uint)ex.ErrorCode);
+                    if ((hr != 0x80010001u && hr != 0x8001010Au) || sw.ElapsedMilliseconds >= o.MaxWaitMs) throw;
+                }
+                r.BusyRetries++;
+                System.Threading.Thread.Sleep((int)Math.Max(1L, Math.Min(Math.Min(250L, (long)o.PollMs), (long)o.MaxWaitMs - sw.ElapsedMilliseconds)));
+            }
         }
 
         // Waits until the row count of the Error List (as the user's view shows it: no flag is touched, so no refilter) has not changed
@@ -451,20 +651,21 @@ namespace TcAutomation
             var hist = new List<int>();
             try
             {
-                string caption;
-                if (!source.Open(out caption)) { r.Ok = true; r.Skipped = true; r.Settled = true; r.Reason = "no-window"; return r; }
+                string caption = null;
+                if (!WhileBusy(() => source.Open(out caption), sw, o, r)) { r.Ok = true; r.Skipped = true; r.Settled = true; r.Reason = "no-window"; return r; }
                 r.Caption = caption;
                 // the Count below is the count of the user's view: which severities that view shows decides what the wait can see
                 try
                 {
-                    r.FlagsBefore[0] = source.GetFlag(0); r.FlagsBefore[1] = source.GetFlag(1); r.FlagsBefore[2] = source.GetFlag(2);
+                    for (int i = 0; i < 3; i++) { int flag = i; r.FlagsBefore[flag] = WhileBusy(() => source.GetFlag(flag), sw, o, r); }
                     r.FlagsRead = true;
                 }
                 catch (COMException) { }
-                int last = source.Count();
+                int last = WhileBusy(() => source.Count(), sw, o, r);
                 r.StartCount = last; r.EndCount = last; r.Polls = 1;
                 hist.Add(last);
-                long lastChange = 0;
+                // the stable time counts from a Count that was read: nothing is known about the list while the IDE rejected the calls
+                long lastChange = r.BusyRetries > 0 ? sw.ElapsedMilliseconds : 0;
                 while (true)
                 {
                     long now = sw.ElapsedMilliseconds;
@@ -472,8 +673,10 @@ namespace TcAutomation
                     if (now >= o.MaxWaitMs) break;
                     long sleep = Math.Min((long)o.PollMs, (long)o.MaxWaitMs - now);
                     if (sleep > 0) System.Threading.Thread.Sleep((int)sleep);
-                    int c = source.Count();
+                    int busyBefore = r.BusyRetries;
+                    int c = WhileBusy(() => source.Count(), sw, o, r);
                     r.Polls++;
+                    if (r.BusyRetries != busyBefore) lastChange = sw.ElapsedMilliseconds;
                     if (c < last) r.Decreased = true;
                     if (c != last) { last = c; lastChange = sw.ElapsedMilliseconds; if (hist.Count < 40) hist.Add(c); }
                 }
@@ -563,24 +766,60 @@ namespace TcAutomation
                 // three isolated reads, one severity each, no all-off step between them (#336). When the three counts do not add up
                 // to the all-on count (a Count that lagged, or a row that arrived during the read) see the header: second all-on count,
                 // second look at the Error rows (build), else one more round; a second mismatch is left to the caller (severity-isolation-mismatch).
+                double errorsUntil = Math.Min(o.ErrorsMaxMs > 0 ? o.ErrorsMaxMs : double.MaxValue, s.Clock.Elapsed.TotalMilliseconds + budget.LeftToCap * 5 / 6);
+                double othersUntil = s.Clock.Elapsed.TotalMilliseconds + budget.LeftToCap * 0.9;   // the rest: the sum check
                 for (int pass = 0; pass < 2; pass++)
                 {
                     res.Errors.Clear(); res.Warnings.Clear(); res.Messages.Clear();
                     res.ErrorsComplete = false; res.WarningsComplete = false; res.MessagesComplete = false;
                     res.Stage = "errors"; s.BeginStage(res.Stage);
-                    bool ignored, messagesChanged;
-                    res.ErrorCount = ReadWithFlags(s, true, false, false, true, res.Errors, null, -1, o, budget, false, out res.ErrorsTruncated, out ignored);
+                    int blankLeft;
+                    bool ignored;
+                    SetFlags(s, true, false, false);
+                    string why = ReadTwice(s, res.Errors, null, o, budget, errorsUntil, o.ZeroHoldMs, o.ErrorsExpected, false, out res.ErrorCount, out blankLeft, out ignored);
+                    res.BlankErrors = blankLeft;
+                    res.ErrorsTruncated = o.MaxRowsPerSeverity > 0 && res.ErrorCount > o.MaxRowsPerSeverity;
+                    if (why != null) throw new ReasonException(why == "blank-rows" ? "blank-error-rows" : why);
                     res.ErrorsComplete = !res.ErrorsTruncated;
+                    // The Error rows are read. The other two get the time that is left; what is not read of them is said (*Complete) and does not end the read.
+                    res.WarningsChanged = false; res.OthersUnfinished = false;
+                    bool messagesChanged = false;
                     res.Stage = "warnings"; s.BeginStage(res.Stage);
-                    res.WarningCount = ReadWithFlags(s, false, true, false, o.FetchWarnings, res.Warnings, res.Errors, res.ErrorCount, o, budget, o.ConfirmErrors, out res.WarningsTruncated, out res.WarningsChanged);
-                    res.WarningsComplete = !res.WarningsTruncated && !res.WarningsChanged;
+                    bool more = res.AllCount > res.ErrorCount;   // rows are left for the two other views: their Count of 0 must last
+                    if (!o.FetchWarnings) { res.WarningCount = CountView(s, true, false, res.ErrorCount, o, budget, more); res.WarningsComplete = res.WarningCount >= 0; if (!res.WarningsComplete) res.OthersUnfinished = true; }
+                    else
+                    {
+                        SetFlags(s, false, true, false);
+                        why = ReadTwice(s, res.Warnings, res.Errors, o, budget, othersUntil, more ? o.ZeroHoldMs : 0, false, o.ConfirmErrors, out res.WarningCount, out res.BlankWarnings, out res.WarningsChanged);
+                        res.WarningsTruncated = o.MaxRowsPerSeverity > 0 && res.WarningCount > o.MaxRowsPerSeverity;
+                        res.WarningsComplete = why == null && !res.WarningsTruncated && !res.WarningsChanged;
+                        if (why != null) { res.OthersUnfinished = true; s.EndStage(false); }
+                    }
                     res.Stage = "messages"; s.BeginStage(res.Stage);
-                    res.MessageCount = ReadWithFlags(s, false, false, true, o.FetchMessages, res.Messages, o.FetchWarnings ? res.Warnings : null, res.WarningCount, o, budget, o.ConfirmErrors, out res.MessagesTruncated, out messagesChanged);
-                    res.MessagesComplete = !res.MessagesTruncated && !messagesChanged;
+                    more = res.AllCount > res.ErrorCount + res.WarningCount;
+                    if (!o.FetchMessages) { res.MessageCount = CountView(s, false, true, res.WarningCount, o, budget, more); res.MessagesComplete = res.MessageCount >= 0; if (!res.MessagesComplete) res.OthersUnfinished = true; }
+                    else
+                    {
+                        SetFlags(s, false, false, true);
+                        why = ReadTwice(s, res.Messages, o.FetchWarnings ? res.Warnings : null, o, budget, othersUntil, more ? o.ZeroHoldMs : 0, false, o.ConfirmErrors, out res.MessageCount, out res.BlankMessages, out messagesChanged);
+                        res.MessagesTruncated = o.MaxRowsPerSeverity > 0 && res.MessageCount > o.MaxRowsPerSeverity;
+                        res.MessagesComplete = why == null && !res.MessagesTruncated && !messagesChanged;
+                        if (why != null) { res.OthersUnfinished = true; s.EndStage(false); }
+                    }
+                    if (res.OthersUnfinished && !o.ConfirmAlways) break;   // no sum to check
                     int sum = res.ErrorCount + res.WarningCount + res.MessageCount;
                     // false: the sum alone is no proof (rows arrived while the warnings were read, or the list never stood still before)
                     bool sumDecides = !res.WarningsChanged && !messagesChanged && !o.ConfirmAlways;
-                    if (sumDecides && sum == res.AllCount) break;
+                    if (sumDecides && sum == res.AllCount && (sum > 0 || o.ZeroHoldMs <= 0)) break;
+                    if (sumDecides && sum == 0 && res.AllCount == 0)
+                    {
+                        // 0 + 0 + 0 == 0 proves nothing: each Count can have met the moment in which the list was cleared. All three on, and 0 has to last.
+                        res.Stage = "recount"; s.BeginStage(res.Stage);
+                        SetFlags(s, true, true, true);
+                        res.AllCount = SettledCount(s, o, budget, true);
+                        if (res.AllCount == 0 || pass == 1) break;   // pass 1 with rows: the caller sees the mismatch
+                        continue;
+                    }
                     res.Stage = "recount"; s.BeginStage(res.Stage);
                     SetFlags(s, true, true, true);
                     int all = AllCountAgain(s, res.AllCount, o, budget);
@@ -591,7 +830,7 @@ namespace TcAutomation
                     if (looked)
                     {
                         res.Stage = "confirm-errors"; s.BeginStage(res.Stage);
-                        if (ErrorsAreTheSame(s, res.Errors, res.ErrorCount, o, budget)) { res.ErrorsConfirmed = true; res.AllCount = all; break; }
+                        if (ErrorsAreTheSame(s, res.Errors, res.ErrorCount, o, budget, out res.BlankErrors)) { res.ErrorsConfirmed = true; res.AllCount = all; break; }
                     }
                     if (pass == 1)
                     {
@@ -674,6 +913,11 @@ namespace TcAutomation
                 res.Partial = !res.Ok && (res.Errors.Count + res.Warnings.Count + res.Messages.Count) > 0;
                 res.BudgetMs = budget.Limit;
                 s.EndStage(true);
+                res.BlankSeen = s.BlankSeen;
+                res.BlankWaitMs = s.BlankWaitMs;
+                res.IndexErrors = s.IndexErrors;
+                res.FalseZeros = s.FalseZeros;
+                res.ZeroHeldMs = s.ZeroHeldMs;
                 res.Timing = s.Text();
                 res.Ms = s.Clock.Elapsed.TotalMilliseconds;
             }

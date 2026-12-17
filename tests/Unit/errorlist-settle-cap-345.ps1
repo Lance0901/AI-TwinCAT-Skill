@@ -241,14 +241,14 @@ try {
     $d = New-Object TcAutomation.ErrorListSettleOptions
     Check 'A6 defaults: poll 1000 ms, stable 5000 ms, wait limit 30000 ms, 5 sample rows' ($d.PollMs -eq 1000 -and $d.StableMs -eq 5000 -and $d.MaxWaitMs -eq 30000 -and $d.SampleRows -eq 5) (J $d)
     $v = & $mod { @($script:TcErrorListSettlePollMs, $script:TcErrorListSettleStableMs, $script:TcErrorListSettleMaxMs, $script:TcErrorListRowCap, $script:TcBuildErrorListReadTimeoutSec) }
-    Check 'A6 module settings: 1000 / 5000 / 30000 ms, row cap 500, read limit 60 s' ((J $v) -eq '[1000,5000,30000,500,60]') (J $v)
+    Check 'A6 module settings: 1000 / 5000 / 30000 ms, row cap 500, read limit 75 s (60 s for the Error rows)' ((J $v) -eq '[1000,5000,30000,500,75]') (J $v)
 
     # --- B: the row cap ---
     # 3 verdict shapes of the cap, in the reader: errors and warnings capped / only warnings capped / nothing capped
     $s = Reset-Rows -Errors 5 -Warnings 4
     $r = [TcAutomation.Fakes]::Read((New-ReadOptions -Cap 3))
     Check 'B1 cap 3, 5 errors + 4 warnings: ok, the first 3 rows of each, both flagged, the counts are the full ones, the sum check holds' ($r.Ok -and $r.Errors.Count -eq 3 -and $r.Warnings.Count -eq 3 -and $r.ErrorsTruncated -and $r.WarningsTruncated -and -not $r.MessagesTruncated -and $r.ErrorCount -eq 5 -and $r.WarningCount -eq 4 -and $r.AllCount -eq 9 -and $r.Errors[0].Description -eq 'E:e1' -and $r.Errors[2].Description -eq 'E:e3') (J @{ ok = $r.Ok; reason = $r.Reason; e = $r.Errors.Count; w = $r.Warnings.Count; ec = $r.ErrorCount; wc = $r.WarningCount; all = $r.AllCount })
-    Check 'B1 the budget grew with the 6 rows that were fetched, not with the 9 that exist (rows fetched = 6 + flag proofs), stage done' ($r.Stage -eq 'done' -and $s.RowCalls -le 8) (J @{ rowCalls = $s.RowCalls; stage = $r.Stage })
+    Check 'B1 the budget grew with the 6 rows that were fetched, not with the 9 that exist (6 rows, read twice), stage done' ($r.Stage -eq 'done' -and $s.RowCalls -eq 12) (J @{ rowCalls = $s.RowCalls; stage = $r.Stage })
 
     $s = Reset-Rows -Errors 2 -Warnings 4
     $r = [TcAutomation.Fakes]::Read((New-ReadOptions -Cap 3))
@@ -282,24 +282,25 @@ try {
     $r = [TcAutomation.Fakes]::Read($o)
     $w = Stage $r 'warnings'
     Check 'S1 long list (2 errors, 2000 warnings, 300 messages) with the cap of Build-TcProject: ok, stages in order, each with its count' ($r.Ok -and (Names $r) -eq 'open,all-count,errors,warnings,messages,restore' -and (Stage $r 'all-count').Count -eq 2302 -and (Stage $r 'errors').Count -eq 2 -and $w.Count -eq 2000 -and (Stage $r 'messages').Count -eq 300) (J $r.Stages)
-    Check 'S1 the warnings stage read 500 rows in one pass, the messages were only counted, every stage complete' ($w.RowsRead -eq 500 -and $w.RowPasses -eq 1 -and (Stage $r 'messages').RowsRead -eq 0 -and @($r.Stages | Where-Object { -not $_.Complete }).Count -eq 0) (J $r.Stages)
+    Check 'S1 the warnings stage read 500 rows twice, the messages were only counted, every stage complete' ($w.RowsRead -eq 1000 -and $w.RowPasses -eq 2 -and (Stage $r 'messages').RowsRead -eq 0 -and @($r.Stages | Where-Object { -not $_.Complete }).Count -eq 0) (J $r.Stages)
     $s = Reset-Rows -Errors 2 -Warnings 2000
     $s.RowDelayMs = 2
     $o = New-ReadOptions -Cap 0; $o.MaxMs = 400; $o.CapMs = 400
     $r = [TcAutomation.Fakes]::Read($o)
     $w = Stage $r 'warnings'
-    Check 'S2 the same list without a cap and 2 ms per row in 400 ms: timeout, the errors stage is complete, the warnings stage is not, its count says 2000 and how many rows were read' (-not $r.Ok -and $r.Reason -eq 'timeout' -and $r.Stage -eq 'warnings' -and (Stage $r 'errors').Complete -and -not $w.Complete -and $w.Count -eq 2000 -and $w.RowsRead -gt 0 -and $w.RowsRead -lt 2000 -and $w.RowsRead -eq $r.Warnings.Count) (J $r.Stages)
-    Check 'S2 the time is in the rows of that stage (rowMs is most of the stage and of the read), no stage after it except the restore' ($w.RowMs -gt 0.6 * $w.Ms -and $w.Ms -gt 0.5 * $r.Ms -and (Names $r) -eq 'open,all-count,errors,warnings,restore') (J @{ ms = $r.Ms; stages = $r.Stages })
+    Check 'S2 the same list without a cap and 2 ms per row in 400 ms: the Error rows stand, warnings not read in time (othersUnfinished), the errors stage is complete, the warnings stage is not, its count says 2000 and how many rows were read' ($r.Ok -and $r.ErrorsComplete -and $r.OthersUnfinished -and -not $r.WarningsComplete -and (Stage $r 'errors').Complete -and -not $w.Complete -and $w.Count -eq 2000 -and $w.RowsRead -gt 0 -and $w.RowsRead -lt 2000 -and $w.RowsRead -eq $r.Warnings.Count) (J $r.Stages)
+    Check 'S2 the time is in the rows of that stage (rowMs is most of the stage and of the read)' ($w.RowMs -gt 0.6 * $w.Ms -and $w.Ms -gt 0.5 * $r.Ms) (J @{ ms = $r.Ms; stages = $r.Stages })
     $sum = 0.0; foreach ($x in $r.Stages) { $sum += $x.Ms }
     Check 'S2 the stages add up to the whole read (readMs), nothing is left unexplained' ([Math]::Abs($sum - $r.Ms) -lt 50) "sum=$sum ms=$($r.Ms)"
     # a timeout in every stage: the Count of that view is slow (the IDE filters the list again after a button change)
-    foreach ($case in @(@(3, 'all-count', 'open,all-count,restore'), @(0, 'errors', 'open,all-count,errors,restore'), @(1, 'warnings', 'open,all-count,errors,warnings,restore'), @(2, 'messages', 'open,all-count,errors,warnings,messages,restore'))) {
+    # (in warnings / messages it does not end the read: the Error rows stand)
+    foreach ($case in @(@(3, 'all-count', 'open,all-count,restore'), @(0, 'errors', 'open,all-count,errors,restore'), @(1, 'warnings', 'open,all-count,errors,warnings,messages,restore'), @(2, 'messages', 'open,all-count,errors,warnings,messages,restore'))) {
         $s = Reset-Rows -Errors 2 -Warnings 3
         $s.Messages = 4; $s.SlowView = $case[0]; $s.CountDelayMs = 400
         $o = New-ReadOptions; $o.MaxMs = 300; $o.CapMs = 300
         $r = [TcAutomation.Fakes]::Read($o)
         $x = Stage $r $case[1]
-        Check "S3 timeout in '$($case[1])': named by stage, that stage has the time in Count (>= 390 ms, no row time), the stages before it are complete" (-not $r.Ok -and $r.Reason -eq 'timeout' -and $r.Stage -eq $case[1] -and (Names $r) -eq $case[2] -and -not $x.Complete -and $x.CountMs -ge 390 -and $x.RowMs -lt 100 -and @($r.Stages | Where-Object { -not $_.Complete }).Count -eq 1) (J $r.Stages)
+        Check "S3 timeout in '$($case[1])': named by stage, that stage has the time in Count (>= 390 ms, no row time), the stages before it are complete" ($(if ($case[0] -in 1, 2) { $r.Ok -and $r.OthersUnfinished -and $r.ErrorsComplete -and -not $r.MessagesComplete } else { -not $r.Ok -and $r.Reason -eq 'timeout' -and $r.Stage -eq $case[1] }) -and (Names $r) -eq $case[2] -and -not $x.Complete -and $x.CountMs -ge 390 -and $x.RowMs -lt 100 -and @($r.Stages | Where-Object { -not $_.Complete })[0].Name -eq $case[1]) (J $r.Stages)
         if ($case[0] -ne 3) { Check "S3 '$($case[1])': the slow Count is the one after the button change (refilterMs)" ($x.Refilters -ge 1 -and $x.RefilterMs -ge 390) (J $x) }
     }
     # the case of the real machine (pr343d-verify KS2/27-c2: rows=1521 for 521 rows shown, 34 of 38 s): rows that keep arriving
@@ -307,7 +308,7 @@ try {
     $s.InsertWarnings = $true; $s.InsertAtRowCall = 5; $s.InsertEvery = 10
     $r = [TcAutomation.Fakes]::Read((New-ReadOptions))
     $w = Stage $r 'warnings'
-    Check 'S4 a row arrives during every pass: count-unstable, the warnings stage shows 3 passes and all rows of all passes, not only the last' (-not $r.Ok -and $r.Reason -eq 'count-unstable' -and $w.RowPasses -eq 3 -and $w.RowsRead -gt 2 * $r.Warnings.Count) (J $r.Stages)
+    Check 'S4 a warning arrives during every reading: the Error rows stand, warnings not complete, the stage shows all readings and all their rows, not only the last' ($r.Ok -and $r.ErrorsComplete -and $r.OthersUnfinished -and -not $r.WarningsComplete -and $w.RowPasses -gt 3 -and $w.RowsRead -gt 2 * $r.Warnings.Count) (J $r.Stages)
 
     # S5: every field of the stages adds up to the total in the timing text (a stage holds its own share, not a running total), also when the
     # sum of the three severities does not fit the all-on count and everything is read once more
@@ -733,11 +734,11 @@ try {
     $r = Build-TcProject -WarningAction SilentlyContinue
     Check 'E1c a timeout (not count-*) stays as before: success, errorListError ERRORLIST_UNAVAILABLE, CODE_NOT_VERIFIED, completeBuild false' ($r.success -and $r.data.completeBuild -eq $false -and $r.data.errorListError -eq 'ERRORLIST_UNAVAILABLE' -and @($r.data.warningCodes) -contains 'CODE_NOT_VERIFIED' -and $r.data.errorListComRead.stage -eq 'warnings') (J @{ ok = $r.success; code = $r.error.code; cb = $r.data.completeBuild })
 
-    # E2: settled -> the read gets the 60 s limit and the 500 row cap; clean list -> success as before
+    # E2: settled -> the read gets the 75 s limit and the 500 row cap; clean list -> success as before
     Set-Scenario @() @() 0
     $r = Build-TcProject -WarningAction SilentlyContinue
     $seen = Get-Seen
-    Check 'E2 settled list: read with TimeoutSec 60 and row cap 500, build success, completeBuild true' ($r.success -and $r.data.completeBuild -eq $true -and $seen.TimeoutSec -eq 60 -and $seen.Cap -eq 500) (J @{ seen = $seen; ok = $r.success })
+    Check 'E2 settled list: read with TimeoutSec 75 and row cap 500, build success, completeBuild true' ($r.success -and $r.data.completeBuild -eq $true -and $seen.TimeoutSec -eq 75 -and $seen.Cap -eq 500) (J @{ seen = $seen; ok = $r.success })
     Check 'E2 the wait is reported (errorListSettle.settled)' ($r.data.errorListSettle.settled -eq $true -and $r.data.errorListSettle.waitedMs -eq 5000) (J $r.data.errorListSettle)
     $skipped = [PSCustomObject]@{ ok = $true; skipped = $true; settled = $true; reason = 'no-window'; error = ''; startCount = $null; endCount = $null; polls = 0; waitedMs = 0; counts = ''; newRows = @() }
     Set-Scenario @() @() 0 $null $skipped

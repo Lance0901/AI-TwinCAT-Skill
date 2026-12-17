@@ -98,7 +98,7 @@
         LIBRARY_UNRESOLVED, then CODE_NOT_VERIFIED (both, #56).
         data.errors          number of CODE errors (errorItems with category 'code'); Library
                              Manager rows are not counted (fallback when the Error List is not
-                             readable: failedProjects)
+                             readable: failedProjects; $null when Error rows came back without text, re #345)
         data.libraryErrors   number of library errors (category 'library'; $null when the Error
                              List is not readable) - missing / unresolved libraries, they do not
                              decide buildSucceeded
@@ -189,7 +189,9 @@
                              severities read one at a time do not add up to the all-flags count but the error rows equal the
                              error count of this build's summary. Does not affect codeVerified / completeBuild
         data.errorListSettle the wait before the read: settled, waitedMs, startCount / endCount, counts (the different counts seen),
-                             countBefore (rows before the build, $null = unreadable), flagsBefore (re #345)
+                             countBefore (rows before the build, $null = unreadable), flagsBefore, busyRetries (re #345)
+        data.errorListBlankRows  only when rows came back without text (re #345): { errors; warnings; messages = still empty at the end; seen =
+                             the most one pass met; waitedMs }. errors > 0: not read (errorListError ERRORLIST_UNVERIFIED, codeVerified $null)
         data.errorListComRead  how the list was read (stages), when that read failed or left the warnings incomplete (re #345)
         data.scanCleanupWarning  only when Get-TcBuildErrors dropped leftover timed-out UIA scans (#75); when one may still
                              be running the Error List is not read in that call (errorListError = ERRORLIST_UNAVAILABLE, codeVerified = $null)
@@ -701,6 +703,7 @@
             if ($null -ne $els) {
                 $nsData | Add-Member -NotePropertyName 'errorListFallbackReason' -NotePropertyValue ([string]$els.errorListFallbackReason)
                 if ($null -ne $els.comRead) { $nsData | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
+                if ($null -ne $els.blankRows) { $nsData | Add-Member -NotePropertyName 'errorListBlankRows' -NotePropertyValue $els.blankRows }
             }
             & $recordUnverified 'ERRORLIST_NOT_SETTLED' $nsData
             $newText = @($nsData.newRows | Select-Object -First 3 | ForEach-Object { "[$($_.category)] $($_.text)" }) -join ' | '
@@ -731,6 +734,7 @@
                 errorListSettle = [PSCustomObject]@{ settled = [bool]$settle.settled; skipped = [bool]$settle.skipped; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore; countBefore = $rowsBefore }
             }
             if ($null -ne $els.comRead) { $nsData | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
+            if ($null -ne $els.blankRows) { $nsData | Add-Member -NotePropertyName 'errorListBlankRows' -NotePropertyValue $els.blankRows }
             & $recordUnverified 'ERRORLIST_NOT_SETTLED' $nsData
             return New-TcResult -Success $false -ErrorCode 'ERRORLIST_NOT_SETTLED' -Hint (Get-TcErrorHint -Code 'ERRORLIST_NOT_SETTLED') -Data $nsData `
                 -ErrorMessage "ERRORLIST_NOT_SETTLED: the build is over, the Error List stood still for a while but kept getting rows while it was read ($([string]$els.errorListFallbackReason); $nsStart -> $nsEnd rows), so it was not read and the PLC code is not verified (codeVerified = null, completeBuild = false)."
@@ -743,7 +747,7 @@
         $severityUnknown = $els.severityUnknown
         $unclassifiedCount = $els.unclassifiedCount
         if ($null -ne $errorListError) {
-            Write-Verbose "Build-TcProject: Error List not readable ($($els.errorListMessage)); errors falls back to LastBuildInfo."
+            Write-Verbose "Build-TcProject: Error List not readable ($($els.errorListMessage)); errors falls back to LastBuildInfo (null when Error rows came back without text)."
         }
         $codeErrors = $els.codeErrors
         $libraryErrorItems = $els.libraryErrorItems
@@ -941,6 +945,7 @@
         # item 88: which source the Error List came from, and why COM was not used when UIA read it
         if ($null -ne $els.errorListSource) { $data | Add-Member -NotePropertyName 'errorListSource' -NotePropertyValue $els.errorListSource }
         if ($null -ne $els.errorListFallbackReason) { $data | Add-Member -NotePropertyName 'errorListFallbackReason' -NotePropertyValue $els.errorListFallbackReason }
+        if ($null -ne $els.blankRows) { $data | Add-Member -NotePropertyName 'errorListBlankRows' -NotePropertyValue $els.blankRows }
         if ($els.incomplete) { $data | Add-Member -NotePropertyName 'missingRows' -NotePropertyValue @($els.missingRows) }
         if ($null -ne $els.errorListNote) { $data | Add-Member -NotePropertyName 'errorListNote' -NotePropertyValue $els.errorListNote }
         # re #345: rows that were read are capped per severity; counts / errorsTotal / warningsTotal are the full numbers
@@ -949,7 +954,7 @@
             if ($els.warningsTruncated) { $data | Add-Member -NotePropertyName 'warningItemsTruncated' -NotePropertyValue $true }
             if ($els.errorsTruncated) { $data | Add-Member -NotePropertyName 'errorItemsTruncated' -NotePropertyValue $true }
         }
-        if (-not $settle.skipped) { $data | Add-Member -NotePropertyName 'errorListSettle' -NotePropertyValue ([PSCustomObject]@{ settled = [bool]$settle.settled; flagsBefore = $settle.flagsBefore; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; counts = $settle.counts; countBefore = $rowsBefore; error = $(if ($settle.ok) { $null } else { "$($settle.reason): $($settle.error)" }) }) }
+        if (-not $settle.skipped) { $data | Add-Member -NotePropertyName 'errorListSettle' -NotePropertyValue ([PSCustomObject]@{ settled = [bool]$settle.settled; flagsBefore = $settle.flagsBefore; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; counts = $settle.counts; countBefore = $rowsBefore; busyRetries = $(if ($null -ne $settle.PSObject.Properties['busyRetries']) { $settle.busyRetries } else { 0 }); error = $(if ($settle.ok) { $null } else { "$($settle.reason): $($settle.error)" }) }) }
         if ($null -ne $els.comRead -and ($null -ne $errorListError -or [bool]$els.warningsIncomplete)) { $data | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
         # Leftover timed-out Error List scans that were dropped (#75); on a failed read it also
         # explains ERRORLIST_UNAVAILABLE (codeVerified stays $null then).

@@ -1235,6 +1235,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
   6. 重讀的全開列數比前一次**少** → 放棄(`count-unstable`):清單被清掉、被截斷,或畫面還停在切換前。
   7. **擋不到的**:Errors 畫面停了 5 s 仍然一直少同一列;或少一列的同時剛好多一列 log,加總碰巧相等(這個以前就有)。一般編譯錯誤另有 `LastBuildInfo` 和 build 摘要擋著;**載入錯誤列不在 build 摘要裡,`BuildProject` 沒有別的依據**。要確認沒有載入錯誤,停掉 log 再跑 `CheckAllObjects`。實機會不會發生沒量過。
 - **等待看得到什麼**:等待只讀使用者目前畫面的 `Count`(不寫旗標)。`data.errorListSettle.flagsBefore` 是那時 Errors / Warnings / Messages 三顆按鈕的狀態;被關掉的 severity 變多時等待看不到,所以 `errorListComRead.expected.all` 可能和 `errorListSettle.endCount` 不同。間隔超過 5 s 的 log 也會被當成穩定。
+- **等待時 IDE 忙(re #345)**:IDE 拒絕呼叫(`RPC_E_CALL_REJECTED` 0x80010001、0x8001010A)時,在等待時限內一直重試,`data.errorListSettle.busyRetries` = 重試次數;重試過後,「多久沒變」從重新讀到的那一次算起。到時限還是忙,`data.errorListSettle.error` 有訊息,清單照樣會去讀。實測 2026-12-17:第一次 Build 剛結束時第一個呼叫就被拒絕,舊版立刻放棄。
 - **下一步(照 `error.hint`)**:先讓 log 停下來(`PlcLogout`、把 target 切到 Config,或關掉寫 log 的程式;target 是實機時先問使用者),再重跑 `BuildProject`。`newRows` 的 `category` 都是 `build` 時,等幾秒再重跑。`newRows` 是空的表示讀取途中才變動(上一點),沒有新增列可看,改看 `data.errorListFallbackReason` 和 `data.errorListComRead.stages`(哪一步 `complete = false`)。
 - **讀取失敗時看時間花在哪(re #345)**:`GetBuildErrors` 失敗看 `data.comRead`,`BuildProject` / `CheckAllObjects` 失敗看 `data.errorListComRead`(成功的 `GetBuildErrors` 的 `data.comRead` 也有同樣的時間欄位,可以對照;`BuildProject` 成功但有 `warningsIncomplete` 時也會附 `data.errorListComRead`)。
   - `stage` = 讀取結束在哪一步,`reason` = 為什麼(`timeout` / `count-unstable` / `com-error` ...)。`stage = prepare` 表示還沒開始讀,時限就在準備工作(編譯 helper、`DTE.Version`、讀 Build 窗格)用完。
@@ -1244,8 +1245,8 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
     | 看到 | 意思 |
     |---|---|
-    | `rowMs` 佔大部分、`rowPasses = 1` | 列數太多或 IDE 每列回得慢(`rowMs / rowsRead` = 每列 ms) |
-    | `rowPasses` 2–3、`rowsRead` 是 `count` 的好幾倍 | 讀的時候有新列進來,整段重讀 |
+    | `rowMs` 佔大部分、`rowPasses = 2`(正常就是讀兩輪) | 列數太多或 IDE 每列回得慢(`rowMs / rowsRead` = 每列 ms) |
+    | `rowPasses` 超過 2 | 讀的時候有新列進來,或 IDE 把清單清掉重填,整份重讀 |
     | `refilterMs` 大 | IDE 重新篩選慢 |
     | 某一步 `ms` 遠大於時限 | 單一 COM 呼叫卡在 IDE 裡(時限只在呼叫之間檢查) |
 
@@ -1261,18 +1262,25 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### ERRORLIST_UNVERIFIED
 
 - **現象**:`Get-TcBuildErrors`(預設 `Source=COM`)回 `success = false`、`error.code = ERRORLIST_UNVERIFIED`,`data.source = ErrorList(COM)`、`data.comReason`、`data.uiaFallback = 'off'`。`BuildProject` / `CheckAllObjects` 是 `data.errorListError = ERRORLIST_UNVERIFIED`、`codeVerified = null`、`CODE_NOT_VERIFIED`。
-- **為什麼**:COM 讀到了清單,但證明不了是整份。`comReason` 開頭:`scope-not-entire` / `scope-unknown`(範圍不是整個方案)、`fewer-errors-than-last-build-summary` / `errors-zero-unverified`(單獨呼叫,搜尋框或篩選可能藏了列)、`build-summary-missing` / `fewer-errors-than-build-summary` / `fewer-errors-than-build-pane` / `build-pane-error-not-in-list` / `expected-errors-none-read`(和這次 build 的窗格對不上)、`severity-isolation-mismatch` / `error-level-mismatch`(讀取途中清單變了)。
+- **空白列(`comReason` 開頭 `blank-error-rows`,re #345)**:Error List 的列在,但描述、檔名、專案都是空的。實測 2026-12-17(VS2022 + XAE 4026):`CheckAllObjects` 剛回來時 485 筆錯誤列有 481 筆空白。空白列不算讀到,也不會被歸成舊列(`staleErrorItems`)或 log 列(`runtimeMessages`)。
+  - **原因(實測 2026-12-17,60 多輪讀取)**:讀取期間 IDE 會把清單清掉重填。已拿到的 `ErrorItems` 從某一列起全空,重讀同一個物件沒有用(129 次都空);索引會超出範圍(0x80131508);`Count` 會短暫變 0。固定等待再讀也不可靠(等 30 s 仍遇過)。
+  - **讀法**:每輪重新取 `ErrorItems`、整份讀完、再取一次 `Count`。遇到空白列、索引錯誤或 `Count` 變了就重來,**連續兩輪都完整而且逐列相同**才算讀完(實測 3.3~15.6 s)。讀不到列時,要連續 2 s 都是 0 才算 0 筆。
+  - **時限**:錯誤列 60 s,讀完就回,不會固定等。警告 / 訊息列用剩下的時間,讀不完只標 `WARNINGS_INCOMPLETE`。數字都在 `Get-TcErrorListCom.ps1` 的 `$script:TcErrorListErrorsMaxMs` / `TcErrorListRetryMs` / `TcErrorListZeroHoldMs` / `TcBuildErrorListReadTimeoutSec`。
+  - **已知有錯卻讀到 0 筆**(`CheckAllObjects` 回 False、build 摘要有 error):一直重讀到時限,還是 0 筆就回 `expected-errors-none-read`,`errors = null`,不會是 0。
+  - 到時限還有空白的**錯誤**列:`ERRORLIST_UNVERIFIED`。`BuildProject` 是 `codeVerified = null`、`completeBuild = false`、`errors = null`;`CheckAllObjects` 回 True 時 `passed = null`,回 False 時 `passed = false`、`errors = null`。只剩**警告 / 訊息**列空白:見 `WARNINGS_INCOMPLETE`。
+  - 筆數看 `data.errorListBlankRows`(`GetBuildErrors` 是 `data.comRead.blankRows`):`errors` / `warnings` / `messages` = 最後還空白的筆數,`seen` = 某一輪從第一筆空白到清單最後最多幾筆,`waitedMs` = 重讀花了多久。`data.comRead.listRefilled` 是同一個原因的其他跡象:`indexErrors`、`falseZeros`(0 筆後來又有列)。`seen > 0` 其餘為 0 = 有出現過,後來都讀到了。下一步:重跑;每次都到時限就回報這些數字。
+- **為什麼**:COM 讀到了清單,但證明不了是整份。`comReason` 開頭:`scope-not-entire` / `scope-unknown`(範圍不是整個方案)、`fewer-errors-than-last-build-summary` / `errors-zero-unverified`(單獨呼叫,搜尋框或篩選可能藏了列)、`build-summary-missing` / `fewer-errors-than-build-summary` / `fewer-errors-than-build-pane` / `build-pane-error-not-in-list` / `expected-errors-none-read`(和這次 build 的窗格對不上)、`severity-isolation-mismatch` / `error-level-mismatch` / `com-read-failed:list-changing`(讀取途中清單變了)。
 - **下一步(照 `error.hint`)**:範圍 → 請使用者把 Error List 範圍選回「整個方案」;單獨呼叫證明不了 → 先 `BuildProject`(用這次 build 的摘要驗證)或請使用者清空搜尋框 / 欄位篩選;和窗格對不上 → 清空搜尋框 / 篩選後重跑 `BuildProject`,持續出現回報 `comReason`;清單變動 → IDE 閒下來再讀。**不要把它當成 0 個錯誤**。使用者同意 IDE 被帶到前景時才用 `Source=Auto`。
 
 ### ERRORLIST_UNAVAILABLE
 
 - **COM(預設)**:`data.source = ErrorList(COM)`、`data.comReason` 開頭 `com-read-failed:timeout` / `com-budget-exceeded`(加大 `TimeoutSec`,或 `IncludeWarnings=false`;`data.partial = true` 時 `data.errors` 是已讀到的列,不是整份)、`com-read-failed:flags-*`(按鈕切換沒生效,IDE 忙)、`com-helper-unavailable`(找不到 IDE 的 `EnvDTE.dll`)、`errorlist-create-failed`(沒有 Error List 視窗,背景也建不出來:請使用者開一次 View > Error List)、`com-error`(IDE 忙 / modal dialog:先 `GetIdeModalDialog`)。
-- **為什麼(`Source=Auto` / `UIA`)**:`Get-TcBuildErrors` 的 UI Automation 在 `-TimeoutSec`(預設 30 s)內找不到 Error List(視窗名要是 `Error List` 或 zh-TW VS2022 的 `錯誤清單`,其他語系找不到;視窗被關閉 / auto-hide、IDE pid 未知、UIA 被 modal dialog 卡住)。模組**不會**叫出視窗(PR #332 真機驗證 item 4:`View.ErrorList` 會把最小化的 VS2022 還原並拉到前景,已移除);Error List 要已經在畫面上,auto-hide / 關閉的視窗讀不到(COM 路徑不受影響,會建隱藏分頁)。
+- **為什麼(`Source=Auto` / `UIA`)**:`Get-TcBuildErrors` 的 UI Automation 在 `-TimeoutSec`(預設 75 s)內找不到 Error List(視窗名要是 `Error List` 或 zh-TW VS2022 的 `錯誤清單`,其他語系找不到;視窗被關閉 / auto-hide、IDE pid 未知、UIA 被 modal dialog 卡住)。模組**不會**叫出視窗(PR #332 真機驗證 item 4:`View.ErrorList` 會把最小化的 VS2022 還原並拉到前景,已移除);Error List 要已經在畫面上,auto-hide / 關閉的視窗讀不到(COM 路徑不受影響,會建隱藏分頁)。
 - **下一步**:確認 XAE 主視窗可見、Error List 釘住(不是 auto-hide);手動 View > Error List 後重跑;IDE 若有 dialog 先處理(`Get-TcIdeModalDialog`)。`Build-TcProject` 遇到這個情況不會失敗,只把 `data.errorListError` 設為此 code 並讓 `errors` 退回 `failedProjects`。
 - **逾時之後**:逾時的 scan 會被停下並在下一次 `Get-TcBuildErrors` / `Build-TcProject` 時清掉;thread 還沒停時回本 code 加 `data.scanBusy = true`,停了就照常掃描。#75 之前清理本身會丟 `ArgumentException`(「引數類型不相容」;實測 2026-10-28,PS 5.1.26100.9711:`New-Object` 建的 `List[object]` 被 `@()` 包住會丟,不是整個 5.1.26100 都會),一次逾時就讓同一個 bridge / PowerShell session 的 Build 與 Error List 永久失敗,只能重啟;現在清不掉的項目會被丟棄並在 `Get-TcBuildErrors` / `Build-TcProject` 的 `data.scanCleanupWarning` 註明,不會再卡住。
 - **丟棄的 scan 可能還在跑**:被丟棄的項目若狀態讀不到、或整個清單走不了而被重設,舊 UIA thread 可能還在動 Errors / Warnings / Messages 篩選按鈕。這種情況下**該次呼叫不開新 scan**,回本 code,`data.scanBusy = false`、`data.scanMayBeRunning = true` 並帶 `data.scanCleanupWarning`;`Build-TcProject` 把 `scanCleanupWarning` 帶進自己的 `data`、`errorListError = ERRORLIST_UNAVAILABLE`、`codeVerified = null`(不會算成 verified,#61)。再呼叫一次才照常掃描。殘餘風險:被丟棄的舊 thread 已不再追蹤,第二次呼叫時它若仍在跑,還是可能跟新 scan 搶篩選按鈕(要 UIA thread 卡死、連清理本身也失敗才會發生,且只會出現在已拒絕過一次之後);無法在不追蹤的情況下確認它停了。
 
-- **Build 的 Error List 預算(#107)**:`Build-TcProject` / `Test-TcPlcProject` / `Clear-TcProject` 不論成功或失敗，都給 Error List 完整的 30 s(`$script:TcBuildErrorListTimeoutSec`)。這是上限不是等待，讀完就返回。`Enable-TcConfig` 失敗診斷時讀 Error List,也用同一個預算，但不超過 `-TimeoutSec` 剩下的時間(最少 5 s)。以前成功路徑只給 8 s,而 Error List 的掃描(叫出窗格、切 scope、切 severity、讀 grid)要 16.5–17.8 s:實測 2026-11-03,TwinCAT 3.1 Build 4026、`TcXaeShell.DTE.17.0`(VS2022 XAE Shell),回報者見 #107。結果 build 成功卻回 `errorListError = ERRORLIST_UNAVAILABLE`、`CODE_NOT_VERIFIED`,接著 `Enable-TcConfig` 被 `BUILD_REQUIRED` 擋下。現在要 30 s 內仍讀不完才會回這個 code;單獨跑 `Get-TcBuildErrors -TimeoutSec 60` 可以確認是不是只是慢。MCP 的 `BuildProject` 在 `TimeoutSec` 之後多留 90 s、`CleanProject` 多留 60 s(`mcp-server/lib/tools.js` `TOOL_GRACE_MS`;預設 tool timeout 690 s / 360 s),避免 build / clean 用完 `TimeoutSec` 時，bridge 在讀 Error List 的途中被砍。
+- **Build 的 Error List 預算(#107)**:`Build-TcProject` / `Test-TcPlcProject` / `Clear-TcProject` 不論成功或失敗，都給 Error List 完整的預算:`Build-TcProject` / `Test-TcPlcProject` 75 s(`$script:TcBuildErrorListReadTimeoutSec`,re #345),`Clear-TcProject` 30 s(`$script:TcBuildErrorListTimeoutSec`)。這是上限不是等待，讀完就返回。`Enable-TcConfig` 失敗診斷時讀 Error List,用 30 s，但不超過 `-TimeoutSec` 剩下的時間(最少 5 s)。以前成功路徑只給 8 s,而 Error List 的掃描(叫出窗格、切 scope、切 severity、讀 grid)要 16.5–17.8 s:實測 2026-11-03,TwinCAT 3.1 Build 4026、`TcXaeShell.DTE.17.0`(VS2022 XAE Shell),回報者見 #107。結果 build 成功卻回 `errorListError = ERRORLIST_UNAVAILABLE`、`CODE_NOT_VERIFIED`,接著 `Enable-TcConfig` 被 `BUILD_REQUIRED` 擋下。現在要時限內仍讀不完才會回這個 code;單獨跑 `Get-TcBuildErrors -TimeoutSec 120` 可以確認是不是只是慢。MCP 的 `BuildProject` 在 `TimeoutSec` 之外多留 250 s(build 前掃對話框最多 130 s、等清單穩定 30 s、讀清單 75 s、其餘讀回 15 s)、`CleanProject` 多留 60 s(`mcp-server/lib/tools.js` `TOOL_GRACE_MS`;預設 tool timeout 850 s / 360 s),避免 build / clean 用完 `TimeoutSec` 時，bridge 在讀 Error List 的途中被砍。
 
 ### ERRORLIST_INCOMPLETE
 
@@ -1315,6 +1323,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **現象**:`Build-TcProject` 回 success,`data.warningCodes` 含 `WARNINGS_INCOMPLETE`;`Test-TcPlcProject`(CheckAllObjects)沒有 warningCodes,只在 `data.warningTexts` 加一筆帶 `(WARNINGS_INCOMPLETE)` 的說明。`data.missingRows` 只列出 `warnings`(或 `messages`),`data.errorListNote` 寫著讀到幾列、總數幾列。
 - **為什麼(#138)**:Error List 的 error 列完整(Errors 總數對得上，可隔離 severity),只有 warnings 讀得比按鈕總數少。`data.warningItems` 因此不是整份清單，但程式碼有沒有編譯是看 error 列，所以不影響 `codeVerified` / `completeBuild`,也不會留下 `BUILD_REQUIRED`。`Get-TcBuildErrors` 本身遇到同樣情況仍回 `ERRORLIST_INCOMPLETE`。
 - **另一種情況(re #340 / #345,Polar2)**:COM 一次開一個 severity 讀到的列數加起來，和三個按鈕全開讀到的列數對不上(`severity-isolation-mismatch`;Polar2 每次都是 0 error + 147 warning,全開讀到 0)。只要這次 build 的窗格摘要(`Build complete -- N errors`)的 error 數等於讀到的 error 列、error 列沒被截斷,`Build-TcProject` 就接受 error 列，回 `data.warningsIncomplete = true`、`data.warningsIncompleteReason`(兩種讀法的數字)和 `WARNINGS_INCOMPLETE`,`completeBuild` 照 error 列判定。摘要缺、摘要沒有 error 數、摘要的 error 數和讀到的不同，或 error 列被截斷：照舊 `ERRORLIST_UNVERIFIED`,`completeBuild = false`。單獨的 `Get-TcBuildErrors`(沒有這次 build 的摘要)也照舊擋。
+- **警告列是空白的(re #345)**:警告或訊息列等到上限還沒有內容,`data.warningsIncompleteReason` 寫 `blank-rows: 24 of 100 warning row(s) came back without text`。空白列不放進 `data.warningItems`,`data.warnings` 仍是總數。說明見 `ERRORLIST_UNVERIFIED` 的「空白列」。
 - **PLC 一直在寫 log(re #345)**:讀的時候有新的 log 列進來,Error 列讀了兩遍都一樣時,`Build-TcProject` 也是這個結果(`data.warningsIncompleteReason` 寫 `rows came in while the Error List was read`)。清單上的舊 runtime Error 列(`data.runtimeMessages`)不影響。規則見 `ERRORLIST_NOT_SETTLED`。
 - **下一步**:需要完整的 warning 清單時，照 `ERRORLIST_INCOMPLETE` 的下一步(scope 切 `整個方案`、清空搜尋框)後重跑 `Get-TcBuildErrors`。
 
@@ -2011,6 +2020,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### PLATFORM_SET_FAILED
 
 - **為什麼**:`SolutionConfiguration.Activate()` 之後(實測同步生效,~30 ms),最多 3 s 內讀回的 solution platform(`Solution.Properties('ActiveConfig')`)或 .tsproj 的 project platform 不是要求的那個(切換沒生效,或 XAE 有 dialog)。模組會 `Activate()` 切換前的 configuration 還原,`data.restored = true/false`(已是 active、沒切換時為 null)。只要 solution platform 讀得到(`ActiveConfig` / `PlatformName`),讀回就一律要求它等於目標;solution platform 未知(VS2022 且 .sln 對不上)時依 project platform 找到的候選會逐一 Activate 驗證。
+- **讀回是空的**:Build 剛結束時,solution 和 project platform 可能都讀不到(實測 2026-12-17,4026.22 VS2022;約 8 分鐘後重跑就過)。已經是目標平台、沒有切換時,讀回空值會每 0.2 s 重讀,最多 3 s;還是空的才回這個錯誤(訊息是 `reads back as solution platform ''`),等 IDE 閒下來再重跑 `Set-TcTarget`。讀回另一個平台不重讀,立刻失敗。
 - **下一步**:`Get-TcIdeInfo` 看 `solutionPlatform`;`Get-TcIdeModalDialog` 檢查 dialog;必要時在 XAE 工具列的 Solution Platforms 下拉手動選,再重跑 `Set-TcTarget -Platform`。
 
 ### PLC Disabled = active configuration 的 Build.0(#67)
