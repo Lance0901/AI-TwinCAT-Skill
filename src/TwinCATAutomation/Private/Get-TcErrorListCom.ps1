@@ -391,14 +391,16 @@ function Get-TcErrorListComVerdict {
           - it failed (reason com-read-failed:<why>; errorlist-create-failed when the Error List window did not exist and could not be created)
           - the Error List scope is not provably Entire Solution (scope-not-entire / scope-unknown): the list is filtered
             and a filtered list answers 0 rows without an error
-          - isolation (severity by one Show* flag at a time) does not add up: sum of the three reads != all-flags count.
-            Exception (re #340 / #345, Polar2): with -RequireBuildSummary, an end summary of THIS build whose error count equals the
-            error rows read, and an error read that was complete (not capped), the read is accepted with warningsIncomplete = $true
-            and warningsIncompleteReason: the error rows are proven by the summary, only warnings / messages are in doubt.
-            Second exception (re #345, a PLC that keeps writing log rows): with -RequireBuildSummary and Com.errorsConfirmed (the reader
+          - isolation (severity by one Show* flag at a time) does not add up (sum of the three reads != all-flags count), or the
+            warnings / messages were not read to the end (othersUnfinished), AND the error rows were capped / not complete.
+            Only the Error view decides (re #345, owner decision after round 12, every caller): with the error rows read whole the
+            read is accepted with warningsIncomplete = $true and warningsIncompleteReason (severity-isolation-mismatch: ... /
+            others-unfinished: ...); the summary of the build no longer has to give the same error count (#340 needed that).
+            Exception (re #345, a PLC that keeps writing log rows): with -RequireBuildSummary and Com.errorsConfirmed (the reader
             read the Error rows twice with the same result) old runtime Error rows no longer block; the error rows that have a file and are
             no log rows must be at least as many as the summary of THIS build has errors (a compile error that was not read fails here)
           - -RequireErrorsConfirmed (the list never stood still before the read) and the reader did not confirm the Error rows
+          - fewer Error rows came back (-ErrorItems) than the Error view counted (-ErrorRows) and the rows were not capped (error-rows-short)
           - an Error row came back without text (-BlankErrors, blank-error-rows, re #345): checked before everything else. Warning / message rows
             without text only set warningsIncomplete
           - the host's ErrorLevel table (DTE 15) disagrees with the flag a row was read under (error-level-mismatch)
@@ -476,6 +478,11 @@ function Get-TcErrorListComVerdict {
     $verdict = { param([bool]$Accept, [string]$Reason) [PSCustomObject]@{ accept = $Accept; reason = $Reason; notes = $notes.ToArray(); flagsRestored = $flagsOk; verifiedBy = $by; warningsIncomplete = ($null -ne $warnWhy); warningsIncompleteReason = $warnWhy } }
     # re #345: an Error row without text was not read: not a compile error, not a log row, not a stale row - unknown. First, so no proof below can take it.
     if ($BlankErrors -gt 0) { return (& $verdict $false "blank-error-rows: $BlankErrors of $ErrorRows Error row(s) came back without text (the IDE had not filled them, data.comRead.blankRows), so what they say is not known") }
+    # re #345 (only the Error view decides): fewer Error rows came back than the Error view counted, and the rows were not capped. The sum of the
+    # three views used to catch this (unit test X3 of build-errorlist-com-m1-332); it is a rule of the Error rows themselves now.
+    if ([bool]$Com.ok -and -not $RowsTruncated -and $null -ne $ErrorItems -and @($ErrorItems).Count -lt $ErrorRows) {
+        return (& $verdict $false "error-rows-short: the Error view counted $ErrorRows row(s), only $(@($ErrorItems).Count) came back and the rows were not capped")
+    }
     if (-not [bool]$Com.ok -and [string]$Com.reason -eq 'expected-errors-none-read') { return (& $verdict $false 'expected-errors-none-read: the build / check failed, but the Error List showed no error row until the time was over') }
     if (-not [bool]$Com.ok) {
         if ([string]$Com.reason -eq 'errorlist-create-failed') { return (& $verdict $false 'errorlist-create-failed') }
@@ -505,29 +512,19 @@ function Get-TcErrorListComVerdict {
         $warnWhy = "rows came in while the Error List was read (one flag at a time = $IsolatedTotal, all flags on = $([int]$Com.allCount)); the $ErrorRows error row(s) were read twice and did not change, so only the warning / message rows are in doubt"
         $notes.Add("warning / message rows not verified: $warnWhy")
     }
-    elseif ($null -ne $Com.PSObject.Properties['othersUnfinished'] -and [bool]$Com.othersUnfinished) {
-        # re #345: the Error rows were read twice with the same result; the warnings / messages were not read in the time that was left. Review of PR #362
-        # (B1): then the three views were never added up against the all-on count, and that sum is what shows the Error view held every Error row. Accepted
-        # only like a sum that does not fit (#340, below): the summary of THIS build gives the same error count and the error read was complete. Else not verified.
+    elseif (($null -ne $Com.PSObject.Properties['othersUnfinished'] -and [bool]$Com.othersUnfinished) -or $IsolatedTotal -ne [int]$Com.allCount) {
+        # Only the Error view decides (re #345, owner decision after round 12, Build / Check / GetBuildErrors alike). The warning / message rows
+        # that were not read to the end (others-unfinished), or three views that do not add up to the all-on count (severity-isolation-mismatch),
+        # only mark the warnings / messages incomplete. Measured: every mismatch of rounds 5-7 was an all-on count behind (7 against 107 / 256,
+        # Polar2 0 against 147, #340) or a log row that came in during the read (2026-12-16), never an Error row the Error view lacked; an Error row
+        # that leaves the Error view (round 5, up to 7.0 s) is caught by the Error rows' own rules (two readings in a row, 15 s watched), and
+        # the all-on count drops with it, so the sum never showed it. The Error rows must still be read whole (not capped): else closed.
+        $isoText = $(if ($null -ne $Com.PSObject.Properties['othersUnfinished'] -and [bool]$Com.othersUnfinished) {
+                "others-unfinished: the warning / message rows were not read to the end in time (all flags on = $([int]$Com.allCount))"
+            } else { "severity-isolation-mismatch: errors+warnings+messages read one flag at a time = $IsolatedTotal, all flags on = $([int]$Com.allCount)" })
         $errorsReadWhole = (-not $RowsTruncated) -and ($null -eq $Com.PSObject.Properties['errorsComplete'] -or [bool]$Com.errorsComplete)
-        $summaryErrors = $null
-        if ($RequireBuildSummary -and $null -ne $PaneSummary -and [bool]$PaneSummary.found -and $null -ne $PaneSummary.errors) { $summaryErrors = [int]$PaneSummary.errors }
-        if ($null -eq $summaryErrors -or $summaryErrors -ne $ErrorRows -or -not $errorsReadWhole) {
-            return (& $verdict $false "others-unfinished: the warning / message rows were not read to the end in time, so the three views were not added up against the all-on count ($([int]$Com.allCount)) and nothing shows that the $ErrorRows Error row(s) read are all of them")
-        }
-        $warnWhy = "the warning / message rows were not read to the end in time; the $ErrorRows error row(s) were (two readings in a row with the same rows) and match the build summary of this build"
-        $notes.Add($warnWhy)
-    }
-    elseif ($IsolatedTotal -ne [int]$Com.allCount) {
-        $isoText = "severity-isolation-mismatch: errors+warnings+messages read one flag at a time = $IsolatedTotal, all flags on = $([int]$Com.allCount)"
-        # Polar2 (re #340 / #345): 0 errors / 147 warnings read one flag at a time, 0 with all flags on, on every build. The error
-        # rows stand on their own when the summary of THIS build gives the same error count and the error read was complete: the
-        # mismatch is then put on the warnings / messages (data.warningsIncomplete), it does not block. Anything else stays closed.
-        $errorsReadWhole = (-not $RowsTruncated) -and ($null -eq $Com.PSObject.Properties['errorsComplete'] -or [bool]$Com.errorsComplete)
-        $summaryErrors = $null
-        if ($RequireBuildSummary -and $null -ne $PaneSummary -and [bool]$PaneSummary.found -and $null -ne $PaneSummary.errors) { $summaryErrors = [int]$PaneSummary.errors }
-        if ($null -eq $summaryErrors -or $summaryErrors -ne $ErrorRows -or -not $errorsReadWhole) { return (& $verdict $false $isoText) }
-        $warnWhy = "$isoText; the error rows ($ErrorRows) match the build summary of this build, so only the warning / message rows are in doubt"
+        if (-not $errorsReadWhole) { return (& $verdict $false "$isoText; the $ErrorRows Error row(s) were not read whole (capped), so nothing else stands for them") }
+        $warnWhy = "$isoText; only the Error rows decide and the $ErrorRows Error row(s) were read whole, so only the warning / message rows are in doubt"
         $notes.Add("warning / message rows not verified: $warnWhy")
     }
     if ($BlankWarnings + $BlankMessages -gt 0) {
@@ -623,7 +620,7 @@ function Get-TcErrorListComHint {
     if ($r -match '^scope-(not-entire|unknown)') { return "Error List 的範圍不是「整個方案」(Entire Solution,data.comReason 有視窗標題):請使用者在 IDE 的 Error List 把範圍選回整個方案再重跑,tcAuto 不會自己切。$uia" }
     if ($r -match '^(fewer-errors-than-last-build-summary|errors-zero-unverified)') { return "單獨讀 Error List 時證明不了是整份清單(搜尋框有字、欄位篩選，或窗格沒有 build 摘要):先跑 BuildProject(用這次 build 的摘要驗證),或請使用者清空 Error List 搜尋框與篩選後重跑 GetBuildErrors。不要把這次結果當成 0 個錯誤。$uia" }
     if ($r -match '^(build-summary-missing|fewer-errors-than-build-summary|fewer-errors-than-build-pane|build-pane-error-not-in-list|expected-errors-none-read)') { return "Error List 的列和這次 build 窗格對不上(data.comReason 有數字):多半是 Error List 搜尋框或欄位篩選藏了列。請使用者清空後重跑 BuildProject;持續出現就把 data.comReason 回報。$uia" }
-    if ($r -match '^(com-read-failed:list-changing|severity-isolation-mismatch|error-level-mismatch|errors-not-confirmed)') { return 'Error List 在讀取途中變了(build 或 Check 還在寫入?):等 IDE 閒下來再重跑 GetBuildErrors;持續出現就回報 data.comReason。' }
+    if ($r -match '^(com-read-failed:list-changing|severity-isolation-mismatch|others-unfinished|error-rows-short|error-level-mismatch|errors-not-confirmed)') { return 'Error List 在讀取途中變了(build 或 Check 還在寫入?):等 IDE 閒下來再重跑 GetBuildErrors;持續出現就回報 data.comReason。' }
     if ($r -match '^(com-read-failed:timeout|com-budget-exceeded|com-read-failed:count-)') { return "COM 讀取在時限內沒讀完(清單大或 IDE 忙):加大 TimeoutSec(預設 75)或 IncludeWarnings=false 再重跑。data.partial = true 時 data.errors 是已讀到的列，不是整份清單。" }
     if ($r -match '^com-helper-unavailable') { return "COM 讀取元件編譯失敗(找不到 IDE 的 EnvDTE.dll,見 data.comReason):回報這段訊息。$uia" }
     if ($r -match '^errorlist-create-failed') { return "IDE 沒有 Error List 視窗，背景也建不出來：請使用者在 IDE 開一次「檢視 > 錯誤清單」(View > Error List)再重跑。" }
@@ -645,7 +642,7 @@ function Get-TcCheckUnverifiedNextStep {
     if ($r -match '^list-truncated-by-ide') { return "XAE 自己截斷了 Error List,少了哪些列不知道。$stopLog。ResetSolution 清不掉那一列(實測 2026-12-16,4026 VS2022),只重跑 CheckAllObjects 也還是未驗證。重開 IDE、PlcLogout、切 Config 能不能清掉都沒試過。把這個結果回報使用者,不要當成通過;不要只清空 Error List:載入錯誤列也會一起不見。" }
     if ($r -match '^blank-error-rows') { return 'Error List 有錯誤列讀回來是空的(筆數在 data.errorListBlankRows):讀到時限 IDE 都沒給出一份完整的清單。重跑 CheckAllObjects;每次都有空白列就回報 data.errorListBlankRows。' }
     if ($r -match '^tree-scan-incomplete') { return '專案樹沒有掃完(原因在 data.treeScan.reason):先用 GetIdeModalDialog 看有沒有對話框擋著,等 IDE 閒下來再重跑 CheckAllObjects;每次都掃不完就回報 data.treeScan。' }
-    if ($r -match '^(com-read-failed:(timeout|count-|list-changing)|com-budget-exceeded|severity-isolation-mismatch|error-level-mismatch)') { return "Error List 沒讀完,或讀的時候還在變。$stopLog,等清單不再增加後重跑 CheckAllObjects。" }
+    if ($r -match '^(com-read-failed:(timeout|count-|list-changing)|com-budget-exceeded|severity-isolation-mismatch|others-unfinished|error-rows-short|error-level-mismatch)') { return "Error List 沒讀完,或讀的時候還在變。$stopLog,等清單不再增加後重跑 CheckAllObjects。" }
     if ($r -match '^scope-') { return 'Error List 的範圍不是「整個方案」:請使用者在 IDE 的 Error List 選回整個方案(Entire Solution),再重跑 CheckAllObjects。' }
     if ($r -match '^(fewer-errors-than-last-build-summary|errors-zero-unverified)') { return 'Error List 的錯誤列比上一次 build 摘要少:先跑 BuildProject 更新摘要,並請使用者確認 Error List 搜尋框和欄位篩選是空的,再重跑 CheckAllObjects。' }
     if ($r -match '^com-helper-unavailable') { return 'COM 讀取元件編譯失敗(原因在 data.errorListFallbackReason):重跑 CheckAllObjects 也不會好,把這段訊息回報。' }
@@ -1161,7 +1158,7 @@ function Get-TcErrorListViaCom {
         }
         if ($IncludeWarnings) { $data | Add-Member -NotePropertyName 'warnings' -NotePropertyValue $items.Warning.ToArray() }
         if ([bool]$verdict.warningsIncomplete) {
-            # re #340 / #345: error rows proven by the build summary, warnings / messages not (Get-TcErrorListReadState -> WARNINGS_INCOMPLETE)
+            # re #340 / #345: only the Error rows decide, warnings / messages not verified (Get-TcErrorListReadState -> WARNINGS_INCOMPLETE)
             $data | Add-Member -NotePropertyName 'warningsIncomplete' -NotePropertyValue $true
             $data | Add-Member -NotePropertyName 'warningsIncompleteReason' -NotePropertyValue ([string]$verdict.warningsIncompleteReason)
         }

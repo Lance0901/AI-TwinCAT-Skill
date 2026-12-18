@@ -132,12 +132,17 @@ try {
     Check 'X1 flagged: data.warningsIncomplete true, warningsIncompleteReason has both numbers, warningCodes WARNINGS_INCOMPLETE, not CODE_NOT_VERIFIED' ($r.data.warningsIncomplete -eq $true -and [string]$r.data.warningsIncompleteReason -match '^severity-isolation-mismatch: .*= 2, all flags on = 0' -and @($r.data.warningCodes) -contains 'WARNINGS_INCOMPLETE' -and @($r.data.warningCodes) -notcontains 'CODE_NOT_VERIFIED') (J @{ wi = $r.data.warningsIncomplete; wr = $r.data.warningsIncompleteReason; wc = $r.data.warningCodes })
     $global:PaneRead = [PSCustomObject]@{ status = 'read'; name = 'Build'; guid = '{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}'; index = 1; matchedBy = 'guid'; text = "Generate code...`r`n========== Build: 1 succeeded, 0 failed, 0 up-to-date, 0 skipped =========="; panes = @(); error = $null }
     $r = Run-Build
-    Check 'X2 same mismatch, summary without an error count: errors not proven -> completeBuild false, ERRORLIST_UNVERIFIED, severity-isolation-mismatch' ($r.data.completeBuild -ne $true -and $r.data.errorListError -eq 'ERRORLIST_UNVERIFIED' -and [string]$r.data.errorListFallbackReason -match '^severity-isolation-mismatch' -and $null -eq $r.data.PSObject.Properties['warningsIncomplete']) (J @{ s = $r.success; cb = $r.data.completeBuild; el = $r.data.errorListError; fr = $r.data.errorListFallbackReason })
+    # only the Error view decides (re #345): the mismatch gives the same verdict as a sum that fits, plus WARNINGS_INCOMPLETE
+    Check 'X2 same mismatch, summary without an error count: not ERRORLIST_UNVERIFIED for the mismatch, warningsIncomplete' ([string]$r.data.errorListFallbackReason -notmatch '^severity-isolation-mismatch' -and $r.data.errorListError -ne 'ERRORLIST_UNVERIFIED' -and $r.data.warningsIncomplete -eq $true) (J @{ s = $r.success; cb = $r.data.completeBuild; el = $r.data.errorListError; fr = $r.data.errorListFallbackReason })
+    $x2 = $r
+    Set-Com @{ allCount = 2; warnings = @((Row 'unused a' 'C:\p\Main.TcPOU (Impl)' 10), (Row 'unused b' 'C:\p\Main.TcPOU (Impl)' 11)) }
+    $r = Run-Build
+    Check 'X2b the same pane with a sum that fits: the same success / completeBuild / codeVerified as X2' ($r.success -eq $x2.success -and $r.data.completeBuild -eq $x2.data.completeBuild -and $r.data.codeVerified -eq $x2.data.codeVerified) (J @{ fit = @($r.success, $r.data.completeBuild, $r.data.codeVerified); mismatch = @($x2.success, $x2.data.completeBuild, $x2.data.codeVerified) })
     Set-Com @{ allCount = 0 }
     $global:PaneRead = [PSCustomObject]@{ status = 'read'; name = 'Build'; guid = '{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}'; index = 1; matchedBy = 'guid'; text = "Generate code...`r`nBuild complete -- 0 errors, 0 warnings : ready for download"; panes = @(); error = $null }
     Set-Com @{ allCount = 3; errorCount = 1; errors = @() }
     $r = Run-Build
-    Check 'X3 error rows counted 1 one flag at a time but none fetched / all flags 3 vs isolated 1: summary 0 errors != 1 -> blocked (completeBuild false, ERRORLIST_UNVERIFIED)' ($r.data.completeBuild -ne $true -and $r.data.errorListError -eq 'ERRORLIST_UNVERIFIED') (J @{ s = $r.success; cb = $r.data.completeBuild; el = $r.data.errorListError; fr = $r.data.errorListFallbackReason })
+    Check 'X3 error rows counted 1 one flag at a time but none fetched: blocked by the Error rule error-rows-short (completeBuild false, ERRORLIST_UNVERIFIED), not by the sum' ($r.data.completeBuild -ne $true -and $r.data.errorListError -eq 'ERRORLIST_UNVERIFIED' -and [string]$r.data.errorListFallbackReason -match '^error-rows-short') (J @{ s = $r.success; cb = $r.data.completeBuild; el = $r.data.errorListError; fr = $r.data.errorListFallbackReason })
     Set-Com @{ allCount = 0 }
 
     # --- U: summary says 2 errors, the (filtered) COM list shows 1 -> rejected, UIA cannot read

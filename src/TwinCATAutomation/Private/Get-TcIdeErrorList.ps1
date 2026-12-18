@@ -870,8 +870,9 @@ function Get-TcErrorListReadState {
                                 - data.scope.entire = $false AND (some shortfall, or no count button in the
                                   "X / Y" form: data.countsTotalForm, #138 N1)
           warningsIncomplete  $true when warnings were read short (data.missingRows has 'warnings'), or a successful
-                              result carries data.warningsIncomplete (COM: severity isolation did not add up, the error
-                              rows are proven by the build summary, re #340 / #345; incomplete is then $true as well)
+                              result carries data.warningsIncomplete (COM: severity isolation did not add up or the
+                              warnings / messages were not read to the end, the error rows were read whole, re #340 / #345;
+                              incomplete is then $true as well)
           reason              data.warningsIncompleteReason of that success case, else $null
           incomplete          $true for an ERRORLIST_INCOMPLETE result
           missingRows / scope data.missingRows / data.scope of the result (@() / $null)
@@ -887,7 +888,7 @@ function Get-TcErrorListReadState {
     if ($Result.success) {
         $state.usable = $true
         $state.errorsComplete = $true
-        # re #340 / #345: a COM read accepted on its error rows only (severity isolation did not add up, the build summary proves the errors)
+        # re #340 / #345: a COM read accepted on its error rows only (severity isolation did not add up / warnings not read to the end)
         if ($null -ne $d -and $null -ne $d.PSObject.Properties['warningsIncomplete'] -and [bool]$d.warningsIncomplete) {
             $state.incomplete = $true
             $state.warningsIncomplete = $true

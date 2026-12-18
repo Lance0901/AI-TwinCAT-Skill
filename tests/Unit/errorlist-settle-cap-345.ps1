@@ -585,10 +585,10 @@ try {
     $r = ViaCom @{ BuildPaneText = $oneError; RequireBuildSummary = $true; IncludeMessages = $false }
     Check 'H2 the summary knows 1 compile error, the 7 Error rows are all log rows (the compile error was not read): rejected' (-not $r.accepted -and $r.reason -match '^fewer-errors-than-build-summary') (J $r.reason)
     $r = ViaCom @{ BuildPaneText = $clean; IncludeMessages = $false }
-    Check 'H3 confirmed, but the caller is no build: the mismatch is rejected as before, no second Error read asked for' (-not $r.accepted -and $r.reason -match '^severity-isolation-mismatch' -and $global:ReadConfirm -eq 'False/0/False') "$($r.reason) $($global:ReadConfirm)"
+    Check 'H3 confirmed, but the caller is no build: no second Error read asked for; only the Error view decides, so the mismatch only marks the warnings' ($r.accepted -and $r.data.warningsIncomplete -eq $true -and $r.data.warningsIncompleteReason -match '^severity-isolation-mismatch' -and $global:ReadConfirm -eq 'False/0/False') "$($r.reason) $($global:ReadConfirm)"
     Set-Com ($conf + @{ x = 1 }); $global:ComRead.errorsConfirmed = $false
     $r = ViaCom @{ BuildPaneText = $clean; RequireBuildSummary = $true; IncludeMessages = $false }
-    Check 'H4 not confirmed, 7 log rows against 0 errors in the summary: rejected as before' (-not $r.accepted -and $r.reason -match '^severity-isolation-mismatch') (J $r.reason)
+    Check 'H4 not confirmed, 7 log rows against 0 errors in the summary: accepted, warningsIncomplete (the summary no longer has to equal the Error rows)' ($r.accepted -and $r.data.warningsIncomplete -eq $true -and $r.data.counts.errors -eq 7) (J $r.reason)
     Set-Com @{ errors = $old; warnings = @((LogRow 8)); allCount = 8; errorsConfirmed = $true; warningsChanged = $true; warningsComplete = $false }
     $r = ViaCom @{ BuildPaneText = $clean; RequireBuildSummary = $true; IncludeMessages = $false }
     Check 'H5 the sum fits but the warnings changed while they were read: accepted with warningsIncomplete' ($r.accepted -and $r.data.warningsIncomplete -eq $true) (J $r.data)

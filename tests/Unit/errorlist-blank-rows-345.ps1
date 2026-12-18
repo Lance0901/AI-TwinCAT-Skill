@@ -452,10 +452,10 @@ try {
     $b = Build-TcProject -WarningAction SilentlyContinue
     Check 'V11 the build summary says 2 errors and no Error row came: the reader was told, not verified, errors is not 0' (@($global:Ub.Expected)[-1] -eq $true -and $b.data.completeBuild -ne $true -and $b.data.codeVerified -ne $true -and -not ($null -ne $b.data.errors -and $b.data.errors -eq 0)) (J $b)
     $global:Ub.Pane = $null
-    # The time was over before the warnings / messages were read (othersUnfinished): the sum of the three views is not checked then, and that sum is
-    # what shows that the Error view held every Error row (40 rows all on, 0 + 3 read). Review of PR #362 (B1): these cases used to say passed true /
-    # completeBuild true (a PLC that writes log rows must not make every Check unverified); not proven is not verified. A build whose summary of THIS
-    # build gives the same error count stays accepted with WARNINGS_INCOMPLETE: the same rule as a sum that does not fit (#340, kept as on master).
+    # The time was over before the warnings / messages were read (othersUnfinished), or the three views do not add up to the all-on count (40 rows
+    # all on, 0 + 3 read). Only the Error view decides Build / Check / GetBuildErrors (re #345, owner decision after round 12): the Error rows were
+    # read whole (two readings in a row the same, 15 s watched), so this only marks the warnings / messages incomplete (WARNINGS_INCOMPLETE).
+    # A Build still needs its end summary (build-summary-missing): that is a rule of the Error rows, not of the sum.
     foreach ($known in $true, $false) {
         Set-Com @() (@(1..3 | ForEach-Object { Row "unused x$_" })); $global:Ub.Com.warningsComplete = $false; $global:Ub.Com.messageCount = -1; $global:Ub.Com.messagesComplete = $false; $global:Ub.Com.allCount = 40
         $global:Ub.Com | Add-Member othersUnfinished $known
@@ -464,14 +464,14 @@ try {
         $b = Build-TcProject -WarningAction SilentlyContinue
         $global:Ub.Pane = $null
         if ($known) {
-            Check 'V12 warnings not read in time, 0 Error rows read: Check not verified (passed null, others-unfinished), no tree walk' ($null -eq $c.data.passed -and [string]$c.data.errorListFallbackReason -match '^others-unfinished' -and $null -eq $c.data.treeScan) (J $c.data)
-            Check 'V12 Build without a build summary: not verified, completeBuild false' ($b.data.completeBuild -ne $true -and $b.data.codeVerified -ne $true) (J @{ cb = $b.data.completeBuild; cv = $b.data.codeVerified; by = $b.data.decidedBy; src = $b.data.errorListSource; err = $b.data.errorListError; fb = $b.data.errorListFallbackReason; codes = $b.data.warningCodes })
+            Check 'V12 warnings not read in time, 0 Error rows read whole: Check passed true, WARNINGS_INCOMPLETE in the text (test 4)' ($c.data.passed -eq $true -and (@($c.data.warningTexts) -join ' ') -match 'WARNINGS_INCOMPLETE' -and [string]$c.data.errorListFallbackReason -notmatch '^others-unfinished') (J $c.data)
+            Check 'V12 Build without a build summary: not verified, completeBuild false (build-summary-missing, an Error rule)' ($b.data.completeBuild -ne $true -and $b.data.codeVerified -ne $true) (J @{ cb = $b.data.completeBuild; cv = $b.data.codeVerified; by = $b.data.decidedBy; src = $b.data.errorListSource; err = $b.data.errorListError; fb = $b.data.errorListFallbackReason; codes = $b.data.warningCodes })
             $global:Ub.Pane = "Generate code...`r`nBuild complete -- 0 errors, 0 warnings : Ready for download"
             $b = Build-TcProject -WarningAction SilentlyContinue
             $global:Ub.Pane = $null
-            Check 'V12c Build whose summary says 0 errors, 0 Error rows read whole: completeBuild true, WARNINGS_INCOMPLETE (the #340 rule)' ($b.data.completeBuild -eq $true -and @($b.data.warningCodes) -contains 'WARNINGS_INCOMPLETE') (J $b.data)
+            Check 'V12c Build whose summary says 0 errors, 0 Error rows read whole: completeBuild true, WARNINGS_INCOMPLETE' ($b.data.completeBuild -eq $true -and @($b.data.warningCodes) -contains 'WARNINGS_INCOMPLETE') (J $b.data)
         }
-        else { Check 'V12b the same numbers without that reason are still a mismatch: not verified' ($null -eq $c.data.passed -and [string]$c.data.errorListFallbackReason -match '^severity-isolation-mismatch') (J $c.data) }
+        else { Check 'V12b the same numbers as a plain mismatch: Check passed true, WARNINGS_INCOMPLETE (test 1)' ($c.data.passed -eq $true -and (@($c.data.warningTexts) -join ' ') -match 'WARNINGS_INCOMPLETE') (J $c.data) }
     }
 
     Set-Com @() @(); $global:Ub.Com.warningsComplete = $false; $global:Ub.Com.messagesComplete = $false; $global:Ub.Com.warningCount = -1; $global:Ub.Com.messageCount = -1; $global:Ub.Com.allCount = 40
@@ -480,7 +480,44 @@ try {
     $global:Ub.Pane = "Generate code...`r`n========== Build: 1 succeeded =========="
     $b = Build-TcProject -WarningAction SilentlyContinue
     $global:Ub.Pane = $null
-    Check 'V13 the warnings were not reached at all: Check not verified (passed null), Build without a summary not complete either' ($null -eq $c.data.passed -and $b.data.completeBuild -ne $true) "$(J $c.data) $(J $b.data)"
+    Check 'V13 the warnings were not reached at all: Check passed true with WARNINGS_INCOMPLETE; Build without a summary still not complete' ($c.data.passed -eq $true -and (@($c.data.warningTexts) -join ' ') -match 'WARNINGS_INCOMPLETE' -and $b.data.completeBuild -ne $true) "$(J $c.data) $(J $b.data)"
+
+    # --- N: only the Error view decides (re #345, owner decision after round 12) ---
+    # N1 (test 1): Check returned False, 2 Error rows read whole, the sum does not fit: the errors are reported, the warnings marked
+    Set-Com @((Row 'C0046: x unknown'), (Row 'C0018: y' 'C:\p\MAIN.TcPOU (Impl)' 50)) (@(1..3 | ForEach-Object { Row "unused n$_" })); $global:Ub.Com.allCount = 2
+    $global:Ub.CheckReturns = $false
+    $c = Test-TcPlcProject
+    Check 'N1 Check False, 2 Error rows, sum 5 against all-on 2: passed false, errors 2, WARNINGS_INCOMPLETE, not unverified' ($c.data.passed -eq $false -and $c.data.errors -eq 2 -and (@($c.data.warningTexts) -join ' ') -match 'WARNINGS_INCOMPLETE' -and $null -eq $c.data.errorListError) (J $c.data)
+    $global:Ub.CheckReturns = $true
+    # N2 (test 2): the build summary says 0 errors, 1 runtime Error row was read, the sum does not fit: complete build, WARNINGS_INCOMPLETE
+    Set-Com (LogRows 1) (@(1..3 | ForEach-Object { Row "unused n$_" })); $global:Ub.Com.allCount = 9
+    $global:Ub.Pane = "Generate code...`r`nBuild complete -- 0 errors, 3 warnings : Ready for download"
+    $b = Build-TcProject -WarningAction SilentlyContinue
+    $global:Ub.Pane = $null
+    Check 'N2 Build: summary 0 errors, 1 runtime Error row, sum 4 against 9: completeBuild true, WARNINGS_INCOMPLETE' ($b.data.completeBuild -eq $true -and @($b.data.warningCodes) -contains 'WARNINGS_INCOMPLETE' -and $b.data.warningsIncomplete -eq $true) (J $b.data)
+    # N3 (test 3): the same with an Error row without text: still not verified
+    Set-Com (@(LogRows 1) + @(Blanks 1)) (@(1..3 | ForEach-Object { Row "unused n$_" })); $global:Ub.Com.allCount = 9
+    $global:Ub.Pane = "Generate code...`r`nBuild complete -- 0 errors, 3 warnings : Ready for download"
+    $b = Build-TcProject -WarningAction SilentlyContinue
+    $global:Ub.Pane = $null
+    Check 'N3 Build: the same with 1 Error row without text: not complete, blank-error-rows' ($b.data.completeBuild -ne $true -and [string]$b.data.errorListFallbackReason -match '^blank-error-rows') (J $b.data)
+    # N4 (test 4): warnings not read in time, Check returned False with 1 Error row: passed false, the row reported, WARNINGS_INCOMPLETE
+    Set-Com @((Row 'C0046: x unknown')) @(); $global:Ub.Com.warningsComplete = $false; $global:Ub.Com.warningCount = -1; $global:Ub.Com.messagesComplete = $false; $global:Ub.Com.messageCount = -1; $global:Ub.Com.allCount = 40
+    $global:Ub.Com | Add-Member othersUnfinished $true
+    $global:Ub.CheckReturns = $false
+    $c = Test-TcPlcProject
+    $global:Ub.CheckReturns = $true
+    Check 'N4 Check False, others-unfinished, 1 Error row: passed false, errors 1, WARNINGS_INCOMPLETE' ($c.data.passed -eq $false -and $c.data.errors -eq 1 -and (@($c.data.warningTexts) -join ' ') -match 'WARNINGS_INCOMPLETE') (J $c.data)
+    # N5 (test 5): GetBuildErrors by itself, the sum does not fit: success with the Error rows, data.warningsIncomplete
+    Set-Com @((Row 'C0046: x unknown')) (@(1..3 | ForEach-Object { Row "unused n$_" })); $global:Ub.Com.allCount = 2
+    $g = Get-TcBuildErrors
+    Check 'N5 GetBuildErrors, sum 4 against all-on 2: success, 1 error, data.warningsIncomplete with the isolation text' ($g.success -and @($g.data.errors).Count -eq 1 -and $g.data.warningsIncomplete -eq $true -and [string]$g.data.warningsIncompleteReason -match '^severity-isolation-mismatch') (J $g)
+    # N6 (test 6): the summary says 2 errors, 1 Error row read, the sum does not fit: fewer-errors-than-build-summary, not verified
+    Set-Com @((Row 'C0046: x unknown')) (@(1..3 | ForEach-Object { Row "unused n$_" })); $global:Ub.Com.allCount = 2
+    $global:Ub.Pane = "Generate code...`r`nBuild complete -- 2 errors, 3 warnings : no download possible"
+    $b = Build-TcProject -WarningAction SilentlyContinue
+    $global:Ub.Pane = $null
+    Check 'N6 Build: summary 2 errors, 1 Error row read: not complete, fewer-errors-than-build-summary' ($b.data.completeBuild -ne $true -and $b.data.codeVerified -ne $true -and [string]$b.data.errorListFallbackReason -match '^fewer-errors-than-build-summary') (J $b.data)
 
     # --- U: the UI Automation scan ---
     function Set-Uia($Rows, $ErrTotal, [int]$Junk = 0) {

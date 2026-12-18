@@ -197,7 +197,8 @@ $s = New-Flip 3 4 2 $false @(); $s.ErrorsLagMs = 30
 $r = Read-Flip $s -ObserveMs 300 -MaxMs 1500
 Check 'Q6 the Error view shows the all-on list at the first result, then the 3 Error rows: not read (list-changing), the warning / message rows counted as seen (seen 9)' (-not $r.Ok -and $r.Reason -eq 'list-changing' -and $r.ErrorsSeen -eq 9) (RS $r)
 # late for longer than the watch time: the all-on rows are taken as the Error rows (as without the watch): more Error rows, never fewer, and the sum of
-# the three views (9 + 4 + 2) does not fit the all-on count 9, which the caller reports (severity-isolation-mismatch, not verified)
+# the three views (9 + 4 + 2) does not fit the all-on count 9; since only the Error view decides (re #345) the caller takes the 9 rows and marks the
+# warnings incomplete: more Error rows reported, never fewer
 $s = New-Flip 3 4 2 $false @(); $s.ErrorsLagMs = 600
 $r = Read-Flip $s -ObserveMs 300 -MaxMs 1500
 Check 'Q6b late longer than the watch time: no Error row missing (9 >= 3), the sum does not fit the all-on count' ($r.Ok -and $r.ErrorCount -ge 3 -and @($r.Errors | Where-Object { $_.Description -like 'E row *' }).Count -eq 3 -and $r.ErrorCount + $r.WarningCount + $r.MessageCount -ne $r.AllCount) (RS $r)

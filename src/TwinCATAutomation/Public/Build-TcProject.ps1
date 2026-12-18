@@ -186,8 +186,9 @@
                              rows are complete; warnings short also adds WARNINGS_INCOMPLETE to warningCodes
         data.warningsIncomplete / data.warningsIncompleteReason   only when the warning rows are not the whole list while the
                              error rows are (WARNINGS_INCOMPLETE): rows short of the button total, or (COM, re #340 / #345) the
-                             severities read one at a time do not add up to the all-flags count but the error rows equal the
-                             error count of this build's summary. Does not affect codeVerified / completeBuild
+                             severities read one at a time do not add up to the all-flags count, or the warnings / messages
+                             were not read to the end, while the error rows were read whole (only the Error view decides).
+                             Does not affect codeVerified / completeBuild
         data.errorListSettle the wait before the read: settled, waitedMs, startCount / endCount, counts (the different counts seen),
                              countBefore (rows before the build, $null = unreadable), flagsBefore, busyRetries (re #345)
         data.errorListBlankRows  only when rows came back without text (re #345): { errors; warnings; messages = still empty at the end; seen =
