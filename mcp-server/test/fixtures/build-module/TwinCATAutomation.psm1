@@ -176,6 +176,9 @@ function Get-TcPlcProjectList {
     }
     $list
 }
+# The .sln of this fixture (C:\Demo\Demo.sln) is not on disk: no .tsproj to cross-check
+# (Build-TcProject reads the .sln strictly, PR #362; the disk cross-check has its own unit tests).
+function Get-TcSlnTsProjFilesStrict { param([AllowNull()][string]$SolutionFile) [PSCustomObject]@{ Files = @(); Error = $null } }
 function Get-TcBuildCoverage {
     $sc = Get-FixtureScenario
     if ($sc.CoverageError) { return @{ configuration = $null; error = $sc.CoverageError; projects = @() } }

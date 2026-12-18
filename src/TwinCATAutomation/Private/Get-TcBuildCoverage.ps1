@@ -252,15 +252,54 @@ function Find-TcPlcNodesWithoutCoverage {
     return $missing
 }
 
+function Get-TcSlnTsProjFilesStrict {
+    <#
+    .SYNOPSIS
+        Build-TcProject only (PR #362 review of round 11): the .tsproj files the .sln references, like Get-TcSlnTsProjFiles, but a
+        .sln that does not exist or cannot be read, and a reference that cannot be resolved or is not on disk, are an error, not
+        skipped. Get-TcSlnTsProjFiles (other callers) is unchanged. Never throws.
+    .OUTPUTS
+        @{ Files = string[]; Error = $null or what could not be read / resolved ('; '-joined) }
+    #>
+    param([AllowNull()][string]$SolutionFile)
+    $r = [PSCustomObject]@{ Files = @(); Error = $null }
+    if ([string]::IsNullOrWhiteSpace($SolutionFile)) { $r.Error = 'no .sln path is known'; return $r }
+    if (-not (Test-Path -LiteralPath $SolutionFile -PathType Leaf)) { $r.Error = "the .sln '$SolutionFile' does not exist"; return $r }
+    $lines = @()
+    try { $lines = [System.IO.File]::ReadAllLines($SolutionFile) }
+    catch { $r.Error = "the .sln '$SolutionFile' could not be read ($($_.Exception.Message))"; return $r }
+    $dir = [System.IO.Path]::GetDirectoryName($SolutionFile)
+    $files = @()
+    $bad = @()
+    foreach ($line in $lines) {
+        $m = [regex]::Match($line, '^\s*Project\("\{[^}]*\}"\)\s*=\s*"[^"]*"\s*,\s*"([^"]+\.tsproj)"', 'IgnoreCase')
+        if (-not $m.Success) { continue }
+        $ref = $m.Groups[1].Value
+        try {
+            $full = if ([System.IO.Path]::IsPathRooted($ref)) { [System.IO.Path]::GetFullPath($ref) } else { [System.IO.Path]::GetFullPath((Join-Path $dir $ref)) }
+        }
+        catch { $bad += "the .sln reference '$ref' cannot be resolved ($($_.Exception.Message))"; continue }
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { $bad += "the .sln references '$ref', which is not on disk ($full)"; continue }
+        if (@($files | Where-Object { $_ -ieq $full }).Count -eq 0) { $files += $full }
+    }
+    $r.Files = $files
+    if ($bad.Count -gt 0) { $r.Error = $bad -join '; ' }
+    return $r
+}
+
 function Get-TcTsprojPlcProjects {
     <#
     .SYNOPSIS
-        The PLC projects a .tsproj lists on disk: Name and PrjFilePath of every /TcSmProject/Project/Plc/Project[@Name]
-        (the element Get-TcTsprojPlcName reads; measured in C:\T\tc345p ScienTech-Polar2.tsproj 2026-12-19: the three PLCs
-        ScienTech_Polar2, RobustSolutionFramework, FrameworkUnitTest with PrjFilePath relative to the .tsproj folder).
-        projectFile is absolute (a relative PrjFilePath against the .tsproj folder), $null without PrjFilePath.
-        A PLC kept in an independent project file (.xti) has no Name there and is not listed. Throws when the file is
-        not readable XML.
+        The PLC projects a .tsproj lists on disk: Name and PrjFilePath of every /TcSmProject/Project/Plc/Project
+        (measured in C:\T\tc345p ScienTech-Polar2.tsproj 2026-12-19: the three PLCs ScienTech_Polar2, RobustSolutionFramework,
+        FrameworkUnitTest with Name and PrjFilePath relative to the .tsproj folder). projectFile is absolute, $null when not known.
+    .DESCRIPTION
+        A PLC kept in an independent project file is <Project File="<Plc>.xti"/> in the .tsproj, the file in _Config\PLC
+        (measured 2026-11-01, 4026 VS2022, openspec complete-automation-interface phase3-probe question 20). Its Name and
+        PrjFilePath are read from the first Project element with a Name in that .xti; the layout of the .xti itself was not
+        measured: a PrjFilePath is taken only where it names an existing file (against the .xti folder, then the .tsproj
+        folder), else projectFile is $null (matched by a unique name only). Throws when the .tsproj or an .xti is not
+        readable XML, an .xti is not found, or a Project element has neither Name nor File: a PLC is never left out unread.
     #>
     param([Parameter(Mandatory)][string]$Path)
     $xml = New-Object System.Xml.XmlDocument
@@ -268,13 +307,33 @@ function Get-TcTsprojPlcProjects {
     $xml.Load($Path)
     $dir = [IO.Path]::GetDirectoryName($Path)
     $out = @()
-    foreach ($node in @($xml.SelectNodes('/TcSmProject/Project/Plc/Project[@Name]'))) {
+    foreach ($node in @($xml.SelectNodes('/TcSmProject/Project/Plc/Project'))) {
         $n = [string]$node.GetAttribute('Name')
-        if ([string]::IsNullOrWhiteSpace($n)) { continue }
-        $f = [string]$node.GetAttribute('PrjFilePath')
+        if (-not [string]::IsNullOrWhiteSpace($n)) {
+            $f = [string]$node.GetAttribute('PrjFilePath')
+            $abs = $null
+            if (-not [string]::IsNullOrWhiteSpace($f)) { $abs = $(if ([IO.Path]::IsPathRooted($f)) { $f } else { Join-Path $dir $f }) }
+            $out += [PSCustomObject]@{ name = $n; projectFile = $abs; tsproj = $Path; xti = $null }
+            continue
+        }
+        $x = [string]$node.GetAttribute('File')
+        if ([string]::IsNullOrWhiteSpace($x)) { throw "a PLC <Project> element has neither Name nor File" }
+        $cands = @((Join-Path $dir $x), (Join-Path (Join-Path $dir '_Config\PLC') $x))
+        if ([IO.Path]::IsPathRooted($x)) { $cands = @($x) }
+        $xf = @($cands | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
+        if ($null -eq $xf) { throw "the independent project file '$x' of a PLC is not found ($($cands -join ', '))" }
+        $xx = New-Object System.Xml.XmlDocument
+        $xx.XmlResolver = $null
+        try { $xx.Load($xf) } catch { throw "the independent project file '$x' of a PLC is not readable XML ($($_.Exception.Message))" }
+        $pn = $xx.SelectSingleNode('//Project[@Name]')
+        if ($null -eq $pn -or [string]::IsNullOrWhiteSpace([string]$pn.GetAttribute('Name'))) { throw "the independent project file '$x' of a PLC has no Project element with a Name" }
+        $f = [string]$pn.GetAttribute('PrjFilePath')
         $abs = $null
-        if (-not [string]::IsNullOrWhiteSpace($f)) { $abs = $(if ([IO.Path]::IsPathRooted($f)) { $f } else { Join-Path $dir $f }) }
-        $out += [PSCustomObject]@{ name = $n; projectFile = $abs; tsproj = $Path }
+        if (-not [string]::IsNullOrWhiteSpace($f)) {
+            $tries = if ([IO.Path]::IsPathRooted($f)) { @($f) } else { @((Join-Path ([IO.Path]::GetDirectoryName($xf)) $f), (Join-Path $dir $f)) }
+            $abs = @($tries | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
+        }
+        $out += [PSCustomObject]@{ name = [string]$pn.GetAttribute('Name'); projectFile = $abs; tsproj = $Path; xti = $xf }
     }
     return $out
 }
@@ -284,27 +343,32 @@ function Find-TcDiskPlcsWithoutCoverage {
     .SYNOPSIS
         re #345 round 10 (7-2, an IDE that had just opened the solution): SolutionContexts AND the PLC tree both lacked
         RobustSolutionFramework, so Find-TcPlcNodesWithoutCoverage had nothing to report and the build said complete.
-        The .tsproj files on disk (referenced by the .sln, Get-TcSlnTsProjFiles; Get-TcTsprojPlcProjects) do not depend
-        on the IDE: every PLC they list must be a PLC tree item (same name; the tree match then decides) or have a
-        SolutionContexts entry of the same .plcproj path (an entry whose path cannot be built: the same name). One that
-        has neither is returned as missing. Never throws, never touches the IDE.
+        The .tsproj files on disk (Get-TcSlnTsProjFilesStrict, Get-TcTsprojPlcProjects, .xti included) do not depend on the IDE:
+        every PLC they list must be accounted for by a PLC tree item or a SolutionContexts entry, one to one (an item or entry
+        accounts for one PLC on disk only):
+        1. path: the same normalised .plcproj path (a tree item's projectFile, an entry's uniqueName against the .sln folder)
+        2. name: only where the PLC on disk or the item / entry has no path (both paths known and different: never), and only
+           when exactly one such item (else entry) is left with that name
+        One that is not accounted for is returned as missing. The .sln, a .tsproj or an .xti that cannot be read or resolved
+        gives error (the caller then cannot prove the coverage). PR #362 review of round 11: a tree name alone let a PLC of
+        another path through, a missing .sln / .tsproj was skipped, an .xti PLC was not listed. Never throws, never touches the IDE.
     .OUTPUTS
-        @{ tsproj = string[]; plcs = string[] (names on disk); missing = object[] (name, projectFile); error = $null or why the
-        .tsproj could not be read (the caller then cannot prove the coverage) }
+        @{ tsproj = string[]; plcs = string[] (names on disk); missing = object[] (name, projectFile); error = $null or why }
     #>
     param([object[]]$Entries, [object[]]$PlcList, [string]$SolutionPath)
     $r = [PSCustomObject]@{ tsproj = @(); plcs = @(); missing = @(); error = $null }
-    $files = @()
-    try { $files = @(Get-TcSlnTsProjFiles -SolutionFile $SolutionPath) } catch { $r.error = "the .sln could not be read ($($_.Exception.Message))"; return $r }
+    $sl = Get-TcSlnTsProjFilesStrict -SolutionFile $SolutionPath
+    $files = @($sl.Files)
     $r.tsproj = $files
-    $disk = @()
     $errors = @()
+    if ($null -ne $sl.Error) { $errors += $sl.Error }
+    $disk = @()
     foreach ($t in $files) {
         try { $disk += @(Get-TcTsprojPlcProjects -Path $t) }
         catch { $errors += "$([IO.Path]::GetFileName($t)): $($_.Exception.Message)" }
     }
-    if ($errors.Count -gt 0) { $r.error = "the .tsproj could not be read ($($errors -join '; '))"; return $r }
     $r.plcs = @($disk | ForEach-Object { $_.name })
+    if ($errors.Count -gt 0) { $r.error = "the PLC projects on disk could not be read ($($errors -join '; '))"; return $r }
     $normPath = {
         param([string]$Path)
         if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
@@ -312,20 +376,36 @@ function Find-TcDiskPlcsWithoutCoverage {
     }
     $slnDir = $null
     if (-not [string]::IsNullOrWhiteSpace($SolutionPath)) { try { $slnDir = [IO.Path]::GetDirectoryName($SolutionPath) } catch { $slnDir = $null } }
-    $entryInfo = @(foreach ($e in @($Entries)) {
+    $owners = @()
+    foreach ($n in @(@($PlcList) | Where-Object { $null -ne $_ })) {
+        $owners += [PSCustomObject]@{ kind = 'tree'; name = [string]$n.name; path = (& $normPath ([string]$n.projectFile)); used = $false }
+    }
+    foreach ($e in @($Entries)) {
         $u = [string]$e.uniqueName
         $abs = $null
         if (-not [string]::IsNullOrWhiteSpace($u)) { if ([IO.Path]::IsPathRooted($u)) { $abs = $u } elseif ($null -ne $slnDir) { $abs = Join-Path $slnDir $u } }
-        [PSCustomObject]@{ name = [string]$e.name; path = (& $normPath $abs) }
-    })
-    $treeNames = @(@($PlcList) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.name })
-    foreach ($d in $disk) {
-        if (@($treeNames | Where-Object { $_ -ieq $d.name }).Count -gt 0) { continue }
-        $dp = & $normPath $d.projectFile
-        $hit = @($entryInfo | Where-Object { ($null -ne $dp -and $_.path -eq $dp) -or ($null -eq $_.path -and $_.name -ieq $d.name) })
-        if ($hit.Count -gt 0) { continue }
-        $r.missing += [PSCustomObject]@{ name = $d.name; projectFile = $d.projectFile }
+        $owners += [PSCustomObject]@{ kind = 'entry'; name = [string]$e.name; path = (& $normPath $abs); used = $false }
     }
+    $items = @($disk | ForEach-Object { [PSCustomObject]@{ d = $_; path = (& $normPath $_.projectFile); done = $false } })
+    # 1. path, tree items first
+    foreach ($it in $items) {
+        if ($null -eq $it.path) { continue }
+        foreach ($kind in 'tree', 'entry') {
+            if ($it.done) { break }
+            $o = @($owners | Where-Object { -not $_.used -and $_.kind -eq $kind -and $null -ne $_.path -and $_.path -eq $it.path }) | Select-Object -First 1
+            if ($null -ne $o) { $o.used = $true; $it.done = $true }
+        }
+    }
+    # 2. name, only where a path is missing on one side, and only a unique candidate
+    foreach ($it in $items) {
+        if ($it.done) { continue }
+        foreach ($kind in 'tree', 'entry') {
+            if ($it.done) { break }
+            $c = @($owners | Where-Object { -not $_.used -and $_.kind -eq $kind -and $_.name -ieq $it.d.name -and ($null -eq $it.path -or $null -eq $_.path) })
+            if ($c.Count -eq 1) { $c[0].used = $true; $it.done = $true }
+        }
+    }
+    foreach ($it in $items) { if (-not $it.done) { $r.missing += [PSCustomObject]@{ name = $it.d.name; projectFile = $it.d.projectFile } } }
     return $r
 }
 

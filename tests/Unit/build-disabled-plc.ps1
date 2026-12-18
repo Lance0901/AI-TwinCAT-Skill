@@ -407,6 +407,80 @@ Check 'D4 a .tsproj that is not readable XML proves nothing: not complete, codeV
 Set-Content -LiteralPath $sln -Value '' -Encoding ASCII
 Remove-Item -LiteralPath $tsproj -Force
 
+# PR #362 review of round 11 (counter-examples of the .tsproj check; real .sln / .tsproj / .xti files, the public Build-TcProject, only the IDE mocked).
+# Write-Sln: the .sln references these .tsproj paths (relative to the .sln folder); Write-Ts: a .tsproj with <Plc><Project .../> elements (raw XML)
+function Write-Sln([string[]]$Refs) {
+    $lines = @($Refs | ForEach-Object { "Project(`"{B1E792BE-AA5F-4E3C-8C82-674BF9C0715B}`") = `"$([IO.Path]::GetFileNameWithoutExtension($_))`", `"$_`", `"{5C8CDEE7-4302-4D5A-8C55-713EAD1B0EDB}`"" })
+    Set-Content -LiteralPath $sln -Value $lines -Encoding ASCII
+}
+function Write-Ts([string]$Rel, [string]$PlcXml) {
+    $f = Join-Path $slnDir2 $Rel
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $f) -Force
+    Set-Content -LiteralPath $f -Value ('<?xml version="1.0"?><TcSmProject><Project><Plc>' + $PlcXml + '</Plc></Project></TcSmProject>') -Encoding UTF8
+}
+function TN([string]$Name, [string]$Rel) { @{ name = $Name; disabled = $false; file = $(if ($Rel) { Join-Path $slnDir2 $Rel } else { $null }) } }
+function Show($r) { "$(Status $r) | complete=$($r.data.completeBuild) verified=$($r.data.codeVerified) missing=$(@($r.data.missingProjects) -join ',') disk=$(J $r.data.tsprojPlcs)" }
+$r11Files = @()
+# E1: two .tsproj, each with a PLC named Main (A\Main\Main.plcproj, B\Main\Main.plcproj); the tree and the contexts have only A's
+Write-Sln @('A\A.tsproj', 'B\B.tsproj')
+Write-Ts 'A\A.tsproj' '<Project Name="Main" PrjFilePath="Main\Main.plcproj"/>'
+Write-Ts 'B\B.tsproj' '<Project Name="Main" PrjFilePath="Main\Main.plcproj"/>'
+$r11Files += 'A', 'B'
+Reset-State
+Set-Scenario @((PU 'Main' $true 'A\Main\Main.plcproj')) @((TN 'Main' 'A\Main\Main.plcproj'))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'E1 two .tsproj with a PLC Main each, tree and contexts only A''s: B''s Main is missing (a name does not stand in for another path), not complete' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and (@($r.data.missingProjects) -join ',') -eq 'Main') (Show $r)
+# E2: one .tsproj, its Main is C\Main\Main.plcproj; the tree item Main and the entry are Other\Main.plcproj
+Write-Sln @('C\C.tsproj')
+Write-Ts 'C\C.tsproj' '<Project Name="Main" PrjFilePath="Main\Main.plcproj"/>'
+$r11Files += 'C'
+Reset-State
+Set-Scenario @((PU 'Main' $true 'Other\Main.plcproj')) @((TN 'Main' 'Other\Main.plcproj'))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'E2 the .tsproj''s Main has another .plcproj path than the tree item Main: missing, not complete' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and (@($r.data.missingProjects) -join ',') -eq 'Main') (Show $r)
+# E3: the .sln does not exist
+Reset-State
+Set-Scenario @((P 'plc' $true)) @((T 'plc' $false))
+& $mod { param($s) $script:TcSolutionPath = $s } (Join-Path $slnDir2 'absent.sln')
+$r = Build-TcProject -WarningAction SilentlyContinue
+& $mod { param($s) $script:TcSolutionPath = $s } $sln
+Check 'E3 the .sln does not exist: the PLC projects on disk are not known -> codeVerified null, not complete' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and [string]$r.data.tsprojPlcs.error -match 'sln') (Show $r)
+# E4: the .sln references D.tsproj (ScienTech_Polar2, FrameworkUnitTest) and E.tsproj, which is not on disk (RobustSolutionFramework would be in it)
+Write-Sln @('D\D.tsproj', 'E\E.tsproj')
+Write-Ts 'D\D.tsproj' '<Project Name="ScienTech_Polar2" PrjFilePath="ScienTech_Polar2\ScienTech_Polar2.plcproj"/><Project Name="FrameworkUnitTest" PrjFilePath="FrameworkUnitTest\FrameworkUnitTest.plcproj"/>'
+$r11Files += 'D'
+Reset-State
+Set-Scenario @((PU 'ScienTech_Polar2' $true 'D\ScienTech_Polar2\ScienTech_Polar2.plcproj'), (PU 'FrameworkUnitTest' $true 'D\FrameworkUnitTest\FrameworkUnitTest.plcproj')) @((T 'ScienTech_Polar2' $false), (T 'FrameworkUnitTest' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'E4 one of the two .tsproj the .sln references is not on disk: not complete, codeVerified null, the reference named' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and [string]$r.data.tsprojPlcs.error -match 'E\.tsproj') (Show $r)
+# E5: two embedded PLCs and RobustSolutionFramework in an independent file (<Project File="RobustSolutionFramework.xti"/>, _Config\PLC\, measured
+# 2026-11-01 phase3-probe question 20); the tree and the contexts lack it
+$xtiTs = '<Project Name="ScienTech_Polar2" PrjFilePath="ScienTech_Polar2\ScienTech_Polar2.plcproj"/><Project File="RobustSolutionFramework.xti"/><Project Name="FrameworkUnitTest" PrjFilePath="FrameworkUnitTest\FrameworkUnitTest.plcproj"/>'
+Write-Sln @('F\F.tsproj')
+Write-Ts 'F\F.tsproj' $xtiTs
+$xti = Join-Path $slnDir2 'F\_Config\PLC\RobustSolutionFramework.xti'
+$null = New-Item -ItemType Directory -Path (Split-Path -Parent $xti) -Force
+Set-Content -LiteralPath $xti -Value '<?xml version="1.0"?><TcSmItem><Project GUID="{D1F70DB5-3536-488A-83E6-E4C0D6DDBD8B}" Name="RobustSolutionFramework" PrjFilePath="..\..\RobustSolutionFramework\RobustSolutionFramework.plcproj" AmsPort="852"/></TcSmItem>' -Encoding UTF8
+$r11Files += 'F'
+Reset-State
+Set-Scenario @((PU 'ScienTech_Polar2' $true 'F\ScienTech_Polar2\ScienTech_Polar2.plcproj'), (PU 'FrameworkUnitTest' $true 'F\FrameworkUnitTest\FrameworkUnitTest.plcproj')) @((T 'ScienTech_Polar2' $false), (T 'FrameworkUnitTest' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'E5 a PLC in an independent .xti, missing from tree and contexts: read from the .xti, missing, not complete' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and (@($r.data.missingProjects) -join ',') -eq 'RobustSolutionFramework' -and @($r.data.tsprojPlcs.plcs).Count -eq 3) (Show $r)
+# E5b: the same, the .xti cannot be read (not on disk): not verified, never left out
+Remove-Item -LiteralPath $xti -Force
+Reset-State
+Set-Scenario @((PU 'ScienTech_Polar2' $true 'F\ScienTech_Polar2\ScienTech_Polar2.plcproj'), (PU 'FrameworkUnitTest' $true 'F\FrameworkUnitTest\FrameworkUnitTest.plcproj')) @((T 'ScienTech_Polar2' $false), (T 'FrameworkUnitTest' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'E5b the independent .xti of a PLC cannot be read: codeVerified null, not complete, the .xti named' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and [string]$r.data.tsprojPlcs.error -match 'RobustSolutionFramework\.xti') (Show $r)
+# E6 (control): the three PLCs (one of them .xti) all in tree and contexts -> complete
+Set-Content -LiteralPath $xti -Value '<?xml version="1.0"?><TcSmItem><Project Name="RobustSolutionFramework" PrjFilePath="..\..\RobustSolutionFramework\RobustSolutionFramework.plcproj"/></TcSmItem>' -Encoding UTF8
+Reset-State
+Set-Scenario @((PU 'ScienTech_Polar2' $true 'F\ScienTech_Polar2\ScienTech_Polar2.plcproj'), (PU 'RobustSolutionFramework' $true 'F\RobustSolutionFramework\RobustSolutionFramework.plcproj'), (PU 'FrameworkUnitTest' $true 'F\FrameworkUnitTest\FrameworkUnitTest.plcproj')) @((T 'ScienTech_Polar2' $false), (T 'RobustSolutionFramework' $false), (T 'FrameworkUnitTest' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'E6 control: all three (one in an .xti) in tree and contexts -> complete' ($r.data.completeBuild -eq $true -and @($r.data.missingProjects).Count -eq 0 -and $null -eq $r.data.tsprojPlcs.error) (Show $r)
+Set-Content -LiteralPath $sln -Value '' -Encoding ASCII
+foreach ($d in $r11Files) { Remove-Item -LiteralPath (Join-Path $slnDir2 $d) -Recurse -Force -ErrorAction SilentlyContinue }
+
 # round 6 step 7-3: a missing PLC whose name could not be read is still listed, under its .plcproj (or tree path), never as ''
 Reset-State
 Set-Scenario @() @((@{ name = ''; disabled = $false; file = (Join-Path $slnDir2 'ScienTech_Polar2\ScienTech_Polar2.plcproj') }), (T 'RobustSolutionFramework' $false), (@{ name = ''; disabled = $false; file = $null }))
