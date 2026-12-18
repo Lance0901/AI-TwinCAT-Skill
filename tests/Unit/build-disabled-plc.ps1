@@ -370,6 +370,43 @@ Check 'R6f Build-TcProject: an unrelated leftover entry (OtherPLC) does not cove
 $m = Missing @((E 'Line1' 'Line1\Line1.plcproj'), (E 'OtherPLC' 'Other\OtherPLC.plcproj')) @((N 'Line1' $false $null), (N 'Line2' $false $null))
 Check 'R6g Find-TcPlcNodesWithoutCoverage: a node without path and without an entry of its name is missing, leftover entries are not counted' ($m -eq 'Line2') "missing='$m'"
 
+# re #345 round 10 (7-2, measured 2026-12-19, a new IDE 76140 built right after the solution opened): SolutionContexts AND the PLC tree both
+# lacked RobustSolutionFramework; the build said completeBuild true with 2 of 3 PLCs. The .tsproj on disk (the .sln references it) lists all 3:
+# it is the source that does not depend on the IDE. The real Build-TcProject reads the real .sln / .tsproj; only the IDE reads are mocked.
+$tsDir = Join-Path $slnDir2 'Demo'
+$null = New-Item -ItemType Directory -Path $tsDir -Force
+$tsproj = Join-Path $tsDir 'Demo.tsproj'
+function Write-Tsproj([string[]]$Plcs, [string]$Raw = $null) {
+    $body = if (-not [string]::IsNullOrEmpty($Raw)) { $Raw } else {
+        '<?xml version="1.0"?><TcSmProject><Project ProjectGUID="{5C8CDEE7-4302-4D5A-8C55-713EAD1B0EDB}"><Plc>' +
+        (($Plcs | ForEach-Object { "<Project GUID=`"{00000000-0000-0000-0000-000000000000}`" Name=`"$_`" PrjFilePath=`"$_\$_.plcproj`" AmsPort=`"851`"/>" }) -join '') +
+        '</Plc></Project></TcSmProject>' }
+    Set-Content -LiteralPath $tsproj -Value $body -Encoding UTF8
+    Set-Content -LiteralPath $sln -Value ('Project("{B1E792BE-AA5F-4E3C-8C82-674BF9C0715B}") = "Demo", "Demo\Demo.tsproj", "{5C8CDEE7-4302-4D5A-8C55-713EAD1B0EDB}"') -Encoding ASCII
+}
+$three = @('ScienTech_Polar2', 'RobustSolutionFramework', 'FrameworkUnitTest')
+Write-Tsproj $three
+Reset-State
+Set-Scenario @((P 'ScienTech_Polar2' $true), (P 'FrameworkUnitTest' $true)) @((T 'ScienTech_Polar2' $false), (T 'FrameworkUnitTest' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+$d = $r.data
+Check 'D1 7-2: contexts and PLC tree both lack RobustSolutionFramework, the .tsproj lists it -> missing, completeBuild false, codeVerified null' ($r.success -and $d.completeBuild -eq $false -and $d.coverageComplete -eq $false -and $null -eq $d.codeVerified -and (@($d.missingProjects) -join ',') -eq 'RobustSolutionFramework' -and @($d.tsprojPlcs.plcs).Count -eq 3 -and $null -ne (Get-Entry)) "$(Status $r) | complete=$($d.completeBuild) coverage=$($d.coverageComplete) verified=$($d.codeVerified) missing=$(@($d.missingProjects) -join ',') disk=$(J $d.tsprojPlcs)"
+Reset-State
+Set-Scenario @((P 'ScienTech_Polar2' $true), (P 'RobustSolutionFramework' $true), (P 'FrameworkUnitTest' $true)) @((T 'ScienTech_Polar2' $false), (T 'RobustSolutionFramework' $false), (T 'FrameworkUnitTest' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'D2 7-1: all 3 in contexts, tree and .tsproj -> complete as before' ($r.data.completeBuild -eq $true -and @($r.data.missingProjects).Count -eq 0 -and $null -eq $r.data.tsprojPlcs.error) "$(Status $r) disk=$(J $r.data.tsprojPlcs)"
+Reset-State
+Set-Scenario @((P 'ScienTech_Polar2' $true), (P 'RobustSolutionFramework' $true), (P 'FrameworkUnitTest' $true)) @((T 'ScienTech_Polar2' $false), (T 'FrameworkUnitTest' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'D3 the tree lacks a PLC that has a SolutionContexts entry of the same .plcproj path (built): covered, complete' ($r.data.completeBuild -eq $true -and @($r.data.missingProjects).Count -eq 0) "$(Status $r)"
+Write-Tsproj @() '<TcSmProject><Project><Plc>'
+Reset-State
+Set-Scenario @((P 'ScienTech_Polar2' $true), (P 'FrameworkUnitTest' $true)) @((T 'ScienTech_Polar2' $false), (T 'FrameworkUnitTest' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'D4 a .tsproj that is not readable XML proves nothing: not complete, codeVerified null, the error is reported' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and [string]$r.data.tsprojPlcs.error -match 'could not be read') "complete=$($r.data.completeBuild) verified=$($r.data.codeVerified) disk=$(J $r.data.tsprojPlcs)"
+Set-Content -LiteralPath $sln -Value '' -Encoding ASCII
+Remove-Item -LiteralPath $tsproj -Force
+
 # round 6 step 7-3: a missing PLC whose name could not be read is still listed, under its .plcproj (or tree path), never as ''
 Reset-State
 Set-Scenario @() @((@{ name = ''; disabled = $false; file = (Join-Path $slnDir2 'ScienTech_Polar2\ScienTech_Polar2.plcproj') }), (T 'RobustSolutionFramework' $false), (@{ name = ''; disabled = $false; file = $null }))

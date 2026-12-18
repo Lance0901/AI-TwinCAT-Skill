@@ -252,6 +252,83 @@ function Find-TcPlcNodesWithoutCoverage {
     return $missing
 }
 
+function Get-TcTsprojPlcProjects {
+    <#
+    .SYNOPSIS
+        The PLC projects a .tsproj lists on disk: Name and PrjFilePath of every /TcSmProject/Project/Plc/Project[@Name]
+        (the element Get-TcTsprojPlcName reads; measured in C:\T\tc345p ScienTech-Polar2.tsproj 2026-12-19: the three PLCs
+        ScienTech_Polar2, RobustSolutionFramework, FrameworkUnitTest with PrjFilePath relative to the .tsproj folder).
+        projectFile is absolute (a relative PrjFilePath against the .tsproj folder), $null without PrjFilePath.
+        A PLC kept in an independent project file (.xti) has no Name there and is not listed. Throws when the file is
+        not readable XML.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.XmlResolver = $null
+    $xml.Load($Path)
+    $dir = [IO.Path]::GetDirectoryName($Path)
+    $out = @()
+    foreach ($node in @($xml.SelectNodes('/TcSmProject/Project/Plc/Project[@Name]'))) {
+        $n = [string]$node.GetAttribute('Name')
+        if ([string]::IsNullOrWhiteSpace($n)) { continue }
+        $f = [string]$node.GetAttribute('PrjFilePath')
+        $abs = $null
+        if (-not [string]::IsNullOrWhiteSpace($f)) { $abs = $(if ([IO.Path]::IsPathRooted($f)) { $f } else { Join-Path $dir $f }) }
+        $out += [PSCustomObject]@{ name = $n; projectFile = $abs; tsproj = $Path }
+    }
+    return $out
+}
+
+function Find-TcDiskPlcsWithoutCoverage {
+    <#
+    .SYNOPSIS
+        re #345 round 10 (7-2, an IDE that had just opened the solution): SolutionContexts AND the PLC tree both lacked
+        RobustSolutionFramework, so Find-TcPlcNodesWithoutCoverage had nothing to report and the build said complete.
+        The .tsproj files on disk (referenced by the .sln, Get-TcSlnTsProjFiles; Get-TcTsprojPlcProjects) do not depend
+        on the IDE: every PLC they list must be a PLC tree item (same name; the tree match then decides) or have a
+        SolutionContexts entry of the same .plcproj path (an entry whose path cannot be built: the same name). One that
+        has neither is returned as missing. Never throws, never touches the IDE.
+    .OUTPUTS
+        @{ tsproj = string[]; plcs = string[] (names on disk); missing = object[] (name, projectFile); error = $null or why the
+        .tsproj could not be read (the caller then cannot prove the coverage) }
+    #>
+    param([object[]]$Entries, [object[]]$PlcList, [string]$SolutionPath)
+    $r = [PSCustomObject]@{ tsproj = @(); plcs = @(); missing = @(); error = $null }
+    $files = @()
+    try { $files = @(Get-TcSlnTsProjFiles -SolutionFile $SolutionPath) } catch { $r.error = "the .sln could not be read ($($_.Exception.Message))"; return $r }
+    $r.tsproj = $files
+    $disk = @()
+    $errors = @()
+    foreach ($t in $files) {
+        try { $disk += @(Get-TcTsprojPlcProjects -Path $t) }
+        catch { $errors += "$([IO.Path]::GetFileName($t)): $($_.Exception.Message)" }
+    }
+    if ($errors.Count -gt 0) { $r.error = "the .tsproj could not be read ($($errors -join '; '))"; return $r }
+    $r.plcs = @($disk | ForEach-Object { $_.name })
+    $normPath = {
+        param([string]$Path)
+        if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+        try { return (Get-TcLongPath $Path).TrimEnd('\', '/').ToLowerInvariant() } catch { return $null }
+    }
+    $slnDir = $null
+    if (-not [string]::IsNullOrWhiteSpace($SolutionPath)) { try { $slnDir = [IO.Path]::GetDirectoryName($SolutionPath) } catch { $slnDir = $null } }
+    $entryInfo = @(foreach ($e in @($Entries)) {
+        $u = [string]$e.uniqueName
+        $abs = $null
+        if (-not [string]::IsNullOrWhiteSpace($u)) { if ([IO.Path]::IsPathRooted($u)) { $abs = $u } elseif ($null -ne $slnDir) { $abs = Join-Path $slnDir $u } }
+        [PSCustomObject]@{ name = [string]$e.name; path = (& $normPath $abs) }
+    })
+    $treeNames = @(@($PlcList) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.name })
+    foreach ($d in $disk) {
+        if (@($treeNames | Where-Object { $_ -ieq $d.name }).Count -gt 0) { continue }
+        $dp = & $normPath $d.projectFile
+        $hit = @($entryInfo | Where-Object { ($null -ne $dp -and $_.path -eq $dp) -or ($null -eq $_.path -and $_.name -ieq $d.name) })
+        if ($hit.Count -gt 0) { continue }
+        $r.missing += [PSCustomObject]@{ name = $d.name; projectFile = $d.projectFile }
+    }
+    return $r
+}
+
 function Get-TcPlcMatchErrorText {
     # Common wording of a failed Resolve-TcPlcCoverageNodes; -Consequence is what the caller does.
     param([string]$Reasons, [string]$Consequence)

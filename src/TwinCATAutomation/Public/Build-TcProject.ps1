@@ -222,8 +222,10 @@
         data.skippedProjects (names, status 'skipped' only), data.disabledProjects (names, status
         'disabled'), data.missingProjects (names, status 'missing': re #345 round 5, an enabled PLC of the TwinCAT
         tree (Get-TcPlcProjectList) without a SolutionContexts entry; a fresh IDE listed 2 of 3 or none, measured
-        2026-12-17), data.coverageComplete (every PLC project except the 'disabled' ones 'built', none
-        'missing', the PLC tree read, and at least one such project).
+        2026-12-17; re #345 round 10, also a PLC the .tsproj lists on disk that is neither a tree item nor an
+        entry of its .plcproj path: the tree lacked it as well, 2026-12-19), data.tsprojPlcs (tsproj, plcs = the
+        PLC names on disk, error), data.coverageComplete (every PLC project except the 'disabled' ones 'built', none
+        'missing', the PLC tree and the .tsproj read, and at least one such project).
         Disabled PLC projects (#104): XAE does not activate a disabled PLC project and Enable-TcConfig
         leaves it out, so a disabled project that the configuration skips is no coverage gap: it
         is not in skippedProjects, does not raise PROJECT_SKIPPED_BY_CONFIGURATION and does not
@@ -371,6 +373,8 @@
     $plcList = $null
     # re #345 round 5: enabled PLC tree items without a SolutionContexts entry (status 'missing'); $null = not checked
     $missingNodes = $null
+    # re #345 round 10: the PLC projects the .tsproj lists on disk (Find-TcDiskPlcsWithoutCoverage); $null = not checked
+    $diskPlcs = $null
     foreach ($p in @($coverage.projects)) { $p | Add-Member -NotePropertyName 'disabled' -NotePropertyValue $false -Force }
     if ($null -eq $coverage.error) {
         $plcList = $null
@@ -408,7 +412,11 @@
         # tree must have an entry; one without is added as 'missing' (not compiled as far as anyone knows). A PLC list that
         # could not be read leaves $missingNodes $null: the coverage is then not proven either (below).
         if ($null -ne $plcList) {
+            # re #345 round 10 (7-2): the tree can lack a PLC just as SolutionContexts can (an IDE that has just opened the solution); the
+            # .tsproj on disk says which PLCs the project has. One in neither is missing; a .tsproj that cannot be read proves nothing.
+            $diskPlcs = Find-TcDiskPlcsWithoutCoverage -Entries @($coverage.projects) -PlcList $plcList -SolutionPath ([string]$script:TcSolutionPath)
             $missingNodes = @(Find-TcPlcNodesWithoutCoverage -Entries @($coverage.projects) -PlcList $plcList -SolutionPath ([string]$script:TcSolutionPath))
+            foreach ($d in @($diskPlcs.missing)) { $missingNodes += ,([PSCustomObject]@{ name = $d.name; projectFile = $d.projectFile; nodePath = $null }) }
             foreach ($n in $missingNodes) {
                 # round 6 step 7-3: a node whose name could not be read is still named (its .plcproj, else its tree path): never ''
                 $label = [string]$n.name
@@ -420,6 +428,7 @@
                     shouldBuild = $null; status = 'missing'; disabled = $false
                 })
             }
+            if ($null -ne $diskPlcs.error) { $missingNodes = $null }
         }
     }
     $missingProjects = @($coverage.projects | Where-Object { $_.status -eq 'missing' } | ForEach-Object { $_.name })
@@ -899,7 +908,7 @@
             }
             elseif ($null -eq $missingNodes) {
                 $codeVerified = $null
-                $coverageWhy = "the PLC projects of the TwinCAT project could not be read ($disabledCheckError), so it is not known whether the project list of the active solution configuration has all of them"
+                $coverageWhy = "the PLC projects of the TwinCAT project could not be read ($(if ($null -ne $diskPlcs -and $null -ne $diskPlcs.error) { $diskPlcs.error } else { $disabledCheckError })), so it is not known whether the project list of the active solution configuration has all of them"
             }
             elseif ($projects.Count -eq 0) {
                 $codeVerified = $false
@@ -941,6 +950,7 @@
             disabledProjects = $disabledProjects
             disabledMatchBy  = $disabledMatchBy
             missingProjects  = $missingProjects
+            tsprojPlcs       = $(if ($null -ne $diskPlcs) { [PSCustomObject]@{ tsproj = @($diskPlcs.tsproj); plcs = @($diskPlcs.plcs); error = $diskPlcs.error } } else { $null })
             coverageComplete = $coverageComplete
             solutionConfiguration = $solutionConfiguration
             solutionPlatform = $solPlat.platform
