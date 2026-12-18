@@ -202,7 +202,8 @@ Reset-State
 Set-Scenario @((PU 'PLC' $false 'Demo\PLC\PLC.plcproj'), (PU 'PLC' $false 'Demo\Line2\PLC.plcproj')) @((T 'PLC' $true), (T 'Line2' $false))
 $r = Build-TcProject -WarningAction SilentlyContinue
 $d = $r.data
-Check 'M1 A: two PLC.plcproj + disabled PLC / enabled Line2 -> both skipped (not disabled), completeBuild false' ((Status $r) -eq 'PLC=skipped/False,PLC=skipped/False' -and $d.completeBuild -eq $false -and @($d.disabledProjects).Count -eq 0 -and $d.warningCode -eq 'PROJECT_SKIPPED_BY_CONFIGURATION') "$(Status $r) $(J $d.warningCodes)"
+# PR #362 final review item 2: Line2 (no path, no entry of its name) is missing too - a leftover entry no longer stands in for it by count
+Check 'M1 A: two PLC.plcproj + disabled PLC / enabled Line2 -> both skipped (not disabled), Line2 missing, completeBuild false' ((Status $r) -eq 'PLC=skipped/False,PLC=skipped/False,Line2=missing/False' -and $d.completeBuild -eq $false -and @($d.disabledProjects).Count -eq 0 -and $d.warningCode -eq 'PROJECT_SKIPPED_BY_CONFIGURATION') "$(Status $r) $(J $d.warningCodes)"
 Check 'M1 A: disabledCheckError names the ambiguity' ($d.disabledCheckError -match 'one to one' -and $d.disabledCheckError -match "disabled PLC 'PLC' matches 2" -and $d.disabledCheckError -match "enabled PLC 'Line2' matches no") ([string]$d.disabledCheckError)
 Check 'M1 A: BUILD_REQUIRED recorded' ($null -ne $d.buildRequired -and $null -ne (Get-Entry)) (J $d)
 # B: enabled node 'Main' whose file is Legacy.plcproj; a disabled node 'Legacy' with file OldDemo.plcproj
@@ -210,7 +211,7 @@ Reset-State
 Set-Scenario @((PU 'Legacy' $false 'Demo\Main\Legacy.plcproj'), (PU 'OldDemo' $false 'Demo\Legacy\OldDemo.plcproj')) @((T 'Main' $false), (T 'Legacy' $true))
 $r = Build-TcProject -WarningAction SilentlyContinue
 $d = $r.data
-Check 'M1 B: enabled Main (Legacy.plcproj) is not marked disabled by the disabled node Legacy' ((Status $r) -eq 'Legacy=skipped/False,OldDemo=skipped/False' -and $d.completeBuild -eq $false -and @($d.disabledProjects).Count -eq 0 -and (@($d.skippedProjects) -join ',') -eq 'Legacy,OldDemo') "$(Status $r)"
+Check 'M1 B: enabled Main (Legacy.plcproj) is not marked disabled by the disabled node Legacy (and, without a path, is missing: PR #362 item 2)' ((Status $r) -eq 'Legacy=skipped/False,OldDemo=skipped/False,Main=missing/False' -and $d.completeBuild -eq $false -and @($d.disabledProjects).Count -eq 0 -and (@($d.skippedProjects) -join ',') -eq 'Legacy,OldDemo') "$(Status $r)"
 Check 'M1 B: disabledCheckError names the unmatched enabled node' ($d.disabledCheckError -match "enabled PLC 'Main' matches no") ([string]$d.disabledCheckError)
 Set-Scenario @((PU 'Legacy' $false 'Demo\Main\Legacy.plcproj'), (PU 'OldDemo' $false 'Demo\Legacy\OldDemo.plcproj')) @((T 'Main' $false), (T 'Legacy' $true))
 $r = Build-TcProject -ExpectedProject 'Legacy' -WarningAction SilentlyContinue
@@ -220,10 +221,12 @@ Set-Scenario @((P 'plc' $true), (P 'demo' $false)) @((T 'plc' $false), (T 'demo'
 $r = Build-TcProject -WarningAction SilentlyContinue
 # round 6 review: the one entry covers one node only, the enabled DEMO is missing (it was taken as covered before)
 Check 'M1: an entry matching two tree items -> fail closed' ((Status $r) -eq 'plc=built/False,demo=skipped/False,DEMO=missing/False' -and $r.data.completeBuild -eq $false -and $r.data.disabledCheckError -match "entry 'Demo\\demo\\demo.plcproj' matches 2") "$(Status $r) $($r.data.disabledCheckError)"
-# no disabled node at all: no one-to-one check, no disabledCheckError (an enabled node with another file name is fine)
+# no disabled node at all: no one-to-one check, no disabledCheckError. PR #362 final review item 2: an enabled node with another file name and
+# no readable .plcproj path (Main, file Legacy.plcproj) is no longer covered by the leftover entry: nothing ties Legacy.plcproj to Main (it was
+# complete before). With its path (ProduceXml ProjectPath, absolute on 4026 + VS2022) it is matched by path (R6e, plc).
 Set-Scenario @((P 'plc' $true), (P 'Legacy' $true)) @((T 'plc' $false), (T 'Main' $false))
 $r = Build-TcProject -WarningAction SilentlyContinue
-Check 'no disabled node -> no disabledCheckError, complete' ($null -eq $r.data.PSObject.Properties['disabledCheckError'] -and $r.data.completeBuild -eq $true) (J $r.data)
+Check 'no disabled node -> no disabledCheckError; Main without path is missing, not complete' ($null -eq $r.data.PSObject.Properties['disabledCheckError'] -and $r.data.completeBuild -eq $false -and (@($r.data.missingProjects) -join ',') -eq 'Main') (J $r.data)
 
 # --- S2: Get-TcPlcProjectList returns nothing -> every entry enabled, old behaviour
 Reset-State
@@ -342,20 +345,30 @@ Check 'R6a a node with a path takes only the entry of that path (no name fallbac
 # b: one entry, two nodes without path whose names both match it
 $m = Missing @((E 'plc' 'plc\plc.plcproj')) @((N 'plc' $false $null), (N 'PLC' $false $null))
 Check 'R6b one entry matched by name covers one node only -> the second is missing' ($m -eq 'PLC') "missing='$m'"
-# c: the disabled SimPLC has the entry (file Sim, no name match), the enabled Machine has none; neither node knows its path
+# c: the entry Sim (no name match) is not lent to the enabled Machine; neither node knows its path (the disabled SimPLC is never missing)
 $m = Missing @((E 'Sim' 'Sim\Sim.plcproj')) @((N 'Machine' $false $null), (N 'SimPLC' $true $null))
-Check 'R6c a disabled node claims a leftover entry before an enabled one -> Machine missing' ($m -eq 'Machine') "missing='$m'"
+Check 'R6c a leftover entry does not cover an enabled node without path -> Machine missing' ($m -eq 'Machine') "missing='$m'"
 # d: the name match finds an entry that a path match used already (the name node listed first)
 $m = Missing @((E 'Line1' 'Line1\Line1.plcproj')) @((N 'Line1' $false $null), (N 'Main' $false 'Line1\Line1.plcproj'))
 Check 'R6d the name match skips an entry a path match took -> Line1 missing' ($m -eq 'Line1') "missing='$m'"
-# still covered: path case / ..\ differences, a disabled node with a path, a name node and a leftover node
+# still covered: path case / ..\ differences, a disabled node with a path. PR #362 final review item 2: the leftover entry x\Other.plcproj no longer
+# covers Legacy (no path, no entry of its name): nothing ties it to Legacy, it may be another PLC -> Legacy missing (it used to be counted covered)
 $m = Missing @((E 'plc' 'PLC\PLC.PLCPROJ'), (E 'demo' 'demo\demo.plcproj'), (E 'x' 'x\Other.plcproj')) @((N 'plc' $false 'plc\..\plc\plc.plcproj'), (N 'demo' $true 'demo\demo.plcproj'), (N 'Legacy' $false $null))
-Check 'R6e path case and ..\ still match; a leftover entry still covers a node without path -> none missing' ($m -eq '') "missing='$m'"
+Check 'R6e path case and ..\ still match; a leftover entry does not cover a node without path -> Legacy missing' ($m -eq 'Legacy') "missing='$m'"
 # through Build-TcProject: case a gives completeBuild false and names Line2
 Reset-State
 Set-Scenario @((PU 'Line2' $true 'A\Line2.plcproj')) @((@{ name = 'Line1'; disabled = $false; file = (Join-Path $slnDir2 'A\Line2.plcproj') }), (@{ name = 'Line2'; disabled = $false; file = (Join-Path $slnDir2 'B\Line2.plcproj') }))
 $r = Build-TcProject -WarningAction SilentlyContinue
 Check 'R6a Build-TcProject: completeBuild false, missingProjects Line2' ($r.data.completeBuild -eq $false -and (@($r.data.missingProjects) -join ',') -eq 'Line2') "$(Status $r)"
+
+# PR #362 final review item 2: Line2 has a readable name but no usable .plcproj path; the configuration has Line1 and OtherPLC (a PLC of another
+# TwinCAT project), not Line2. The entry nobody claimed must not stand in for Line2 by count: Line2 is missing, the build is not complete.
+Reset-State
+Set-Scenario @((P 'Line1' $true), (P 'OtherPLC' $true)) @((T 'Line1' $false), (T 'Line2' $false))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'R6f Build-TcProject: an unrelated leftover entry (OtherPLC) does not cover Line2 -> completeBuild false, missingProjects Line2' ($r.data.completeBuild -eq $false -and (@($r.data.missingProjects) -join ',') -eq 'Line2' -and $r.data.coverageComplete -ne $true) "$(Status $r) | complete=$($r.data.completeBuild) coverage=$($r.data.coverageComplete) missing=$(@($r.data.missingProjects) -join ',')"
+$m = Missing @((E 'Line1' 'Line1\Line1.plcproj'), (E 'OtherPLC' 'Other\OtherPLC.plcproj')) @((N 'Line1' $false $null), (N 'Line2' $false $null))
+Check 'R6g Find-TcPlcNodesWithoutCoverage: a node without path and without an entry of its name is missing, leftover entries are not counted' ($m -eq 'Line2') "missing='$m'"
 
 # round 6 step 7-3: a missing PLC whose name could not be read is still listed, under its .plcproj (or tree path), never as ''
 Reset-State

@@ -227,6 +227,7 @@ namespace TcAutomation
         public int FlagSets, Counts, Rows, Sleeps, Refilters, RowPasses;
         public double FlagSetMs, CountMs, RowMs, SleepMs, RefilterMs;
         public int LastCount = -1;   // of the current stage
+        public int MaxCount = -1;    // the highest Count since it was set to -1 (the second look at the Error rows, PR #362 final review item 1)
         public int BlankSeen;        // see ErrorListComResult
         public double BlankWaitMs, ZeroHeldMs;
         public int IndexErrors, FalseZeros;
@@ -269,7 +270,7 @@ namespace TcAutomation
         public int Count()
         {
             var sw = Stopwatch.StartNew();
-            try { LastCount = s.Count(); return LastCount; }
+            try { LastCount = s.Count(); if (LastCount > MaxCount) MaxCount = LastCount; return LastCount; }
             finally
             {
                 double ms = sw.Elapsed.TotalMilliseconds;
@@ -703,10 +704,16 @@ namespace TcAutomation
         // The second look at the Error rows: from the all-on view back to errors only, ConfirmMinMs in that view, then the same stable Count and the
         // same rows as before, and the Count still the same one settle interval later. The time runs from the first Count in the view: the IDE
         // filters the list in that call, not when the buttons are written, so a wait before it would prove nothing.
+        // PR #362 final review item 1: every Count of the second look counts, the first one and those of the wait too (one at least every 500 ms).
+        // No Error row read and a Count that is not 0 (a load error of a flapping list that comes and goes): list-changing, not verified - a new
+        // round could meet the moment without that row again. The first Count can also be the all-on list of the view before (the buttons late);
+        // that is not told apart from such a row, so it ends the read the same way (fail closed). Error rows read and a Count higher than them:
+        // false, as before when the rows differ (the caller reads the Error rows again and has them, or ends count-unstable).
         static bool ErrorsAreTheSame(TimedSource s, List<ErrorListComRow> first, int count, ErrorListComOptions o, Budget b, out int blank)
         {
             blank = 0;
             SetFlags(s, true, false, false);
+            s.MaxCount = -1;
             if (o.ConfirmMinMs > 0)
             {
                 s.Count();
@@ -714,15 +721,19 @@ namespace TcAutomation
                 for (double left = o.ConfirmMinMs; left > 0; left = o.ConfirmMinMs - (s.Clock.Elapsed.TotalMilliseconds - shownAt))
                 {
                     if (b.Over) throw new ReasonException("timeout");
+                    if (s.MaxCount > count) return CountWasHigher(count);
                     s.Sleep((int)Math.Max(1.0, Math.Min(500.0, left)));
+                    s.Count();
                 }
             }
             // the view before may still be shown
             for (int poll = 0; SettledCount(s, o, b, true) != count; poll++)
             {
+                if (s.MaxCount > count) return CountWasHigher(count);
                 if (poll >= 3) return false;
                 s.Sleep(o.SettleMs);
             }
+            if (s.MaxCount > count) return CountWasHigher(count);
             if (count == 0) return true;
             // the first look read the list twice, one whole reading that equals it is enough here
             double until = s.Clock.Elapsed.TotalMilliseconds + Math.Min(o.ErrorsMaxMs > 0 ? o.ErrorsMaxMs : double.MaxValue, b.LeftToCap * 0.9);
@@ -743,7 +754,16 @@ namespace TcAutomation
                 if (o.RetryMs > 0) { s.Sleep(o.RetryMs); b.Extend(o.RetryMs); }
             }
             s.Sleep(o.SettleMs);
-            return s.Count() == count || SettledCount(s, o, b, true) == count;
+            bool same = s.Count() == count || SettledCount(s, o, b, true) == count;
+            if (s.MaxCount > count) return CountWasHigher(count);
+            return same;
+        }
+
+        // ErrorsAreTheSame saw a Count above the Error rows read (see there)
+        static bool CountWasHigher(int count)
+        {
+            if (count == 0) throw new ReasonException("list-changing");
+            return false;
         }
 
         // RPC_E_CALL_REJECTED / RPC_E_SERVERCALL_RETRYLATER: the IDE is busy (measured 2026-12-17: right after a build). The call is made again until the

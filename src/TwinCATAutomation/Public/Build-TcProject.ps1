@@ -1170,19 +1170,24 @@
                     # entries in the order of $coverage.projects (= $projects): .plcproj path first, then name
                     # (Resolve-TcPlcCoverageNodes). Not one to one -> no PLC is guessed: every entry gets
                     # loggedIn $null with the match error (fail closed, never a name fallback then).
+                    # A 'missing' entry (an enabled tree item without an entry, re #345) was made from its own tree item and was not in this build:
+                    # left out, so it cannot hide that the tree item matches no .plcproj entry (PR #362 final review item 2: such items are missing now)
                     $loginNodes = $null
                     $loginMatchError = $null
                     if ($null -ne $loginPlcList) {
-                        $lm = Resolve-TcPlcCoverageNodes -Entries @($coverage.projects) -PlcList $loginPlcList -SolutionPath ([string]$script:TcSolutionPath)
+                        $lm = Resolve-TcPlcCoverageNodes -Entries @($coverage.projects | Where-Object { $_.status -ne 'missing' }) -PlcList $loginPlcList -SolutionPath ([string]$script:TcSolutionPath)
                         if ($null -eq $lm.Error) { $loginNodes = $lm.Nodes }
                         else { $loginMatchError = Get-TcPlcMatchErrorText -Reasons $lm.Error -Consequence 'the login state is not read' }
                     }
                     $states = [System.Collections.Generic.List[object]]::new()
+                    $k = -1   # index into the entries given to Resolve-TcPlcCoverageNodes (the 'missing' ones left out)
                     for ($i = 0; $i -lt $projects.Count; $i++) {
                         $pj = $projects[$i]
+                        if ($pj.status -eq 'missing') { continue }
+                        $k++
                         if ($pj.status -eq 'skipped' -or $pj.status -eq 'disabled') { continue }
                         $node = $null
-                        if ($null -ne $loginNodes -and $i -lt $loginNodes.Count) { $node = $loginNodes[$i] }
+                        if ($null -ne $loginNodes -and $k -lt $loginNodes.Count) { $node = $loginNodes[$k] }
                         # an entry the match left without a node: by name, but never a node already
                         # assigned to another entry (the same PLC would be read twice)
                         if ($null -eq $node -and $null -ne $loginNodes) {

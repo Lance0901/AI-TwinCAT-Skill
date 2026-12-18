@@ -191,15 +191,16 @@ function Find-TcPlcNodesWithoutCoverage {
     .DESCRIPTION
         re #345 round 5 (measured 2026-12-17, 4026 VS2022, an IDE that had just opened the solution): SolutionContexts
         listed 2 of 3 PLC projects, or none, so "every entry built" did not mean "every PLC compiled".
-        Every entry covers at most one node, matched in three passes over all nodes (round 6 review, re #345):
+        Every entry covers at most one node, matched in two passes over all nodes (round 6 review, re #345):
         1. a node with projectFile takes only the unclaimed entry of the same path (the same normalisation as
            Resolve-TcPlcCoverageNodes; an entry whose path cannot be built - no uniqueName or no solution path - may
            be taken by name instead). No entry of that path: the node is missing, an entry of the same name but
            another path does not stand in.
         2. a node without projectFile takes an unclaimed entry of the same name.
-        3. the entries nobody claimed cover the nodes left without projectFile (a PLC whose .plcproj has another
-           name, #104), the disabled nodes first, so that an entry is never lent to an enabled node while a disabled
-           node may own it.
+        Nothing else: an entry nobody claimed does not cover a node left without projectFile (PR #362 final review
+        item 2). It may be another PLC (another TwinCAT project of the solution), and nothing ties it to that node;
+        counting it covered a PLC that was not in the build. Such a node (a PLC whose .plcproj has another name and
+        whose path could not be read) is missing: the build is not complete (fail closed).
         Disabled nodes claim entries but are never reported missing.
     .OUTPUTS
         PSCustomObject[] of the uncovered enabled nodes (empty array when none).
@@ -243,12 +244,6 @@ function Find-TcPlcNodesWithoutCoverage {
     foreach ($o in $nodes) {
         if ($null -ne $o.Path -or $o.Covered) { continue }
         & $take $o { param($i) [string]$entries[$i].name -ieq [string]$o.Node.name }
-    }
-    # 3. leftover entries: nodes without a path, disabled ones first
-    $free = @(for ($i = 0; $i -lt $entries.Count; $i++) { if (-not $claimed[$i]) { $i } }).Count
-    foreach ($o in @($nodes | Where-Object { $_.Node.disabled -eq $true }) + @($nodes | Where-Object { $_.Node.disabled -ne $true })) {
-        if ($o.Covered -or $null -ne $o.Path -or $free -le 0) { continue }
-        $free--; $o.Covered = $true
     }
     $missing = @()
     foreach ($o in $nodes) {

@@ -401,6 +401,8 @@ function Get-TcErrorListComVerdict {
             no log rows must be at least as many as the summary of THIS build has errors (a compile error that was not read fails here)
           - -RequireErrorsConfirmed (the list never stood still before the read) and the reader did not confirm the Error rows
           - fewer Error rows came back (-ErrorItems) than the Error view counted (-ErrorRows) and the rows were not capped (error-rows-short)
+          - an Error row was read whole (Count before and after the rows the same) after the first result of the Error view, but never in two
+            readings in a row that were the same (Com.errorsUnconfirmed > 0, errors-unconfirmed; PR #362 final review item 3)
           - an Error row came back without text (-BlankErrors, blank-error-rows, re #345): checked before everything else. Warning / message rows
             without text only set warningsIncomplete
           - the host's ErrorLevel table (DTE 15) disagrees with the flag a row was read under (error-level-mismatch)
@@ -482,6 +484,12 @@ function Get-TcErrorListComVerdict {
     # three views used to catch this (unit test X3 of build-errorlist-com-m1-332); it is a rule of the Error rows themselves now.
     if ([bool]$Com.ok -and -not $RowsTruncated -and $null -ne $ErrorItems -and @($ErrorItems).Count -lt $ErrorRows) {
         return (& $verdict $false "error-rows-short: the Error view counted $ErrorRows row(s), only $(@($ErrorItems).Count) came back and the rows were not capped")
+    }
+    # PR #362 final review item 3: a row read whole once and never again is not "seen" by the reader (a row read while the list was refilled, round 6),
+    # so the read does not wait for it - but it can be a real load error that comes and goes. Not verified, at once (the read is not made longer).
+    # Measured: rounds 7-9 had errorsUnconfirmed > 0 in 2 of about 128 reads, both already list-changing (ERRORLIST_UNVERIFIED).
+    if ([bool]$Com.ok -and $null -ne $Com.PSObject.Properties['errorsUnconfirmed'] -and [int]$Com.errorsUnconfirmed -gt 0) {
+        return (& $verdict $false "errors-unconfirmed: $([int]$Com.errorsUnconfirmed) Error row(s) were read whole once after the first result and never again (data.comRead.listRefilled.errorsUnconfirmed); a row that came and went can be a load error")
     }
     if (-not [bool]$Com.ok -and [string]$Com.reason -eq 'expected-errors-none-read') { return (& $verdict $false 'expected-errors-none-read: the build / check failed, but the Error List showed no error row until the time was over') }
     if (-not [bool]$Com.ok) {
@@ -620,7 +628,7 @@ function Get-TcErrorListComHint {
     if ($r -match '^scope-(not-entire|unknown)') { return "Error List 的範圍不是「整個方案」(Entire Solution,data.comReason 有視窗標題):請使用者在 IDE 的 Error List 把範圍選回整個方案再重跑,tcAuto 不會自己切。$uia" }
     if ($r -match '^(fewer-errors-than-last-build-summary|errors-zero-unverified)') { return "單獨讀 Error List 時證明不了是整份清單(搜尋框有字、欄位篩選，或窗格沒有 build 摘要):先跑 BuildProject(用這次 build 的摘要驗證),或請使用者清空 Error List 搜尋框與篩選後重跑 GetBuildErrors。不要把這次結果當成 0 個錯誤。$uia" }
     if ($r -match '^(build-summary-missing|fewer-errors-than-build-summary|fewer-errors-than-build-pane|build-pane-error-not-in-list|expected-errors-none-read)') { return "Error List 的列和這次 build 窗格對不上(data.comReason 有數字):多半是 Error List 搜尋框或欄位篩選藏了列。請使用者清空後重跑 BuildProject;持續出現就把 data.comReason 回報。$uia" }
-    if ($r -match '^(com-read-failed:list-changing|severity-isolation-mismatch|others-unfinished|error-rows-short|error-level-mismatch|errors-not-confirmed)') { return 'Error List 在讀取途中變了(build 或 Check 還在寫入?):等 IDE 閒下來再重跑 GetBuildErrors;持續出現就回報 data.comReason。' }
+    if ($r -match '^(com-read-failed:list-changing|severity-isolation-mismatch|others-unfinished|error-rows-short|errors-unconfirmed|error-level-mismatch|errors-not-confirmed)') { return 'Error List 在讀取途中變了(build 或 Check 還在寫入?):等 IDE 閒下來再重跑 GetBuildErrors;持續出現就回報 data.comReason。' }
     if ($r -match '^(com-read-failed:timeout|com-budget-exceeded|com-read-failed:count-)') { return "COM 讀取在時限內沒讀完(清單大或 IDE 忙):加大 TimeoutSec(預設 75)或 IncludeWarnings=false 再重跑。data.partial = true 時 data.errors 是已讀到的列，不是整份清單。" }
     if ($r -match '^com-helper-unavailable') { return "COM 讀取元件編譯失敗(找不到 IDE 的 EnvDTE.dll,見 data.comReason):回報這段訊息。$uia" }
     if ($r -match '^errorlist-create-failed') { return "IDE 沒有 Error List 視窗，背景也建不出來：請使用者在 IDE 開一次「檢視 > 錯誤清單」(View > Error List)再重跑。" }
@@ -642,7 +650,7 @@ function Get-TcCheckUnverifiedNextStep {
     if ($r -match '^list-truncated-by-ide') { return "XAE 自己截斷了 Error List,少了哪些列不知道。$stopLog。ResetSolution 清不掉那一列(實測 2026-12-16,4026 VS2022),只重跑 CheckAllObjects 也還是未驗證。重開 IDE、PlcLogout、切 Config 能不能清掉都沒試過。把這個結果回報使用者,不要當成通過;不要只清空 Error List:載入錯誤列也會一起不見。" }
     if ($r -match '^blank-error-rows') { return 'Error List 有錯誤列讀回來是空的(筆數在 data.errorListBlankRows):讀到時限 IDE 都沒給出一份完整的清單。重跑 CheckAllObjects;每次都有空白列就回報 data.errorListBlankRows。' }
     if ($r -match '^tree-scan-incomplete') { return '專案樹沒有掃完(原因在 data.treeScan.reason):先用 GetIdeModalDialog 看有沒有對話框擋著,等 IDE 閒下來再重跑 CheckAllObjects;每次都掃不完就回報 data.treeScan。' }
-    if ($r -match '^(com-read-failed:(timeout|count-|list-changing)|com-budget-exceeded|severity-isolation-mismatch|others-unfinished|error-rows-short|error-level-mismatch)') { return "Error List 沒讀完,或讀的時候還在變。$stopLog,等清單不再增加後重跑 CheckAllObjects。" }
+    if ($r -match '^(com-read-failed:(timeout|count-|list-changing)|com-budget-exceeded|severity-isolation-mismatch|others-unfinished|error-rows-short|errors-unconfirmed|error-level-mismatch)') { return "Error List 沒讀完,或讀的時候還在變。$stopLog,等清單不再增加後重跑 CheckAllObjects。" }
     if ($r -match '^scope-') { return 'Error List 的範圍不是「整個方案」:請使用者在 IDE 的 Error List 選回整個方案(Entire Solution),再重跑 CheckAllObjects。' }
     if ($r -match '^(fewer-errors-than-last-build-summary|errors-zero-unverified)') { return 'Error List 的錯誤列比上一次 build 摘要少:先跑 BuildProject 更新摘要,並請使用者確認 Error List 搜尋框和欄位篩選是空的,再重跑 CheckAllObjects。' }
     if ($r -match '^com-helper-unavailable') { return 'COM 讀取元件編譯失敗(原因在 data.errorListFallbackReason):重跑 CheckAllObjects 也不會好,把這段訊息回報。' }
