@@ -304,12 +304,15 @@ try {
     $c = & $mod { Read-TcErrorListCom -MaxMs 5000 }
     Check 'L8 busy on every attempt: com-error, attempts 2, the stage and the timing of the last attempt are kept' (-not $c.ok -and $c.reason -eq 'com-error' -and $c.attempts -eq 2 -and $c.stage -eq 'errors' -and $c.timing -match 'counts=' -and $c.ms -gt 0 -and @($c.stages | Where-Object { $_.name -eq 'errors' -and -not $_.complete }).Count -eq 1) (J @{ a = $c.attempts; stage = $c.stage; t = $c.timing; st = $c.stages; e = $c.error })
 
+    # MaxMs 160, not 80 (CI run 50207768176 on d064552: budget 80, 0 rows, ok false; the reader is the same as on the two heads before, whose CI
+    # passed, and 10 of 10 local runs passed): 80 left too little for the fixed work before the first row, one slow timer tick on the runner used it
+    # up - the same as the direct C# read above (MaxMs 160). 60 rows of at least 4 ms each are still more than 160 ms, so the first read stays partial.
     Reset-Slow
-    $c = & $mod { Read-TcErrorListCom -MaxMs 80 }
-    Check 'L6 Read-TcErrorListCom: a read that runs out of time returns the rows read (partial = $true, 1..59 rows), reason timeout, buttons restored' (-not $c.ok -and $c.partial -and $c.reason -eq 'timeout' -and $c.errors.Count -gt 0 -and $c.errors.Count -lt 60 -and $c.flagsRestored -and -not $c.errorsComplete) (J @{ ok = $c.ok; partial = $c.partial; rows = $c.errors.Count; reason = $c.reason })
+    $c = & $mod { Read-TcErrorListCom -MaxMs 160 }
+    Check 'L6 Read-TcErrorListCom: a read that runs out of time returns the rows read (partial = $true, 1..59 rows), reason timeout, buttons restored' (-not $c.ok -and $c.partial -and $c.reason -eq 'timeout' -and $c.errors.Count -gt 0 -and $c.errors.Count -lt 60 -and $c.flagsRestored -and -not $c.errorsComplete) (J @{ ok = $c.ok; partial = $c.partial; rows = $c.errors.Count; reason = $c.reason; stage = $c.stage; budget = $c.budgetMs })
     Reset-Slow
-    $c = & $mod { Read-TcErrorListCom -MaxMs 80 -CapMs 3000 }
-    Check 'L6 the same read with -CapMs: all 60 rows, ok, budgetMs above the fixed 80, timing reported' ($c.ok -and $c.errors.Count -eq 60 -and $c.budgetMs -gt 80 -and $c.timing -match 'flagSets=') (J @{ ok = $c.ok; rows = $c.errors.Count; budget = $c.budgetMs })
+    $c = & $mod { Read-TcErrorListCom -MaxMs 160 -CapMs 3000 }
+    Check 'L6 the same read with -CapMs: all 60 rows, ok, budgetMs above the fixed 160, timing reported' ($c.ok -and $c.errors.Count -eq 60 -and $c.budgetMs -gt 160 -and $c.timing -match 'flagSets=') (J @{ ok = $c.ok; rows = $c.errors.Count; budget = $c.budgetMs; reason = $c.reason; stage = $c.stage; timing = $c.timing })
     Reset-Fake
     $c = & $mod { Read-TcErrorListCom -MaxMs 5000 -FetchWarnings $false -FetchMessages $false -ReadLevel $false }
     Check 'L7 -FetchWarnings / -FetchMessages $false: counted (1 / 1), not fetched (0 rows), errors fetched (2)' ($c.ok -and $c.warningCount -eq 1 -and $c.messageCount -eq 1 -and $c.warnings.Count -eq 0 -and $c.messages.Count -eq 0 -and $c.errors.Count -eq 2) (J @{ w = $c.warningCount; m = $c.messageCount })

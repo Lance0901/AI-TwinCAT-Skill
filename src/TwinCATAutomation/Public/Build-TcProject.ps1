@@ -190,7 +190,8 @@
                              were not read to the end, while the error rows were read whole (only the Error view decides).
                              Does not affect codeVerified / completeBuild
         data.errorListSettle the wait before the read: settled, waitedMs, startCount / endCount, counts (the different counts seen),
-                             countBefore (rows before the build, $null = unreadable), flagsBefore, busyRetries (re #345)
+                             countBefore (rows before the build, $null = unreadable), flagsBefore, busyRetries (re #345), flapping
+                             ($true: never settled, the count went between the same two levels, read like a list that only grew)
         data.errorListBlankRows  only when rows came back without text (re #345): { errors; warnings; messages = still empty at the end; seen =
                              the most one pass met; waitedMs }. errors > 0: not read (errorListError ERRORLIST_UNVERIFIED, codeVerified $null)
         data.errorListComRead  how the list was read (stages), when that read failed or left the warnings incomplete (re #345)
@@ -694,14 +695,26 @@
         # "only went up" must be something the wait could see, and no list XAE cleared for this build and fills again (review of round 3, B2: measured
         # 2026-12-16, the list went 202 -> 0 and back to 202 rows after a build): an error row could still be on its way. Any doubt = not read.
         $notRead = $null
+        # re #345 round 8 (step 7, 5 of 5: a new IDE, its first build): the count of the user's view went 202,0,202,0,... for the whole wait (202 =
+        # the build warnings, 0 errors; step 6: 3113 / 2911 with 2911 rows before the build). The wait never changes a button, so this is the IDE
+        # taking the same rows out and putting them back, not a list that is being filled. Flapping = exactly two levels, each seen at least twice
+        # (counts are recorded on change, at most 40), the low one not below the rows before the build: read like a list that only grew.
+        $flapping = $false
+        if ($neverSettled -and $null -ne $settle.PSObject.Properties['decreased'] -and $settle.decreased -eq $true -and $null -ne $rowsBefore) {
+            $seq = @(([string]$settle.counts) -split ',' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
+            $levels = @($seq | Sort-Object -Unique)
+            if ($seq.Count -ge 4 -and $seq.Count -lt 40 -and $levels.Count -eq 2 -and [int]$levels[0] -ge [int]$rowsBefore -and
+                @($seq | Where-Object { $_ -eq $levels[1] }).Count -ge 2 -and @($seq | Where-Object { $_ -eq $levels[0] }).Count -ge 2 -and
+                $levels -contains [int]$settle.endCount) { $flapping = $true }
+        }
         if ($neverSettled) {
             $flags = if ($null -ne $settle.PSObject.Properties['flagsBefore']) { $settle.flagsBefore } else { $null }
-            if ($null -eq $settle.PSObject.Properties['decreased'] -or $settle.decreased -ne $false) { $notRead = 'count-decreased: the list lost rows during the wait, XAE is still writing it' }
-            elseif ([int]$settle.endCount -le [int]$settle.startCount) { $notRead = 'count-did-not-grow' }
+            if (-not $flapping -and ($null -eq $settle.PSObject.Properties['decreased'] -or $settle.decreased -ne $false)) { $notRead = 'count-decreased: the list lost rows during the wait, XAE is still writing it' }
+            elseif (-not $flapping -and [int]$settle.endCount -le [int]$settle.startCount) { $notRead = 'count-did-not-grow' }
             elseif ($null -eq $flags) { $notRead = 'buttons-unreadable: it is not known whether the wait saw the Error rows' }
             elseif ($flags.errors -ne $true) { $notRead = 'errors-button-off: the Errors button of the Error List is off, the wait did not see the Error rows' }
             elseif ($null -eq $rowsBefore) { $notRead = 'count-before-build-unreadable: it is not known whether XAE cleared the list for this build' }
-            elseif ([int]$settle.startCount -lt [int]$rowsBefore) { $notRead = "count-below-before-build: $rowsBefore row(s) before the build, $([int]$settle.startCount) at the first Count after it, XAE may still be filling the list again" }
+            elseif (-not $flapping -and [int]$settle.startCount -lt [int]$rowsBefore) { $notRead = "count-below-before-build: $rowsBefore row(s) before the build, $([int]$settle.startCount) at the first Count after it, XAE may still be filling the list again" }
         }
         $onlyGrew = ($neverSettled -and $null -eq $notRead)
         $els = $null
@@ -736,7 +749,7 @@
                 endCount       = [int]$settle.endCount
                 newRows        = @($settle.newRows | ForEach-Object { [PSCustomObject]@{ category = $_.category; text = $_.description } })
                 waitedSec      = $waitedSec
-                errorListSettle = [PSCustomObject]@{ settled = $false; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore; countBefore = $rowsBefore; stableMs = [int]$script:TcErrorListSettleStableMs; maxWaitMs = [int]$script:TcErrorListSettleMaxMs }
+                errorListSettle = [PSCustomObject]@{ settled = $false; flapping = $flapping; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore; countBefore = $rowsBefore; stableMs = [int]$script:TcErrorListSettleStableMs; maxWaitMs = [int]$script:TcErrorListSettleMaxMs }
             }
             if ($null -ne $notRead) { $nsData | Add-Member -NotePropertyName 'errorListFallbackReason' -NotePropertyValue "not-read: $notRead" }
             if ($null -ne $els) {
@@ -1005,7 +1018,7 @@
             if ($els.warningsTruncated) { $data | Add-Member -NotePropertyName 'warningItemsTruncated' -NotePropertyValue $true }
             if ($els.errorsTruncated) { $data | Add-Member -NotePropertyName 'errorItemsTruncated' -NotePropertyValue $true }
         }
-        if (-not $settle.skipped) { $data | Add-Member -NotePropertyName 'errorListSettle' -NotePropertyValue ([PSCustomObject]@{ settled = [bool]$settle.settled; flagsBefore = $settle.flagsBefore; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; counts = $settle.counts; countBefore = $rowsBefore; busyRetries = $(if ($null -ne $settle.PSObject.Properties['busyRetries']) { $settle.busyRetries } else { 0 }); error = $(if ($settle.ok) { $null } else { "$($settle.reason): $($settle.error)" }) }) }
+        if (-not $settle.skipped) { $data | Add-Member -NotePropertyName 'errorListSettle' -NotePropertyValue ([PSCustomObject]@{ settled = [bool]$settle.settled; flapping = $flapping; flagsBefore = $settle.flagsBefore; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; counts = $settle.counts; countBefore = $rowsBefore; busyRetries = $(if ($null -ne $settle.PSObject.Properties['busyRetries']) { $settle.busyRetries } else { 0 }); error = $(if ($settle.ok) { $null } else { "$($settle.reason): $($settle.error)" }) }) }
         if ($null -ne $els.comRead -and ($null -ne $errorListError -or [bool]$els.warningsIncomplete)) { $data | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
         # Leftover timed-out Error List scans that were dropped (#75); on a failed read it also
         # explains ERRORLIST_UNAVAILABLE (codeVerified stays $null then).

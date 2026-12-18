@@ -739,6 +739,47 @@ try {
     Set-Scenario @() @() 0 $null $shrunk
     $g = Build-TcProject -WarningAction SilentlyContinue
     Check 'E1d the count also went down (XAE still writes the list itself): not read' ($g.error.code -eq 'ERRORLIST_NOT_SETTLED' -and (Get-Calls) -eq 0 -and $g.data.errorListFallbackReason -match '^not-read: count-decreased') (J $g)
+    # re #345 round 8 (step 7, 5 of 5, a new IDE, the first build): the user's view (Errors + Warnings) went 202,0,202,0,202,0 for the whole wait;
+    # 202 = the build warnings, 0 errors (GetBuildErrors afterwards: E0 / W202). Step 6: 3113,2911,3113,... with 2911 rows before the build.
+    # The wait never changes a button, so this is the IDE dropping and putting back the same rows. The count flapping between two
+    # levels, the high one coming back the same, the low one not below the rows before the build: read like "only grew" (the Error rows
+    # twice, 5 s apart, then 15 s watched). Anything else that went down stays not read.
+    function FlapSettle([string]$Counts, [int]$Start, [int]$End) {
+        $f = $shrunk.PSObject.Copy(); $f.counts = $Counts; $f.startCount = $Start; $f.endCount = $End; $f.newRows = @(); $f
+    }
+    Set-Scenario @() @() 0 $null (FlapSettle '202,0,202,0,202,0' 202 0)
+    & $mod { $script:UtCountBefore = 0 }
+    $g = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E1g round 8 step 7: 202,0,202,0,202,0 after a build with 0 rows before: read with ErrorsStableMs 5000, completeBuild true, errorListSettle.flapping' ($g.success -and $g.data.completeBuild -eq $true -and (Get-Calls) -eq 1 -and (Get-Seen).Stable -eq 5000 -and $g.data.errorListSettle.flapping -eq $true) (J @{ s = $g.success; cb = $g.data.completeBuild; err = $g.error; settle = $g.data.errorListSettle; seen = (Get-Seen) })
+    Set-Scenario @() @() 0 $null (FlapSettle '3113,2911,3113,2911,3113,2911' 3113 2911)
+    & $mod { $script:UtCountBefore = 2911 }
+    $g = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E1g round 8 step 6 shape: 3113 / 2911 with 2911 before the build: read' ($g.success -and (Get-Calls) -eq 1 -and (Get-Seen).Stable -eq 5000) (J @{ err = $g.error; settle = $g.data.errorListSettle })
+    Set-Scenario @($c0046) @() 1 $null (FlapSettle '202,0,202,0' 202 0)
+    & $mod { $script:UtCountBefore = 0 }
+    $g = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E1g flapping with a compile error in the list: read, BUILD_FAILED' (-not $g.success -and $g.error.code -eq 'BUILD_FAILED') (J $g.error)
+    foreach ($nf in @(@('202,0,202', 'the high level came back only once'), @('202,0,203,0', 'three levels (the list changed)'), @('202,0,202,1', 'three levels at the low end'))) {
+        $parts = @($nf[0] -split ',')
+        Set-Scenario @() @() 0 $null (FlapSettle $nf[0] ([int]$parts[0]) ([int]$parts[-1]))
+        & $mod { $script:UtCountBefore = 0 }
+        $g = Build-TcProject -WarningAction SilentlyContinue
+        Check "E1h went down, but $($nf[1]) ($($nf[0])): not read, count-decreased" ($g.error.code -eq 'ERRORLIST_NOT_SETTLED' -and (Get-Calls) -eq 0 -and $g.data.errorListFallbackReason -match '^not-read: count-decreased') (J @{ err = $g.error; fb = $g.data.errorListFallbackReason })
+    }
+    Set-Scenario @() @() 0 $null (FlapSettle '3113,2911,3113,2911' 3113 2911)
+    & $mod { $script:UtCountBefore = 3000 }
+    $g = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E1h flapping, but the low level is below the rows before the build: not read' ($g.error.code -eq 'ERRORLIST_NOT_SETTLED' -and (Get-Calls) -eq 0) (J @{ err = $g.error; fb = $g.data.errorListFallbackReason })
+    $flapNoErr = FlapSettle '202,0,202,0' 202 0; $flapNoErr.flagsBefore = [PSCustomObject]@{ errors = $false; warnings = $true; messages = $true }
+    Set-Scenario @() @() 0 $null $flapNoErr
+    & $mod { $script:UtCountBefore = 0 }
+    $g = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E1h flapping, but the Errors button is off: not read' ($g.error.code -eq 'ERRORLIST_NOT_SETTLED' -and (Get-Calls) -eq 0 -and $g.data.errorListFallbackReason -match 'errors-button-off') (J @{ err = $g.error; fb = $g.data.errorListFallbackReason })
+    Set-Scenario @() @() 0 $null (FlapSettle '202,0,202,0' 202 0)
+    & $mod { $script:UtCountBefore = 0; $script:UtFail = @{ reason = 'errors-not-confirmed: x'; comRead = [PSCustomObject]@{ stage = 'confirm-errors'; timing = 'x' } } }
+    $g = Build-TcProject -WarningAction SilentlyContinue
+    Check 'E1h flapping and the read gives no proof: ERRORLIST_NOT_SETTLED' (-not $g.success -and $g.error.code -eq 'ERRORLIST_NOT_SETTLED' -and $g.data.completeBuild -eq $false) (J $g.error)
+    Set-Scenario @() @() 0 $null $shrunk
     Set-Scenario @() @() 0
     $null = Build-TcProject -WarningAction SilentlyContinue
     Check 'E1d a settled list is read without the second look in time' ((Get-Seen).Stable -eq 0) (J (Get-Seen))
