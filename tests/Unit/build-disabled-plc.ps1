@@ -462,6 +462,10 @@ $xti = Join-Path $slnDir2 'F\_Config\PLC\RobustSolutionFramework.xti'
 $null = New-Item -ItemType Directory -Path (Split-Path -Parent $xti) -Force
 Set-Content -LiteralPath $xti -Value '<?xml version="1.0"?><TcSmItem><Project GUID="{D1F70DB5-3536-488A-83E6-E4C0D6DDBD8B}" Name="RobustSolutionFramework" PrjFilePath="..\..\RobustSolutionFramework\RobustSolutionFramework.plcproj" AmsPort="852"/></TcSmItem>' -Encoding UTF8
 $r11Files += 'F'
+# the .plcproj the .xti names is on disk (a PrjFilePath that is not on disk is F3)
+$plcF = Join-Path $slnDir2 'F\RobustSolutionFramework\RobustSolutionFramework.plcproj'
+$null = New-Item -ItemType Directory -Path (Split-Path -Parent $plcF) -Force
+Set-Content -LiteralPath $plcF -Value '<Project/>' -Encoding UTF8
 Reset-State
 Set-Scenario @((PU 'ScienTech_Polar2' $true 'F\ScienTech_Polar2\ScienTech_Polar2.plcproj'), (PU 'FrameworkUnitTest' $true 'F\FrameworkUnitTest\FrameworkUnitTest.plcproj')) @((T 'ScienTech_Polar2' $false), (T 'FrameworkUnitTest' $false))
 $r = Build-TcProject -WarningAction SilentlyContinue
@@ -478,6 +482,84 @@ Reset-State
 Set-Scenario @((PU 'ScienTech_Polar2' $true 'F\ScienTech_Polar2\ScienTech_Polar2.plcproj'), (PU 'RobustSolutionFramework' $true 'F\RobustSolutionFramework\RobustSolutionFramework.plcproj'), (PU 'FrameworkUnitTest' $true 'F\FrameworkUnitTest\FrameworkUnitTest.plcproj')) @((T 'ScienTech_Polar2' $false), (T 'RobustSolutionFramework' $false), (T 'FrameworkUnitTest' $false))
 $r = Build-TcProject -WarningAction SilentlyContinue
 Check 'E6 control: all three (one in an .xti) in tree and contexts -> complete' ($r.data.completeBuild -eq $true -and @($r.data.missingProjects).Count -eq 0 -and $null -eq $r.data.tsprojPlcs.error) (Show $r)
+# F (PR #362 review of round 12): the tree item and the entry of one PLC are one witness, not two; a path the disk gives must resolve.
+# F1 / F2: E1 / E2 with a tree item without path (the codex variants)
+Write-Sln @('A\A.tsproj', 'B\B.tsproj')
+Reset-State
+Set-Scenario @((PU 'Main' $true 'A\Main\Main.plcproj')) @((TN 'Main' ''))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'F1 E1 with a tree item without path: A''s entry and the pathless tree item are one PLC, B''s Main is missing, not complete' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and (@($r.data.missingProjects) -join ',') -eq 'Main') (Show $r)
+Write-Sln @('C\C.tsproj')
+Reset-State
+Set-Scenario @((PU 'Main' $true 'Other\Main.plcproj')) @((TN 'Main' ''))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'F2 E2 with a tree item without path: the pathless tree item does not override the entry''s other path, C''s Main is missing' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and (@($r.data.missingProjects) -join ',') -eq 'Main') (Show $r)
+# F3: an .xti names a PrjFilePath that is not on disk; a built Main of another path must not stand in
+Write-Sln @('G\G.tsproj')
+Write-Ts 'G\G.tsproj' '<Project File="RobustSolutionFramework.xti"/>'
+$xtiG = Join-Path $slnDir2 'G\_Config\PLC\RobustSolutionFramework.xti'
+$null = New-Item -ItemType Directory -Path (Split-Path -Parent $xtiG) -Force
+Set-Content -LiteralPath $xtiG -Value '<?xml version="1.0"?><TcSmItem><Project Name="RobustSolutionFramework" PrjFilePath="..\..\RobustSolutionFramework\RobustSolutionFramework.plcproj"/></TcSmItem>' -Encoding UTF8
+$r11Files += 'G'
+Reset-State
+Set-Scenario @((PU 'RobustSolutionFramework' $true 'Other\RobustSolutionFramework.plcproj')) @((TN 'RobustSolutionFramework' 'Other\RobustSolutionFramework.plcproj'))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'F3 the .xti''s PrjFilePath is not on disk: not verified (the path is not dropped for a name), the .plcproj named' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and [string]$r.data.tsprojPlcs.error -match 'RobustSolutionFramework\.plcproj') (Show $r)
+# F4 (control): one .tsproj, one entry of the right path, a tree item without path -> complete
+Write-Sln @('A\A.tsproj')
+Reset-State
+Set-Scenario @((PU 'Main' $true 'A\Main\Main.plcproj')) @((TN 'Main' ''))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'F4 control: one entry of the right path and a tree item without path -> complete' ($r.data.completeBuild -eq $true -and $r.data.codeVerified -eq $true -and @($r.data.missingProjects).Count -eq 0 -and $null -eq $r.data.tsprojPlcs.error) (Show $r)
+# F5: A's Main has a path, H's Main gives none (Name only); the tree item and the entry of A must not account for both
+Write-Sln @('A\A.tsproj', 'H\H.tsproj')
+Write-Ts 'H\H.tsproj' '<Project Name="Main"/>'
+$r11Files += 'H'
+Reset-State
+Set-Scenario @((PU 'Main' $true 'A\Main\Main.plcproj')) @((TN 'Main' 'A\Main\Main.plcproj'))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'F5 a second Main on disk without PrjFilePath, one PLC Main (tree item + entry of A) in the IDE: the second is missing' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and (@($r.data.missingProjects) -join ',') -eq 'Main') (Show $r)
+# F6: a .tsproj PrjFilePath that is not a valid path: not verified, never matched by name
+Write-Sln @('J\J.tsproj')
+Write-Ts 'J\J.tsproj' '<Project Name="Main" PrjFilePath="Main\Ma|in.plcproj"/>'
+$r11Files += 'J'
+Reset-State
+Set-Scenario @((PU 'Main' $true 'Other\Main.plcproj')) @((TN 'Main' ''))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'F6 a PrjFilePath that cannot be resolved: not verified, not matched by name' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and -not [string]::IsNullOrEmpty([string]$r.data.tsprojPlcs.error)) (Show $r)
+# F7 (control): an .xti PLC whose .xti gives no PrjFilePath at all, one PLC of that name in the IDE -> matched by its unique name, complete
+Set-Content -LiteralPath $xtiG -Value '<?xml version="1.0"?><TcSmItem><Project Name="RobustSolutionFramework"/></TcSmItem>' -Encoding UTF8
+Write-Sln @('G\G.tsproj')
+Reset-State
+Set-Scenario @((PU 'RobustSolutionFramework' $true 'Other\RobustSolutionFramework.plcproj')) @((TN 'RobustSolutionFramework' ''))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'F7 control: an .xti without PrjFilePath, the only PLC of its name in the IDE -> complete' ($r.data.completeBuild -eq $true -and @($r.data.missingProjects).Count -eq 0 -and $null -eq $r.data.tsprojPlcs.error) (Show $r)
+# F8: two tree items Main without path, one entry (A), A and B on disk: one tree item has no entry -> missing
+Write-Sln @('A\A.tsproj', 'B\B.tsproj')
+Reset-State
+Set-Scenario @((PU 'Main' $true 'A\Main\Main.plcproj')) @((TN 'Main' ''), (TN 'Main' ''))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'F8 two pathless tree items Main and one entry: not complete' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and @($r.data.missingProjects).Count -ge 1) (Show $r)
+# F9: embedded Main and an .xti Main of another (existing) path in one .tsproj; the IDE has one Main (entry of the embedded one, pathless tree item)
+Write-Sln @('K\K.tsproj')
+Write-Ts 'K\K.tsproj' '<Project Name="Main" PrjFilePath="Main\Main.plcproj"/><Project File="Main2.xti"/>'
+$xtiK = Join-Path $slnDir2 'K\_Config\PLC\Main2.xti'
+$null = New-Item -ItemType Directory -Path (Split-Path -Parent $xtiK) -Force
+$plcK = Join-Path $slnDir2 'K\X\Main.plcproj'
+$null = New-Item -ItemType Directory -Path (Split-Path -Parent $plcK) -Force
+Set-Content -LiteralPath $plcK -Value '<Project/>' -Encoding UTF8
+Set-Content -LiteralPath $xtiK -Value '<?xml version="1.0"?><TcSmItem><Project Name="Main" PrjFilePath="..\..\X\Main.plcproj"/></TcSmItem>' -Encoding UTF8
+$r11Files += 'K'
+Reset-State
+Set-Scenario @((PU 'Main' $true 'K\Main\Main.plcproj')) @((TN 'Main' ''))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'F9 an embedded Main and an .xti Main of another path, one Main in the IDE: the .xti one is missing' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and (@($r.data.missingProjects) -join ',') -eq 'Main') (Show $r)
+# F10: a disabled pathless tree item Main whose entry is Other\Main.plcproj; the .tsproj's Main is C\Main\Main.plcproj -> missing
+Write-Sln @('C\C.tsproj')
+Reset-State
+Set-Scenario @((PU 'Main' $false 'Other\Main.plcproj')) @(@{ name = 'Main'; disabled = $true; file = $null })
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'F10 a disabled pathless tree item paired with an entry of another path does not account for the .tsproj''s Main' ($r.data.completeBuild -eq $false -and (@($r.data.missingProjects) -join ',') -eq 'Main') (Show $r)
 Set-Content -LiteralPath $sln -Value '' -Encoding ASCII
 foreach ($d in $r11Files) { Remove-Item -LiteralPath (Join-Path $slnDir2 $d) -Recurse -Force -ErrorAction SilentlyContinue }
 

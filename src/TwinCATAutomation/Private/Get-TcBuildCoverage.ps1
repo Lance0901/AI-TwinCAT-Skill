@@ -183,27 +183,26 @@ function Resolve-TcPlcCoverageNodes {
     [PSCustomObject]@{ MatchBy = 'name'; Error = $null; Nodes = $nodes }
 }
 
-function Find-TcPlcNodesWithoutCoverage {
+function Get-TcIdePlcIdentities {
     <#
     .SYNOPSIS
-        The ENABLED PLC tree items (Get-TcPlcProjectList) that have no .plcproj entry in the SolutionContexts of the
-        active configuration (Get-TcBuildCoverage projects). Never throws, never touches the IDE.
+        The PLCs the IDE knows: every PLC tree item (Get-TcPlcProjectList) and every .plcproj SolutionContexts entry
+        (Get-TcBuildCoverage projects) merged into one identity per PLC. Shared by Find-TcPlcNodesWithoutCoverage and
+        Find-TcDiskPlcsWithoutCoverage, so a tree item and the entry of the same PLC are one witness, never two (PR #362
+        review of round 12: a built entry and a pathless tree item of the same PLC accounted for two .tsproj PLCs).
+        Never throws, never touches the IDE.
     .DESCRIPTION
-        re #345 round 5 (measured 2026-12-17, 4026 VS2022, an IDE that had just opened the solution): SolutionContexts
-        listed 2 of 3 PLC projects, or none, so "every entry built" did not mean "every PLC compiled".
-        Every entry covers at most one node, matched in two passes over all nodes (round 6 review, re #345):
-        1. a node with projectFile takes only the unclaimed entry of the same path (the same normalisation as
-           Resolve-TcPlcCoverageNodes; an entry whose path cannot be built - no uniqueName or no solution path - may
-           be taken by name instead). No entry of that path: the node is missing, an entry of the same name but
-           another path does not stand in.
-        2. a node without projectFile takes an unclaimed entry of the same name.
-        Nothing else: an entry nobody claimed does not cover a node left without projectFile (PR #362 final review
-        item 2). It may be another PLC (another TwinCAT project of the solution), and nothing ties it to that node;
-        counting it covered a PLC that was not in the build. Such a node (a PLC whose .plcproj has another name and
-        whose path could not be read) is missing: the build is not complete (fail closed).
-        Disabled nodes claim entries but are never reported missing.
+        Every entry pairs with at most one tree item, in two passes over all items (round 6 review, re #345):
+        1. an item with projectFile takes only the unclaimed entry of the same path (Get-TcLongPath, no trailing slash,
+           lower case; an entry's uniqueName against the .sln folder), else an unclaimed entry of unknown path and the
+           same name. An entry of the same name but another known path never pairs with it.
+        2. an item without projectFile takes an unclaimed entry of the same name.
+        Each pair is one identity; its path is the entry's (else the item's): an item without path never overrides the
+        path the entry knows. An item left without an entry is an identity without entry (entryIndex -1); an entry left
+        without an item is an identity without item.
     .OUTPUTS
-        PSCustomObject[] of the uncovered enabled nodes (empty array when none).
+        PSCustomObject[]: name, path (normalised or $null), node (the tree item or $null), entryIndex (-1 = no entry),
+        disabled (the tree item's, else the entry's), used ($false; Find-TcDiskPlcsWithoutCoverage marks it).
     #>
     param([object[]]$Entries, [object[]]$PlcList, [string]$SolutionPath)
     $entries = @($Entries)
@@ -226,28 +225,56 @@ function Find-TcPlcNodesWithoutCoverage {
     })
     $claimed = New-Object 'bool[]' $entries.Count
     $nodes = @(@($PlcList) | Where-Object { $null -ne $_ } | ForEach-Object {
-        [PSCustomObject]@{ Node = $_; Path = (& $normPath ([string]$_.projectFile)); Covered = $false }
+        [PSCustomObject]@{ Node = $_; Path = (& $normPath ([string]$_.projectFile)); Entry = -1 }
     })
     $take = {
         param($o, [scriptblock]$Match)
         for ($i = 0; $i -lt $entries.Count; $i++) {
-            if (-not $claimed[$i] -and (& $Match $i)) { $claimed[$i] = $true; $o.Covered = $true; return }
+            if (-not $claimed[$i] -and (& $Match $i)) { $claimed[$i] = $true; $o.Entry = $i; return }
         }
     }
-    # 1. path: a node that knows its .plcproj accepts only that path (or an entry of unknown path with its name)
+    # 1. path: an item that knows its .plcproj accepts only that path (or an entry of unknown path with its name)
     foreach ($o in $nodes) {
         if ($null -eq $o.Path) { continue }
         & $take $o { param($i) $entryPaths[$i] -eq $o.Path }
-        if (-not $o.Covered) { & $take $o { param($i) $null -eq $entryPaths[$i] -and [string]$entries[$i].name -ieq [string]$o.Node.name } }
+        if ($o.Entry -lt 0) { & $take $o { param($i) $null -eq $entryPaths[$i] -and [string]$entries[$i].name -ieq [string]$o.Node.name } }
     }
-    # 2. name: nodes without a path, unclaimed entries only
+    # 2. name: items without a path, unclaimed entries only
     foreach ($o in $nodes) {
-        if ($null -ne $o.Path -or $o.Covered) { continue }
+        if ($null -ne $o.Path -or $o.Entry -ge 0) { continue }
         & $take $o { param($i) [string]$entries[$i].name -ieq [string]$o.Node.name }
     }
-    $missing = @()
+    $ids = @()
     foreach ($o in $nodes) {
-        if (-not $o.Covered -and $o.Node.disabled -ne $true) { $missing += ,$o.Node }
+        $path = $o.Path
+        if ($o.Entry -ge 0 -and $null -ne $entryPaths[$o.Entry]) { $path = $entryPaths[$o.Entry] }
+        $ids += [PSCustomObject]@{ name = [string]$o.Node.name; path = $path; node = $o.Node; entryIndex = $o.Entry; disabled = ($o.Node.disabled -eq $true); used = $false }
+    }
+    for ($i = 0; $i -lt $entries.Count; $i++) {
+        if ($claimed[$i]) { continue }
+        $ids += [PSCustomObject]@{ name = [string]$entries[$i].name; path = $entryPaths[$i]; node = $null; entryIndex = $i; disabled = ($entries[$i].disabled -eq $true); used = $false }
+    }
+    return $ids
+}
+
+function Find-TcPlcNodesWithoutCoverage {
+    <#
+    .SYNOPSIS
+        The ENABLED PLC tree items (Get-TcPlcProjectList) that have no .plcproj entry in the SolutionContexts of the
+        active configuration (Get-TcBuildCoverage projects). Never throws, never touches the IDE.
+    .DESCRIPTION
+        re #345 round 5 (measured 2026-12-17, 4026 VS2022, an IDE that had just opened the solution): SolutionContexts
+        listed 2 of 3 PLC projects, or none, so "every entry built" did not mean "every PLC compiled".
+        The pairing is Get-TcIdePlcIdentities: a tree item that pairs with no entry is missing. An entry nobody claimed does
+        not cover an item left without projectFile (PR #362 final review item 2): it may be another PLC, and nothing ties it
+        to that item. Disabled items claim entries but are never reported missing.
+    .OUTPUTS
+        PSCustomObject[] of the uncovered enabled nodes (empty array when none).
+    #>
+    param([object[]]$Entries, [object[]]$PlcList, [string]$SolutionPath)
+    $missing = @()
+    foreach ($id in @(Get-TcIdePlcIdentities -Entries $Entries -PlcList $PlcList -SolutionPath $SolutionPath)) {
+        if ($null -ne $id.node -and $id.entryIndex -lt 0 -and -not $id.disabled) { $missing += ,$id.node }
     }
     return $missing
 }
@@ -298,7 +325,8 @@ function Get-TcTsprojPlcProjects {
         (measured 2026-11-01, 4026 VS2022, openspec complete-automation-interface phase3-probe question 20). Its Name and
         PrjFilePath are read from the first Project element with a Name in that .xti; the layout of the .xti itself was not
         measured: a PrjFilePath is taken only where it names an existing file (against the .xti folder, then the .tsproj
-        folder), else projectFile is $null (matched by a unique name only). Throws when the .tsproj or an .xti is not
+        folder); a PrjFilePath that names no existing file throws (PR #362 review of round 12). projectFile is $null only where no
+        PrjFilePath is given (declared ''): such a PLC is matched by a unique name only. Throws when the .tsproj or an .xti is not
         readable XML, an .xti is not found, or a Project element has neither Name nor File: a PLC is never left out unread.
     #>
     param([Parameter(Mandatory)][string]$Path)
@@ -313,7 +341,7 @@ function Get-TcTsprojPlcProjects {
             $f = [string]$node.GetAttribute('PrjFilePath')
             $abs = $null
             if (-not [string]::IsNullOrWhiteSpace($f)) { $abs = $(if ([IO.Path]::IsPathRooted($f)) { $f } else { Join-Path $dir $f }) }
-            $out += [PSCustomObject]@{ name = $n; projectFile = $abs; tsproj = $Path; xti = $null }
+            $out += [PSCustomObject]@{ name = $n; projectFile = $abs; declared = $f; tsproj = $Path; xti = $null }
             continue
         }
         $x = [string]$node.GetAttribute('File')
@@ -330,10 +358,12 @@ function Get-TcTsprojPlcProjects {
         $f = [string]$pn.GetAttribute('PrjFilePath')
         $abs = $null
         if (-not [string]::IsNullOrWhiteSpace($f)) {
+            # PR #362 review of round 12: a PrjFilePath the .xti gives must be found; dropping it for a name let a PLC of another path stand in
             $tries = if ([IO.Path]::IsPathRooted($f)) { @($f) } else { @((Join-Path ([IO.Path]::GetDirectoryName($xf)) $f), (Join-Path $dir $f)) }
             $abs = @($tries | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }) | Select-Object -First 1
+            if ($null -eq $abs) { throw "the PrjFilePath '$f' of the PLC '$([string]$pn.GetAttribute('Name'))' in the independent project file '$x' is not on disk ($($tries -join ', '))" }
         }
-        $out += [PSCustomObject]@{ name = [string]$pn.GetAttribute('Name'); projectFile = $abs; tsproj = $Path; xti = $xf }
+        $out += [PSCustomObject]@{ name = [string]$pn.GetAttribute('Name'); projectFile = $abs; declared = $f; tsproj = $Path; xti = $xf }
     }
     return $out
 }
@@ -344,14 +374,16 @@ function Find-TcDiskPlcsWithoutCoverage {
         re #345 round 10 (7-2, an IDE that had just opened the solution): SolutionContexts AND the PLC tree both lacked
         RobustSolutionFramework, so Find-TcPlcNodesWithoutCoverage had nothing to report and the build said complete.
         The .tsproj files on disk (Get-TcSlnTsProjFilesStrict, Get-TcTsprojPlcProjects, .xti included) do not depend on the IDE:
-        every PLC they list must be accounted for by a PLC tree item or a SolutionContexts entry, one to one (an item or entry
-        accounts for one PLC on disk only):
-        1. path: the same normalised .plcproj path (a tree item's projectFile, an entry's uniqueName against the .sln folder)
-        2. name: only where the PLC on disk or the item / entry has no path (both paths known and different: never), and only
-           when exactly one such item (else entry) is left with that name
-        One that is not accounted for is returned as missing. The .sln, a .tsproj or an .xti that cannot be read or resolved
-        gives error (the caller then cannot prove the coverage). PR #362 review of round 11: a tree name alone let a PLC of
-        another path through, a missing .sln / .tsproj was skipped, an .xti PLC was not listed. Never throws, never touches the IDE.
+        every PLC they list must be accounted for by one PLC the IDE knows (Get-TcIdePlcIdentities: a tree item and its entry
+        are one identity), one to one (an identity accounts for one PLC on disk only):
+        1. path: the identity of the same normalised .plcproj path
+        2. the PLC on disk has a path, the IDE knows none for that PLC: the only unused identity of that name without a path
+        3. the PLC on disk gives no path (no PrjFilePath): the only unused identity of that name
+        Both paths known and different: never. One that is not accounted for is returned as missing. The .sln, a .tsproj or an
+        .xti that cannot be read or resolved, and a PrjFilePath that cannot be resolved, give error (the caller then cannot prove
+        the coverage). PR #362 review of round 11: a tree name alone let a PLC of another path through, a missing .sln / .tsproj
+        was skipped, an .xti PLC was not listed. Review of round 12: a built entry and the pathless tree item of the same PLC
+        accounted for two PLCs on disk; an .xti PrjFilePath not on disk was dropped for a name. Never throws, never touches the IDE.
     .OUTPUTS
         @{ tsproj = string[]; plcs = string[] (names on disk); missing = object[] (name, projectFile); error = $null or why }
     #>
@@ -374,36 +406,28 @@ function Find-TcDiskPlcsWithoutCoverage {
         if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
         try { return (Get-TcLongPath $Path).TrimEnd('\', '/').ToLowerInvariant() } catch { return $null }
     }
-    $slnDir = $null
-    if (-not [string]::IsNullOrWhiteSpace($SolutionPath)) { try { $slnDir = [IO.Path]::GetDirectoryName($SolutionPath) } catch { $slnDir = $null } }
-    $owners = @()
-    foreach ($n in @(@($PlcList) | Where-Object { $null -ne $_ })) {
-        $owners += [PSCustomObject]@{ kind = 'tree'; name = [string]$n.name; path = (& $normPath ([string]$n.projectFile)); used = $false }
-    }
-    foreach ($e in @($Entries)) {
-        $u = [string]$e.uniqueName
-        $abs = $null
-        if (-not [string]::IsNullOrWhiteSpace($u)) { if ([IO.Path]::IsPathRooted($u)) { $abs = $u } elseif ($null -ne $slnDir) { $abs = Join-Path $slnDir $u } }
-        $owners += [PSCustomObject]@{ kind = 'entry'; name = [string]$e.name; path = (& $normPath $abs); used = $false }
-    }
     $items = @($disk | ForEach-Object { [PSCustomObject]@{ d = $_; path = (& $normPath $_.projectFile); done = $false } })
-    # 1. path, tree items first
+    # a PLC on disk that gives a .plcproj path that cannot be resolved proves nothing (never matched by name instead)
+    $bad = @($items | Where-Object { $null -eq $_.path -and -not [string]::IsNullOrWhiteSpace([string]$_.d.declared) } | ForEach-Object { "$([IO.Path]::GetFileName([string]$_.d.tsproj)): the PrjFilePath '$($_.d.declared)' of the PLC '$($_.d.name)' cannot be resolved" })
+    if ($bad.Count -gt 0) { $r.error = "the PLC projects on disk could not be read ($($bad -join '; '))"; return $r }
+    $ids = @(Get-TcIdePlcIdentities -Entries $Entries -PlcList $PlcList -SolutionPath $SolutionPath)
+    # 1. path: the identity of the same normalised .plcproj path
     foreach ($it in $items) {
         if ($null -eq $it.path) { continue }
-        foreach ($kind in 'tree', 'entry') {
-            if ($it.done) { break }
-            $o = @($owners | Where-Object { -not $_.used -and $_.kind -eq $kind -and $null -ne $_.path -and $_.path -eq $it.path }) | Select-Object -First 1
-            if ($null -ne $o) { $o.used = $true; $it.done = $true }
-        }
+        $o = @($ids | Where-Object { -not $_.used -and $null -ne $_.path -and $_.path -eq $it.path }) | Select-Object -First 1
+        if ($null -ne $o) { $o.used = $true; $it.done = $true }
     }
-    # 2. name, only where a path is missing on one side, and only a unique candidate
+    # 2. a path on disk, the IDE knows no path for that PLC: the only unused identity of that name without path
     foreach ($it in $items) {
-        if ($it.done) { continue }
-        foreach ($kind in 'tree', 'entry') {
-            if ($it.done) { break }
-            $c = @($owners | Where-Object { -not $_.used -and $_.kind -eq $kind -and $_.name -ieq $it.d.name -and ($null -eq $it.path -or $null -eq $_.path) })
-            if ($c.Count -eq 1) { $c[0].used = $true; $it.done = $true }
-        }
+        if ($it.done -or $null -eq $it.path) { continue }
+        $c = @($ids | Where-Object { -not $_.used -and $null -eq $_.path -and $_.name -ieq [string]$it.d.name })
+        if ($c.Count -eq 1) { $c[0].used = $true; $it.done = $true }
+    }
+    # 3. no path given on disk: the only unused identity of that name
+    foreach ($it in $items) {
+        if ($it.done -or $null -ne $it.path) { continue }
+        $c = @($ids | Where-Object { -not $_.used -and $_.name -ieq [string]$it.d.name })
+        if ($c.Count -eq 1) { $c[0].used = $true; $it.done = $true }
     }
     foreach ($it in $items) { if (-not $it.done) { $r.missing += [PSCustomObject]@{ name = $it.d.name; projectFile = $it.d.projectFile } } }
     return $r
