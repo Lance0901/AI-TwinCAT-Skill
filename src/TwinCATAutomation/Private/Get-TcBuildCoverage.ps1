@@ -132,26 +132,29 @@ function Get-TcPlcEntryPairing {
     param([object[]]$Entries, [object[]]$PlcList, [string]$SolutionPath)
     $entries = @($Entries)
     $nodes = @(@($PlcList) | Where-Object { $null -ne $_ })
-    $normPath = {
-        param([string]$Path)
-        if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
-        try { return (Get-TcLongPath ($Path.TrimEnd('\', '/'))).TrimEnd('\', '/').ToLowerInvariant() } catch { return $null }
-    }
     $slnDir = $null
     if (-not [string]::IsNullOrWhiteSpace($SolutionPath)) {
         try { $slnDir = [IO.Path]::GetDirectoryName($SolutionPath) } catch { $slnDir = $null }
     }
-    $entryPaths = [object[]]::new($entries.Count)
-    for ($i = 0; $i -lt $entries.Count; $i++) {
-        $u = [string]$entries[$i].uniqueName
-        $abs = $null
-        if (-not [string]::IsNullOrWhiteSpace($u)) {
-            if ([IO.Path]::IsPathRooted($u)) { $abs = $u } elseif ($null -ne $slnDir) { $abs = Join-Path $slnDir $u }
-        }
-        $entryPaths[$i] = & $normPath $abs
+    # $null only where no path is given at all. A path that is given but empty once trailing slashes / blanks are cleaned, or that
+    # cannot be resolved, is a known path that matches nothing (PR #362 review of round 14: such a value was taken as "no path" and
+    # let a name match through): a unique '?unresolvable:' value, never equal to another path, never matched by name.
+    $pathOf = {
+        param([string]$Raw, [string]$Base)
+        if ($Raw.Length -eq 0) { return $null }
+        $bad = "?unresolvable:$([guid]::NewGuid())"
+        $t = $Raw.TrimEnd('\', '/', ' ', "`t")
+        if ($t.Length -eq 0) { return $bad }
+        if (-not [IO.Path]::IsPathRooted($t)) { if ([string]::IsNullOrEmpty($Base)) { return $null }; $t = Join-Path $Base $t }
+        try { return (Get-TcLongPath $t).TrimEnd('\', '/').ToLowerInvariant() } catch { return $bad }
     }
+    $entryPaths = [object[]]::new($entries.Count)
+    for ($i = 0; $i -lt $entries.Count; $i++) { $entryPaths[$i] = & $pathOf ([string]$entries[$i].uniqueName) $slnDir }
     $nodePaths = [object[]]::new($nodes.Count)
-    for ($j = 0; $j -lt $nodes.Count; $j++) { $nodePaths[$j] = & $normPath ([string]$nodes[$j].projectFile) }
+    for ($j = 0; $j -lt $nodes.Count; $j++) {
+        $pf = [string]$nodes[$j].projectFile
+        $nodePaths[$j] = & $pathOf $pf $(if ([IO.Path]::IsPathRooted($pf.Trim())) { $null } else { [IO.Directory]::GetCurrentDirectory() })
+    }
     $nodeEntry = [int[]]::new($nodes.Count); for ($j = 0; $j -lt $nodes.Count; $j++) { $nodeEntry[$j] = -1 }
     $entryNode = [int[]]::new($entries.Count); for ($i = 0; $i -lt $entries.Count; $i++) { $entryNode[$i] = -1 }
     $byName = $false
@@ -326,11 +329,21 @@ function Get-TcTsprojPlcProjects {
     $xml.XmlResolver = $null
     $xml.Load($Path)
     $dir = [IO.Path]::GetDirectoryName($Path)
+    # The PrjFilePath of a PLC: '' only where the attribute is not there. Trailing slashes / blanks are cleaned; a value that is
+    # empty then ('\', '//', '  ', '') names no file: an error, never "no path" (PR #362 review of round 14).
+    $declaredPath = {
+        param($El, [string]$PlcName, [string]$Where = 'the .tsproj')
+        if (-not $El.HasAttribute('PrjFilePath')) { return '' }
+        $raw = [string]$El.GetAttribute('PrjFilePath')
+        $f = $raw.TrimEnd('\', '/', ' ', "`t")
+        if ($f.Length -eq 0) { throw "the PrjFilePath '$raw' of the PLC '$PlcName' in $Where names no file" }
+        return $f
+    }
     $out = @()
     foreach ($node in @($xml.SelectNodes('/TcSmProject/Project/Plc/Project'))) {
         $n = [string]$node.GetAttribute('Name')
         if (-not [string]::IsNullOrWhiteSpace($n)) {
-            $f = ([string]$node.GetAttribute('PrjFilePath')).TrimEnd('\', '/')
+            $f = & $declaredPath $node $n
             $abs = $null
             if (-not [string]::IsNullOrWhiteSpace($f)) {
                 # PR #362 review of round 13: Get-TcLongPath also normalises a path that is not on disk; a .plcproj the .tsproj names must exist
@@ -351,7 +364,7 @@ function Get-TcTsprojPlcProjects {
         try { $xx.Load($xf) } catch { throw "the independent project file '$x' of a PLC is not readable XML ($($_.Exception.Message))" }
         $pn = $xx.SelectSingleNode('//Project[@Name]')
         if ($null -eq $pn -or [string]::IsNullOrWhiteSpace([string]$pn.GetAttribute('Name'))) { throw "the independent project file '$x' of a PLC has no Project element with a Name" }
-        $f = ([string]$pn.GetAttribute('PrjFilePath')).TrimEnd('\', '/')
+        $f = & $declaredPath $pn ([string]$pn.GetAttribute('Name')) "the independent project file '$x'"
         $abs = $null
         if (-not [string]::IsNullOrWhiteSpace($f)) {
             # PR #362 review of round 12: a PrjFilePath the .xti gives must be found; dropping it for a name let a PLC of another path stand in
@@ -422,7 +435,7 @@ function Find-TcDiskPlcsWithoutCoverage {
     # 3. no path given on disk: the only unused identity of that name
     foreach ($it in $items) {
         if ($it.done -or $null -ne $it.path) { continue }
-        $c = @($ids | Where-Object { -not $_.used -and $_.name -ieq [string]$it.d.name })
+        $c = @($ids | Where-Object { -not $_.used -and $_.name -ieq [string]$it.d.name -and -not ([string]$_.path).StartsWith('?unresolvable:') })
         if ($c.Count -eq 1) { $c[0].used = $true; $it.done = $true }
     }
     foreach ($it in $items) { if (-not $it.done) { $r.missing += [PSCustomObject]@{ name = $it.d.name; projectFile = $it.d.projectFile } } }

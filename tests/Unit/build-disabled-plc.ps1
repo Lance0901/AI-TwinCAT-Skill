@@ -638,6 +638,36 @@ Reset-State
 Set-Scenario @((PU 'Main' $false 'B\Main\Main.plcproj'), (PU 'Extra' $true 'Extra\Extra.plcproj')) @((TD 'Main' 'A\Main\Main.plcproj'), (TN 'Extra' 'Extra\Extra.plcproj'))
 $r = Build-TcProject -WarningAction SilentlyContinue
 Check 'G8 G1 with B in an .xti: A''s Disabled state does not reach B, not complete' ($r.data.completeBuild -eq $false -and (@($r.data.skippedProjects) -join ',') -eq 'Main') (Show $r)
+# H (PR #362 review of round 14): a PrjFilePath that is there but names no file once trailing slashes / blanks are cleaned is not "no path":
+# not verified, never matched by name to a built Main of another .tsproj (B's entry, the .sln references only A)
+Write-Sln @('A\A.tsproj')
+$hCases = @(
+    @{ id = 'H1'; what = 'embedded PrjFilePath "\"'; ts = '<Project Name="Main" PrjFilePath="\"/>'; xti = $null },
+    @{ id = 'H2'; what = '.xti PrjFilePath "//"'; ts = '<Project File="Main.xti"/>'; xti = '<Project Name="Main" PrjFilePath="//"/>' },
+    @{ id = 'H3'; what = 'embedded PrjFilePath "  "'; ts = '<Project Name="Main" PrjFilePath="  "/>'; xti = $null },
+    @{ id = 'H3b'; what = '.xti PrjFilePath "  "'; ts = '<Project File="Main.xti"/>'; xti = '<Project Name="Main" PrjFilePath="  "/>' },
+    @{ id = 'H4'; what = 'embedded PrjFilePath ""'; ts = '<Project Name="Main" PrjFilePath=""/>'; xti = $null }
+)
+foreach ($hc in $hCases) {
+    Write-Ts 'A\A.tsproj' $hc.ts -NoFiles
+    if ($null -ne $hc.xti) { Xti 'A\A.tsproj' 'Main.xti' $hc.xti }
+    Reset-State
+    Set-Scenario @((PU 'Main' $true 'B\Main\Main.plcproj')) @((TN 'Main' ''))
+    $r = Build-TcProject -WarningAction SilentlyContinue
+    Check "$($hc.id) $($hc.what) names no file: not verified, the PLC named, not matched by name to B's built Main" ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and [string]$r.data.tsprojPlcs.error -match "PLC 'Main'") (Show $r)
+}
+# H5: the same rule on the IDE side: an entry whose uniqueName is only a slash is a known path that matches nothing, not "no path"; the tree item
+# A\Main (path) does not take it by name
+Write-Ts 'A\A.tsproj' '<Project Name="Main" PrjFilePath="Main\Main.plcproj"/>'
+Reset-State
+Set-Scenario @((PU 'Main' $true '\')) @((TN 'Main' 'A\Main\Main.plcproj'))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'H5 an entry whose uniqueName is "\" is not paired by name with the tree item A\Main: Main missing, not complete' ($r.data.completeBuild -eq $false -and (@($r.data.missingProjects) -join ',') -eq 'Main') (Show $r)
+# H6 (control): the entry of A\Main with a trailing slash in its uniqueName still pairs by path -> complete
+Reset-State
+Set-Scenario @((PU 'Main' $true 'A\Main\Main.plcproj\')) @((TN 'Main' 'A\Main\Main.plcproj'))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'H6 control: a trailing slash on the entry''s uniqueName still pairs by path -> complete' ($r.data.completeBuild -eq $true -and @($r.data.missingProjects).Count -eq 0) (Show $r)
 $r11Files += 'G', 'K', 'X'
 
 # M (PR #362 review of round 13 matrix): one Main on disk (M\Main\Main.plcproj, embedded or in an .xti) and a built Extra; tree item x entry.
