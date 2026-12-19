@@ -265,17 +265,18 @@ Set-Scenario @((PU 'plc' $true 'plc\plc.plcproj'), (PU 'demo' $false 'demo\demo.
              @((TF 'plc' $false $null), (TF 'demo' $true (Join-Path $slnDir 'demo\demo.plcproj')))
 $r = Build-TcProject -WarningAction SilentlyContinue
 Check 'path: a node without ProjectPath -> name match (disabledMatchBy name)' ((Status $r) -eq 'plc=built/False,demo=disabled/True' -and $r.data.disabledMatchBy -eq 'name') "$(Status $r) by=$($r.data.disabledMatchBy)"
-# a node path that matches no entry -> not one to one -> name match
+# a node path that matches no entry: PR #362 review of round 13 - no name match across known paths any more (it used to switch every node to the
+# name match); demo still matches by path, the plc node (elsewhere\plc.plcproj) pairs with nothing
 Set-Scenario @((PU 'plc' $true 'plc\plc.plcproj'), (PU 'demo' $false 'demo\demo.plcproj')) `
              @((TF 'plc' $false (Join-Path $slnDir 'elsewhere\plc.plcproj')), (TF 'demo' $true (Join-Path $slnDir 'demo\demo.plcproj')))
 $r = Build-TcProject -WarningAction SilentlyContinue
 # round 6 review: for coverage the node with a path is missing (an entry of another path does not stand in), disabled marking still by name
-Check 'path: a node path without entry -> name match' ($r.data.disabledMatchBy -eq 'name' -and (Status $r) -eq 'plc=built/False,demo=disabled/True,plc=missing/False' -and $r.data.completeBuild -eq $false) "$(Status $r) by=$($r.data.disabledMatchBy)"
-# two nodes on the same path -> not one to one -> name match
+Check 'path: a node path without entry -> no name match across paths (disabledMatchBy path), that node missing' ($r.data.disabledMatchBy -eq 'path' -and (Status $r) -eq 'plc=built/False,demo=disabled/True,plc=missing/False' -and $r.data.completeBuild -eq $false) "$(Status $r) by=$($r.data.disabledMatchBy)"
+# two nodes on one path: PR #362 review of round 13 - ambiguous, fail closed (it used to fall back to the name match)
 Set-Scenario @((PU 'plc' $true 'plc\plc.plcproj'), (PU 'demo' $false 'demo\demo.plcproj')) `
              @((TF 'plc' $false (Join-Path $slnDir 'demo\demo.plcproj')), (TF 'demo' $true (Join-Path $slnDir 'demo\demo.plcproj')))
 $r = Build-TcProject -WarningAction SilentlyContinue
-Check 'path: two nodes on one path -> name match' ($r.data.disabledMatchBy -eq 'name') "by=$($r.data.disabledMatchBy)"
+Check 'path: two nodes on one path -> ambiguous, disabledMatchBy null, disabledCheckError, demo not disabled' ($null -eq $r.data.disabledMatchBy -and $r.data.disabledCheckError -match 'same .plcproj path' -and @($r.data.disabledProjects).Count -eq 0) "by=$($r.data.disabledMatchBy) $($r.data.disabledCheckError)"
 # path not one to one AND name not one to one -> fail closed
 Set-Scenario @((PU 'PLC' $false 'PLC\PLC.plcproj'), (PU 'PLC' $false 'Line2\PLC.plcproj')) `
              @((TF 'PLC' $true $null), (TF 'Line2' $false (Join-Path $slnDir 'Line2\PLC.plcproj')))
@@ -382,6 +383,8 @@ function Write-Tsproj([string[]]$Plcs, [string]$Raw = $null) {
         (($Plcs | ForEach-Object { "<Project GUID=`"{00000000-0000-0000-0000-000000000000}`" Name=`"$_`" PrjFilePath=`"$_\$_.plcproj`" AmsPort=`"851`"/>" }) -join '') +
         '</Plc></Project></TcSmProject>' }
     Set-Content -LiteralPath $tsproj -Value $body -Encoding UTF8
+    # the .plcproj files are on disk (PR #362 review of round 13: a PrjFilePath that names no file is not verified)
+    foreach ($pl in @($Plcs)) { $pf = Join-Path $tsDir "$pl\$pl.plcproj"; $null = New-Item -ItemType Directory -Path (Split-Path -Parent $pf) -Force; Set-Content -LiteralPath $pf -Value '<Project/>' -Encoding UTF8 }
     Set-Content -LiteralPath $sln -Value ('Project("{B1E792BE-AA5F-4E3C-8C82-674BF9C0715B}") = "Demo", "Demo\Demo.tsproj", "{5C8CDEE7-4302-4D5A-8C55-713EAD1B0EDB}"') -Encoding ASCII
 }
 $three = @('ScienTech_Polar2', 'RobustSolutionFramework', 'FrameworkUnitTest')
@@ -413,10 +416,16 @@ function Write-Sln([string[]]$Refs) {
     $lines = @($Refs | ForEach-Object { "Project(`"{B1E792BE-AA5F-4E3C-8C82-674BF9C0715B}`") = `"$([IO.Path]::GetFileNameWithoutExtension($_))`", `"$_`", `"{5C8CDEE7-4302-4D5A-8C55-713EAD1B0EDB}`"" })
     Set-Content -LiteralPath $sln -Value $lines -Encoding ASCII
 }
-function Write-Ts([string]$Rel, [string]$PlcXml) {
+function Write-Ts([string]$Rel, [string]$PlcXml, [switch]$NoFiles) {
     $f = Join-Path $slnDir2 $Rel
     $null = New-Item -ItemType Directory -Path (Split-Path -Parent $f) -Force
     Set-Content -LiteralPath $f -Value ('<?xml version="1.0"?><TcSmProject><Project><Plc>' + $PlcXml + '</Plc></Project></TcSmProject>') -Encoding UTF8
+    # the .plcproj of every PrjFilePath is written too (a real project has them; -NoFiles: a counter-example without them)
+    if (-not $NoFiles) {
+        foreach ($m in [regex]::Matches($PlcXml, 'PrjFilePath="([^"]+)"')) {
+            try { $pf = Join-Path (Split-Path -Parent $f) ($m.Groups[1].Value.TrimEnd('\', '/')); $null = New-Item -ItemType Directory -Path (Split-Path -Parent $pf) -Force; Set-Content -LiteralPath $pf -Value '<Project/>' -Encoding UTF8 } catch { }
+        }
+    }
 }
 function TN([string]$Name, [string]$Rel) { @{ name = $Name; disabled = $false; file = $(if ($Rel) { Join-Path $slnDir2 $Rel } else { $null }) } }
 function Show($r) { "$(Status $r) | complete=$($r.data.completeBuild) verified=$($r.data.codeVerified) missing=$(@($r.data.missingProjects) -join ',') disk=$(J $r.data.tsprojPlcs)" }
@@ -560,6 +569,111 @@ Reset-State
 Set-Scenario @((PU 'Main' $false 'Other\Main.plcproj')) @(@{ name = 'Main'; disabled = $true; file = $null })
 $r = Build-TcProject -WarningAction SilentlyContinue
 Check 'F10 a disabled pathless tree item paired with an entry of another path does not account for the .tsproj''s Main' ($r.data.completeBuild -eq $false -and (@($r.data.missingProjects) -join ',') -eq 'Main') (Show $r)
+# G (PR #362 review of round 13): one match (Get-TcPlcEntryPairing) for the Disabled state, the tree coverage and the disk; known paths that
+# differ never pair, whatever the names (no built / skipped / disabled state across paths); a PrjFilePath must name an existing file.
+function TD([string]$Name, [string]$Rel) { $t = TN $Name $Rel; $t.disabled = $true; $t }
+function Xti([string]$TsRel, [string]$XtiName, [string]$Body) {
+    $x = Join-Path (Split-Path -Parent (Join-Path $slnDir2 $TsRel)) "_Config\PLC\$XtiName"
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $x) -Force
+    Set-Content -LiteralPath $x -Value ('<?xml version="1.0"?><TcSmItem>' + $Body + '</TcSmItem>') -Encoding UTF8
+}
+function PlcFile([string]$Rel) { $pf = Join-Path $slnDir2 $Rel; $null = New-Item -ItemType Directory -Path (Split-Path -Parent $pf) -Force; Set-Content -LiteralPath $pf -Value '<Project/>' -Encoding UTF8 }
+# G1 (codex r13 blocker): A\Main disabled tree item, B\Main has the only Main entry (not built); Extra built. A's Disabled state must not reach B.
+Write-Sln @('A\A.tsproj', 'B\B.tsproj')
+Write-Ts 'A\A.tsproj' '<Project Name="Main" PrjFilePath="Main\Main.plcproj"/>'
+Write-Ts 'B\B.tsproj' '<Project Name="Main" PrjFilePath="Main\Main.plcproj"/>'
+Reset-State
+Set-Scenario @((PU 'Main' $false 'B\Main\Main.plcproj'), (PU 'Extra' $true 'Extra\Extra.plcproj')) @((TD 'Main' 'A\Main\Main.plcproj'), (TN 'Extra' 'Extra\Extra.plcproj'))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'G1 a disabled A\Main does not lend its Disabled state to B\Main (another path): B stays skipped, not complete' ($r.data.completeBuild -eq $false -and (@($r.data.skippedProjects) -join ',') -eq 'Main' -and @($r.data.disabledProjects).Count -eq 0) (Show $r)
+# G2 (codex r13 major): an embedded PrjFilePath that names no file; a leftover built entry of that path must not verify it
+Write-Sln @('A\A.tsproj')
+Write-Ts 'A\A.tsproj' '<Project Name="Main" PrjFilePath="Gone\Main.plcproj"/>' -NoFiles
+Reset-State
+Set-Scenario @((PU 'Main' $true 'A\Gone\Main.plcproj')) @((TN 'Main' ''))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'G2 an embedded PrjFilePath that is not on disk: not verified, the path named' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and [string]$r.data.tsprojPlcs.error -match 'Gone') (Show $r)
+# G3 (codex r13 minor): a trailing slash on the PrjFilePath of an .xti and of an embedded PLC: both found
+Write-Sln @('K\K.tsproj')
+Write-Ts 'K\K.tsproj' '<Project File="Main2.xti"/>'
+PlcFile 'K\X\Main.plcproj'
+Xti 'K\K.tsproj' 'Main2.xti' '<Project Name="Main" PrjFilePath="..\..\X\MAIN.plcproj\"/>'
+Reset-State
+Set-Scenario @((PU 'Main' $true 'K\X\Main.plcproj')) @((TN 'Main' ''))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'G3 an .xti PrjFilePath with a trailing slash names the existing file -> complete' ($r.data.completeBuild -eq $true -and $null -eq $r.data.tsprojPlcs.error) (Show $r)
+Write-Ts 'K\K.tsproj' '<Project Name="Main" PrjFilePath=".\X\MAIN.plcproj\"/>'
+Reset-State
+Set-Scenario @((PU 'Main' $true 'K\X\Main.plcproj')) @((TN 'Main' ''))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'G3b an embedded PrjFilePath with a trailing slash -> complete (as the .xti one)' ($r.data.completeBuild -eq $true -and $null -eq $r.data.tsprojPlcs.error) (Show $r)
+# G4: two Main (A, B), A disabled (tree item and entry by path, skipped), B built: the Disabled state stays on A -> complete
+Write-Sln @('A\A.tsproj', 'B\B.tsproj')
+Write-Ts 'A\A.tsproj' '<Project Name="Main" PrjFilePath="Main\Main.plcproj"/>'
+Reset-State
+Set-Scenario @((PU 'Main' $false 'A\Main\Main.plcproj'), (PU 'Main' $true 'B\Main\Main.plcproj')) @((TD 'Main' 'A\Main\Main.plcproj'), (TN 'Main' 'B\Main\Main.plcproj'))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'G4 control: two Main, A disabled + skipped, B built, both by path -> A disabled, complete' ($r.data.completeBuild -eq $true -and (Status $r) -eq 'Main=disabled/True,Main=built/False' -and $r.data.disabledMatchBy -eq 'path') (Show $r)
+# G5: the same, the disabled tree item has no path: which Main is disabled is not known -> no Disabled state, not complete
+Reset-State
+Set-Scenario @((PU 'Main' $false 'A\Main\Main.plcproj'), (PU 'Main' $true 'B\Main\Main.plcproj')) @((TD 'Main' ''), (TN 'Main' 'B\Main\Main.plcproj'))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'G5 two Main, the disabled one without path: ambiguous, A stays skipped, not complete' ($r.data.completeBuild -eq $false -and (Status $r) -eq 'Main=skipped/False,Main=built/False' -and $r.data.disabledCheckError -match "disabled PLC 'Main' matches 2") (Show $r)
+# G6: two Main, A disabled by path; the enabled B tree item has no path and B's entry is the only other Main: B pairs by name, complete
+Reset-State
+Set-Scenario @((PU 'Main' $false 'A\Main\Main.plcproj'), (PU 'Main' $true 'B\Main\Main.plcproj')) @((TD 'Main' 'A\Main\Main.plcproj'), (TN 'Main' ''))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'G6 control: two Main, A disabled by path, B enabled without path -> A disabled, B built, complete' ($r.data.completeBuild -eq $true -and (Status $r) -eq 'Main=disabled/True,Main=built/False') (Show $r)
+# G7: two Main, B's .plcproj is not on disk; both built in the IDE -> not verified
+Write-Ts 'B\B.tsproj' '<Project Name="Main" PrjFilePath="Main\Gone.plcproj"/>' -NoFiles
+Reset-State
+Set-Scenario @((PU 'Main' $true 'A\Main\Main.plcproj'), (PU 'Main' $true 'B\Main\Gone.plcproj')) @((TN 'Main' 'A\Main\Main.plcproj'), (TN 'Main' 'B\Main\Gone.plcproj'))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'G7 two Main, B''s .plcproj not on disk (both built in the IDE): not verified' ($r.data.completeBuild -eq $false -and $null -eq $r.data.codeVerified -and [string]$r.data.tsprojPlcs.error -match 'Gone') (Show $r)
+# G8: G1 with B in an .xti (embedded A disabled, .xti B not built): B stays skipped
+Write-Ts 'B\B.tsproj' '<Project File="Main.xti"/>'
+PlcFile 'B\Main\Main.plcproj'
+Xti 'B\B.tsproj' 'Main.xti' '<Project Name="Main" PrjFilePath="..\..\Main\Main.plcproj"/>'
+Reset-State
+Set-Scenario @((PU 'Main' $false 'B\Main\Main.plcproj'), (PU 'Extra' $true 'Extra\Extra.plcproj')) @((TD 'Main' 'A\Main\Main.plcproj'), (TN 'Extra' 'Extra\Extra.plcproj'))
+$r = Build-TcProject -WarningAction SilentlyContinue
+Check 'G8 G1 with B in an .xti: A''s Disabled state does not reach B, not complete' ($r.data.completeBuild -eq $false -and (@($r.data.skippedProjects) -join ',') -eq 'Main') (Show $r)
+$r11Files += 'G', 'K', 'X'
+
+# M (PR #362 review of round 13 matrix): one Main on disk (M\Main\Main.plcproj, embedded or in an .xti) and a built Extra; tree item x entry.
+# Expected completeBuild per entry kind (same path built, same name other path built, no Main entry, same path skipped): 1 = true.
+Write-Sln @('M\M.tsproj')
+PlcFile 'M\Main\Main.plcproj'
+Xti 'M\M.tsproj' 'Main.xti' '<Project Name="Main" PrjFilePath="..\..\Main\Main.plcproj"/>'
+$r11Files += 'M'
+$treeKinds = [ordered]@{
+    'same path'          = { @((TN 'Main' 'M\Main\Main.plcproj')) }
+    'no path'            = { @((TN 'Main' '')) }
+    'other path'         = { @((TN 'Main' 'Other\Main.plcproj')) }
+    'no Main item'       = { @() }
+    'same path disabled' = { @((TD 'Main' 'M\Main\Main.plcproj')) }
+    'Alias same path'    = { @((TN 'Alias' 'M\Main\Main.plcproj')) }
+}
+$entryKinds = @(
+    { @((PU 'Main' $true 'M\Main\Main.plcproj')) },
+    { @((PU 'Main' $true 'Other\Main.plcproj')) },
+    { @() },
+    { @((PU 'Main' $false 'M\Main\Main.plcproj')) }
+)
+$expect = @{ 'same path' = '1000'; 'no path' = '1000'; 'other path' = '0000'; 'no Main item' = '1000'; 'same path disabled' = '1111'; 'Alias same path' = '1000' }
+foreach ($fmt in 'embedded', 'xti') {
+    Write-Ts 'M\M.tsproj' $(if ($fmt -eq 'embedded') { '<Project Name="Main" PrjFilePath="Main\Main.plcproj"/>' } else { '<Project File="Main.xti"/>' })
+    foreach ($tk in $treeKinds.Keys) {
+        $row = ''
+        foreach ($ek in $entryKinds) {
+            Reset-State
+            Set-Scenario (@(& $ek) + @((PU 'Extra' $true 'Extra\Extra.plcproj'))) (@(& $treeKinds[$tk]) + @((TN 'Extra' 'Extra\Extra.plcproj')))
+            $r = Build-TcProject -WarningAction SilentlyContinue
+            $row += $(if ($r.data.completeBuild -eq $true) { '1' } else { '0' })
+        }
+        Check "M $fmt / $tk : $row (expected $($expect[$tk]))" ($row -eq $expect[$tk]) $row
+    }
+}
 Set-Content -LiteralPath $sln -Value '' -Encoding ASCII
 foreach ($d in $r11Files) { Remove-Item -LiteralPath (Join-Path $slnDir2 $d) -Recurse -Force -ErrorAction SilentlyContinue }
 

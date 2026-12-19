@@ -388,8 +388,8 @@
         }
         # without any disabled tree item nothing is marked, so the one-to-one check is not needed
         if ($null -ne $plcList -and @($plcList | Where-Object { $_.disabled -eq $true }).Count -gt 0) {
-            # .plcproj path first, then name; not one to one -> fail closed (Resolve-TcPlcCoverageNodes,
-            # shared with Set-TcSolutionPlatform #67)
+            # the one match Get-TcPlcEntryPairing (Resolve-TcPlcCoverageNodes, shared with Set-TcSolutionPlatform #67):
+            # known paths only by path; an ambiguous name match -> fail closed (no Disabled state from any tree item)
             $entries = @($coverage.projects)
             $m = Resolve-TcPlcCoverageNodes -Entries $entries -PlcList $plcList -SolutionPath ([string]$script:TcSolutionPath)
             if ($null -ne $m.Error) {
@@ -1177,7 +1177,7 @@
                             $loginListError = $_.Exception.Message
                         }
                     }
-                    # entries in the order of $coverage.projects (= $projects): .plcproj path first, then name
+                    # entries in the order of $coverage.projects (= $projects): the one match Get-TcPlcEntryPairing
                     # (Resolve-TcPlcCoverageNodes). Not one to one -> no PLC is guessed: every entry gets
                     # loggedIn $null with the match error (fail closed, never a name fallback then).
                     # A 'missing' entry (an enabled tree item without an entry, re #345) was made from its own tree item and was not in this build:
@@ -1198,14 +1198,9 @@
                         if ($pj.status -eq 'skipped' -or $pj.status -eq 'disabled') { continue }
                         $node = $null
                         if ($null -ne $loginNodes -and $k -lt $loginNodes.Count) { $node = $loginNodes[$k] }
-                        # an entry the match left without a node: by name, but never a node already
-                        # assigned to another entry (the same PLC would be read twice)
-                        if ($null -eq $node -and $null -ne $loginNodes) {
-                            $free = @($loginPlcList | Where-Object { $n = $_; @($loginNodes | Where-Object { [object]::ReferenceEquals($_, $n) }).Count -eq 0 })
-                            $node = Find-TcPlcProject -List $free -Spec ([string]$pj.name)
-                            # Find-TcPlcProject builds an entry from a 'TIPC^..' spec when the list is empty;
-                            # a bare name never matches that, so $null stays $null
-                        }
+                        # an entry the match left without a node gets no name fallback here (PR #362 review of round 13: the one
+                        # match, Get-TcPlcEntryPairing, already took every safe name pair; another one could read the login state of
+                        # a PLC of another .plcproj path)
                         if ($null -eq $node) {
                             $why = if ($null -ne $loginListError) { "PLC project list not readable ($loginListError)" }
                                    elseif ($null -ne $loginMatchError) { $loginMatchError }
