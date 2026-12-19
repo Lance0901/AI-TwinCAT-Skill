@@ -179,19 +179,41 @@ try {
     $v = & $verdict (& $com -caption 'Fehlerliste')
     Check 'E4 caption of an unknown language -> scope-unknown' (-not $v.accept -and $v.reason -match '^scope-unknown') (J $v)
     $v = & $verdict (& $com -all 4) 1 0 3
-    Check 'E5 isolated reads (3) do not add up to the all-flags count (4) -> severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch') (J $v)
-    # re #340 / #345 (Polar2): isolation does not add up, but the error rows are proven by THIS build's summary -> accepted, warnings flagged
+    # Only the Error view decides (re #345, owner decision after round 12): a sum of the three views that does not fit the all-on count says
+    # nothing the Error rows do not; it only marks the warnings / messages incomplete. Measured (round 5-7): every mismatch was an all-on count
+    # behind or a log row that came in, never an Error row the Error view lacked.
+    Check 'E5 isolated reads (3) do not add up to the all-flags count (4): accepted, warningsIncomplete with the isolation text' ($v.accept -and $v.warningsIncomplete -and [string]$v.warningsIncompleteReason -match '^severity-isolation-mismatch: .*= 3, all flags on = 4') (J $v)
+    # re #340 / #345 (Polar2): isolation does not add up, the summary of THIS build says 0 errors -> accepted, warnings flagged
     $sum0 = [PSCustomObject]@{ found = $true; errors = 0; failedProjects = 0; lines = @('Build complete -- 0 errors, 147 warnings') }
     $v = & $verdict (& $com -all 0) 0 0 147 $false $null $null $true $sum0
     Check 'E5b Polar2: 0+147+0 one flag at a time, 0 all flags on, summary says 0 errors (RequireBuildSummary) -> accepted, warningsIncomplete with both numbers' ($v.accept -and $v.warningsIncomplete -and [string]$v.warningsIncompleteReason -match '^severity-isolation-mismatch: .*= 147, all flags on = 0' -and (@($v.notes) -join ' ') -match 'warning / message rows not verified') (J $v)
     $sum1 = [PSCustomObject]@{ found = $true; errors = 1; failedProjects = 1; lines = @('Build complete -- 1 errors, 147 warnings') }
     $v = & $verdict (& $com -all 0) 0 0 147 $false $null $null $true $sum1
-    Check 'E5c summary says 1 error, 0 error rows read, isolation mismatch -> still rejected severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch' -and -not $v.warningsIncomplete) (J $v)
+    Check 'E5c summary says 1 error, 0 error rows read, isolation mismatch -> rejected by the Error rule: fewer-errors-than-build-summary' (-not $v.accept -and $v.reason -match '^fewer-errors-than-build-summary') (J $v)
     $sumN = [PSCustomObject]@{ found = $true; errors = $null; failedProjects = 0; lines = @('========== Build: 1 succeeded, 0 failed ==========') }
     $v = & $verdict (& $com -all 0) 0 0 147 $false $null $null $true $sumN
-    Check 'E5d summary without an error count (MSBuild line only) -> still rejected severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch') (J $v)
+    Check 'E5d summary without an error count (MSBuild line only): the mismatch no longer decides -> accepted, warningsIncomplete' ($v.accept -and $v.warningsIncomplete) (J $v)
     $v = & $verdict (& $com -all 0) 0 0 147 $false $null $null $false $null
-    Check 'E5e no build summary required (GetBuildErrors by itself) -> still rejected severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch') (J $v)
+    Check 'E5e no build summary required (Check, or GetBuildErrors with a pane) -> accepted, warningsIncomplete' ($v.accept -and $v.warningsIncomplete -and [string]$v.warningsIncompleteReason -match '^severity-isolation-mismatch') (J $v)
+    # new (re #345 errors only, test 2): the summary of THIS build says 0 errors, 1 Error row was read (a runtime log row): the counts differ, accepted
+    $v = & $verdict (& $com -all 3) 1 0 4 $false $null $null $true $sum0
+    Check 'E5h summary 0 errors, 1 Error row read, sum 4 of 3: accepted, warningsIncomplete (the summary no longer has to equal the Error rows)' ($v.accept -and $v.warningsIncomplete) (J $v)
+    # new (test 3): an Error row without text stays first and closed, also with a mismatch
+    $v = & $mod { param($c) Get-TcErrorListComVerdict -Com $c -ErrorRows 2 -IsolatedTotal 5 -BlankErrors 1 } (& $com -all 4)
+    Check 'E5i blank Error row and a mismatch -> blank-error-rows (not verified)' (-not $v.accept -and $v.reason -match '^blank-error-rows') (J $v)
+    # new (test 4 at the verdict): the warnings / messages were not read to the end, the Error rows were -> accepted, warningsIncomplete
+    $cOu = & $com -all 40
+    $cOu | Add-Member -NotePropertyName othersUnfinished -NotePropertyValue $true
+    $v = & $verdict $cOu 0 0 3 $false $null $null $false $null
+    Check 'E5j others-unfinished, Error rows read whole, no summary required -> accepted, warningsIncomplete others-unfinished' ($v.accept -and $v.warningsIncomplete -and [string]$v.warningsIncompleteReason -match '^others-unfinished') (J $v)
+    $v = & $mod { param($c) Get-TcErrorListComVerdict -Com $c -ErrorRows 0 -IsolatedTotal 3 -RowsTruncated } $cOu
+    Check 'E5k others-unfinished and the Error rows capped -> rejected others-unfinished' (-not $v.accept -and $v.reason -match '^others-unfinished') (J $v)
+    # the Error view counted 2, 1 row came back, not capped: an Error rule now (the sum used to catch it), also when the sum fits
+    $oneItem = @([PSCustomObject]@{ description = 'C0046: x'; file = 'C:\p\MAIN.TcPOU'; line = 3 })
+    $v = & $mod { param($c, $i) Get-TcErrorListComVerdict -Com $c -ErrorRows 2 -IsolatedTotal 3 -ErrorItems $i } (& $com -all 3) $oneItem
+    Check 'E5l 2 Error rows counted, 1 came back, the sum fits -> error-rows-short' (-not $v.accept -and $v.reason -match '^error-rows-short') (J $v)
+    $v = & $mod { param($c, $i) Get-TcErrorListComVerdict -Com $c -ErrorRows 2 -IsolatedTotal 3 -ErrorItems $i -RowsTruncated } (& $com -all 3) $oneItem
+    Check 'E5m the same with the rows capped: not error-rows-short (the cap has its own rule, ERRORLIST_TRUNCATED)' ($v.reason -notmatch '^error-rows-short') (J $v)
     $v = & $mod { param($c, $s) Get-TcErrorListComVerdict -Com $c -ErrorRows 0 -IsolatedTotal 147 -RequireBuildSummary -PaneSummary $s -RowsTruncated } (& $com -all 0) $sum0
     Check 'E5f error rows capped (RowsTruncated) -> still rejected severity-isolation-mismatch' (-not $v.accept -and $v.reason -match '^severity-isolation-mismatch') (J $v)
     $cInc = & $com -all 0
@@ -290,7 +312,7 @@ try {
             if ($OperationName -eq 'View.ErrorList') { $global:ViewErrorListCalls++ }
             & $ScriptBlock
         }
-        function script:Read-TcErrorListCom { [CmdletBinding()] param([int]$MaxMs, [int]$CapMs, [bool]$FetchWarnings = $true, [bool]$FetchMessages = $true, [bool]$ReadLevel = $true, [int]$MaxRowsPerSeverity = 0) $global:ReadCalls.Add($MaxMs) | Out-Null; $global:ReadArgs = @{ MaxMs = $MaxMs; CapMs = $CapMs; W = $FetchWarnings; M = $FetchMessages; L = $ReadLevel }; $global:ComRead }
+        function script:Read-TcErrorListCom { [CmdletBinding()] param([int]$MaxMs, [int]$CapMs, [bool]$FetchWarnings = $true, [bool]$FetchMessages = $true, [bool]$ReadLevel = $true, [int]$MaxRowsPerSeverity = 0, [bool]$ConfirmErrors = $false, [int]$ConfirmMinMs = 0, [bool]$ConfirmAlways = $false) $global:ReadCalls.Add($MaxMs) | Out-Null; $global:ReadArgs = @{ MaxMs = $MaxMs; CapMs = $CapMs; W = $FetchWarnings; M = $FetchMessages; L = $ReadLevel }; $global:ComRead }
         function script:Get-TcBuildOutputPane { [CmdletBinding()] param($Dte) $global:PaneRead }
     }
     $global:ReadCalls = [System.Collections.ArrayList]::new()
@@ -375,14 +397,14 @@ try {
     Check 'F9 empty list, Entire Solution scope, the caller knows there is no error (-ZeroErrorsKnown) -> accepted with 0 / 0 / 0' ($r.accepted -and $r.data.counts.errors -eq 0 -and @($r.data.errors).Count -eq 0) (J $r)
     Set-Com @{ allCount = 3; errors = @((Row 2 'e')); warnings = @((Row 2 'w')) }
     $r = ViaCom @{}
-    Check 'F10 isolated reads add up to 2 but all-flags count is 3 -> rejected severity-isolation-mismatch' (-not $r.accepted -and $r.reason -match '^severity-isolation-mismatch') (J $r)
+    Check 'F10 GetBuildErrors by itself, isolated reads add up to 2 but all-flags count is 3 -> accepted (1 Error row), data.warningsIncomplete (test 5)' ($r.accepted -and $r.data.warningsIncomplete -eq $true -and [string]$r.data.warningsIncompleteReason -match '^severity-isolation-mismatch' -and $r.data.counts.errors -eq 1) (J $r)
     # re #340 / #345 end to end: Polar2 shape through the real Get-TcErrorListViaCom
     $polarPane = "Generate code...`nBuild complete -- 0 errors, 3 warnings : ready for download"
     Set-Com @{ allCount = 0; errors = @(); warnings = @((Row 2 'w1'), (Row 2 'w2'), (Row 2 'w3')) }
     $r = ViaCom @{ BuildPaneText = $polarPane; RequireBuildSummary = $true }
     Check 'F10b 0+3 isolated, 0 all flags on, summary 0 errors -> accepted, data.warningsIncomplete + reason, counts.errors 0' ($r.accepted -and $r.data.warningsIncomplete -eq $true -and [string]$r.data.warningsIncompleteReason -match '^severity-isolation-mismatch' -and $r.data.counts.errors -eq 0 -and @($r.data.warnings).Count -eq 3) (J @{ acc = $r.accepted; reason = $r.reason; wi = $r.data.warningsIncomplete; wr = $r.data.warningsIncompleteReason })
     $r = ViaCom @{ BuildPaneText = "Generate code...`nBuild complete -- 1 errors, 3 warnings"; RequireBuildSummary = $true }
-    Check 'F10c same list, summary says 1 error -> rejected severity-isolation-mismatch' (-not $r.accepted -and $r.reason -match '^severity-isolation-mismatch') (J $r)
+    Check 'F10c same list, summary says 1 error -> rejected fewer-errors-than-build-summary (test 6)' (-not $r.accepted -and $r.reason -match '^fewer-errors-than-build-summary') (J $r)
     Set-Com @{ allCount = 3; errors = @(); warnings = @((Row 2 'w1'), (Row 2 'w2'), (Row 2 'w3')) }
     $r = ViaCom @{ BuildPaneText = $polarPane; RequireBuildSummary = $true }
     Check 'F10d isolation adds up -> accepted, no warningsIncomplete field' ($r.accepted -and $null -eq $r.data.PSObject.Properties['warningsIncomplete']) (J $r.data.counts)
@@ -654,7 +676,7 @@ try {
     $build = [IO.File]::ReadAllText((Join-Path $pub 'Build-TcProject.ps1'))
     Check 'I1 Build-TcProject: ExpectErrors from LastBuildInfo > 0, the pane text of this build and -RequireBuildSummary go to the summary' ($build -match '-ExpectErrors:\$elExpectErrors -BuildPaneText\s+\$elPaneText -RequireBuildSummary' -and $build -match '\$elExpectErrors\s*=\s*\(\$null -ne \$failedProjects -and \[int\]\$failedProjects -gt 0\)') ''
     $test = [IO.File]::ReadAllText((Join-Path $pub 'Test-TcPlcProject.ps1'))
-    Check 'I2 Test-TcPlcProject (CheckAllObjects): ExpectErrors when the check returned False, ZeroErrorsKnown when it returned True' ($test -match 'Get-TcErrorListSummary\s+-TimeoutSec\s+\$script:TcBuildErrorListTimeoutSec\s+-SplitRuntimeLog\s+-ExpectErrors:\(\$passed -eq \$false\)\s+-ZeroErrorsKnown:\(\$passed -eq \$true\)') ''
+    Check 'I2 Test-TcPlcProject (CheckAllObjects): ExpectErrors when the check returned False, ZeroErrorsKnown when it returned True' ($test -match 'Get-TcErrorListSummary\s+-TimeoutSec\s+\$script:TcBuildErrorListReadTimeoutSec\s+-SplitRuntimeLog\s+-ExpectErrors:\(\$passed -eq \$false\)\s+-ZeroErrorsKnown:\(\$passed -eq \$true\)') ''
 
     # --- J: the C# files ---
     $priv = Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\Private'

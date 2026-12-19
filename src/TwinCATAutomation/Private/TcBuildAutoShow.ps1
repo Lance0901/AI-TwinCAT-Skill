@@ -8,6 +8,10 @@
 # 初判 (not reproduced on a visible minimized IDE by the author): the first build shows those windows because they are not on screen
 # yet; showing a tool window restores the main frame. Build-TcProject turns both off for the build and puts the user's values back
 # afterwards (read back), so the build does not touch the window. A host without the page (property read fails) is left as it is.
+#
+# Busy IDE (measured 2026-12-16, VS2022 hidden, first build after the start: RPC_E_CALL_REJECTED from here, IDE_BUSY without one retry): every step
+# goes through Invoke-TcComRetry. Reading the user's values and each write are retried on their own: a retry of the whole function would read the
+# 'false' it wrote itself as the user's value and never put the option back on.
 
 $script:TcBuildAutoShowNames = @('ShowOutputWindowBeforeBuild', 'ShowTaskListAfterBuild')
 
@@ -25,28 +29,38 @@ function Disable-TcBuildAutoShow {
     .SYNOPSIS
         Turns ShowOutputWindowBeforeBuild / ShowTaskListAfterBuild off for one build. Returns
         @{ read; before = @{ name = bool }; changed = @(names); error }; pass it to Restore-TcBuildAutoShow.
-        Never throws (an RPC failure / dead IDE rethrows through Test-TcComMustRethrow).
+        Never throws (an RPC failure / dead IDE rethrows through Test-TcComMustRethrow, after the retries; what was
+        already turned off is put back first, the caller has no state then).
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Dte)
     $state = [PSCustomObject]@{ read = $false; before = [ordered]@{}; changed = @(); error = $null }
     try {
-        $props = Get-TcProjectsAndSolutionProperties -Dte $Dte
-        foreach ($n in $script:TcBuildAutoShowNames) {
-            $item = Get-TcComMember -Object $props -Name 'Item' -Arguments @($n) -Method
-            $v = [bool](Get-TcComMember -Object $item -Name 'Value')
-            $state.before[$n] = $v
+        # nothing is written in this block: reading again after a busy call is harmless
+        $null = Invoke-TcComRetry -OperationName 'Read the build window options' -TimeoutSec 60 -ScriptBlock {
+            $props = Get-TcProjectsAndSolutionProperties -Dte $Dte
+            foreach ($n in $script:TcBuildAutoShowNames) {
+                $item = Get-TcComMember -Object $props -Name 'Item' -Arguments @($n) -Method
+                $state.before[$n] = [bool](Get-TcComMember -Object $item -Name 'Value')
+            }
         }
         $state.read = $true
         foreach ($n in $script:TcBuildAutoShowNames) {
             if (-not $state.before[$n]) { continue }
-            $item = Get-TcComMember -Object $props -Name 'Item' -Arguments @($n) -Method
-            Set-TcComValue -Object $item -Value $false
+            # noted before the write: when the call fails it is not known whether the IDE took it, and writing the old value back does no harm
             $state.changed = @($state.changed) + $n
+            $null = Invoke-TcComRetry -OperationName "Turn $n off" -TimeoutSec 60 -ScriptBlock {
+                $props = Get-TcProjectsAndSolutionProperties -Dte $Dte
+                Set-TcComValue -Object (Get-TcComMember -Object $props -Name 'Item' -Arguments @($n) -Method) -Value $false
+            }
         }
     }
     catch {
-        if (Test-TcComMustRethrow -ErrorRecord $_) { throw }
+        if (Test-TcComMustRethrow -ErrorRecord $_) {
+            $why = $_
+            try { $null = Restore-TcBuildAutoShow -Dte $Dte -State $state } catch { Write-Warning "Build-TcProject: Visual Studio options $(@($state.changed) -join ', ') could not be set back ($($_.Exception.Message))" }
+            throw $why
+        }
         $state.error = $_.Exception.Message
     }
     return $state
@@ -64,11 +78,15 @@ function Restore-TcBuildAutoShow {
     if ($null -eq $State -or @($State.changed).Count -eq 0) { return $out }
     $out.changed = @($State.changed)
     try {
-        $props = Get-TcProjectsAndSolutionProperties -Dte $Dte
-        foreach ($n in @($State.changed)) {
-            $item = Get-TcComMember -Object $props -Name 'Item' -Arguments @($n) -Method
-            Set-TcComValue -Object $item -Value ([bool]$State.before[$n])
-            if ([bool](Get-TcComMember -Object $item -Name 'Value') -ne [bool]$State.before[$n]) { $out.restored = $false }
+        # writes fixed values (State.before), so doing all of it again after a busy call changes nothing
+        $null = Invoke-TcComRetry -OperationName 'Put the build window options back' -TimeoutSec 60 -ScriptBlock {
+            $out.restored = $true
+            $props = Get-TcProjectsAndSolutionProperties -Dte $Dte
+            foreach ($n in @($State.changed)) {
+                $item = Get-TcComMember -Object $props -Name 'Item' -Arguments @($n) -Method
+                Set-TcComValue -Object $item -Value ([bool]$State.before[$n])
+                if ([bool](Get-TcComMember -Object $item -Name 'Value') -ne [bool]$State.before[$n]) { $out.restored = $false }
+            }
         }
     }
     catch {

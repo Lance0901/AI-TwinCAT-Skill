@@ -98,7 +98,7 @@
         LIBRARY_UNRESOLVED, then CODE_NOT_VERIFIED (both, #56).
         data.errors          number of CODE errors (errorItems with category 'code'); Library
                              Manager rows are not counted (fallback when the Error List is not
-                             readable: failedProjects)
+                             readable: failedProjects; $null when Error rows came back without text, re #345)
         data.libraryErrors   number of library errors (category 'library'; $null when the Error
                              List is not readable) - missing / unresolved libraries, they do not
                              decide buildSucceeded
@@ -186,8 +186,15 @@
                              rows are complete; warnings short also adds WARNINGS_INCOMPLETE to warningCodes
         data.warningsIncomplete / data.warningsIncompleteReason   only when the warning rows are not the whole list while the
                              error rows are (WARNINGS_INCOMPLETE): rows short of the button total, or (COM, re #340 / #345) the
-                             severities read one at a time do not add up to the all-flags count but the error rows equal the
-                             error count of this build's summary. Does not affect codeVerified / completeBuild
+                             severities read one at a time do not add up to the all-flags count, or the warnings / messages
+                             were not read to the end, while the error rows were read whole (only the Error view decides).
+                             Does not affect codeVerified / completeBuild
+        data.errorListSettle the wait before the read: settled, waitedMs, startCount / endCount, counts (the different counts seen),
+                             countBefore (rows before the build, $null = unreadable), flagsBefore, busyRetries (re #345), flapping
+                             ($true: never settled, the count went between the same two levels, read like a list that only grew)
+        data.errorListBlankRows  only when rows came back without text (re #345): { errors; warnings; messages = still empty at the end; seen =
+                             the most one pass met; waitedMs }. errors > 0: not read (errorListError ERRORLIST_UNVERIFIED, codeVerified $null)
+        data.errorListComRead  how the list was read (stages), when that read failed or left the warnings incomplete (re #345)
         data.scanCleanupWarning  only when Get-TcBuildErrors dropped leftover timed-out UIA scans (#75); when one may still
                              be running the Error List is not read in that call (errorListError = ERRORLIST_UNAVAILABLE, codeVerified = $null)
         data.buildSec        seconds from Build($false) until BuildState reported Done
@@ -213,8 +220,12 @@
                   configuration builds keeps status 'built' / 'failed' / 'unknown' and counts
                   like any other.
         data.skippedProjects (names, status 'skipped' only), data.disabledProjects (names, status
-        'disabled'), data.coverageComplete (every PLC project except the 'disabled' ones 'built',
-        and at least one such project).
+        'disabled'), data.missingProjects (names, status 'missing': re #345 round 5, an enabled PLC of the TwinCAT
+        tree (Get-TcPlcProjectList) without a SolutionContexts entry; a fresh IDE listed 2 of 3 or none, measured
+        2026-12-17; re #345 round 10, also a PLC the .tsproj lists on disk that is neither a tree item nor an
+        entry of its .plcproj path: the tree lacked it as well, 2026-12-19), data.tsprojPlcs (tsproj, plcs = the
+        PLC names on disk, error), data.coverageComplete (every PLC project except the 'disabled' ones 'built', none
+        'missing', the PLC tree and the .tsproj read, and at least one such project).
         Disabled PLC projects (#104): XAE does not activate a disabled PLC project and Enable-TcConfig
         leaves it out, so a disabled project that the configuration skips is no coverage gap: it
         is not in skippedProjects, does not raise PROJECT_SKIPPED_BY_CONFIGURATION and does not
@@ -360,8 +371,12 @@
     $disabledMatchBy = $null
     # also used for the login state of a BUILD_FAILED without error rows (#188)
     $plcList = $null
+    # re #345 round 5: enabled PLC tree items without a SolutionContexts entry (status 'missing'); $null = not checked
+    $missingNodes = $null
+    # re #345 round 10: the PLC projects the .tsproj lists on disk (Find-TcDiskPlcsWithoutCoverage); $null = not checked
+    $diskPlcs = $null
     foreach ($p in @($coverage.projects)) { $p | Add-Member -NotePropertyName 'disabled' -NotePropertyValue $false -Force }
-    if ($null -eq $coverage.error -and @($coverage.projects).Count -gt 0) {
+    if ($null -eq $coverage.error) {
         $plcList = $null
         try { $plcList = @(Get-TcPlcProjectList -SysManager $sm) }
         catch {
@@ -373,8 +388,8 @@
         }
         # without any disabled tree item nothing is marked, so the one-to-one check is not needed
         if ($null -ne $plcList -and @($plcList | Where-Object { $_.disabled -eq $true }).Count -gt 0) {
-            # .plcproj path first, then name; not one to one -> fail closed (Resolve-TcPlcCoverageNodes,
-            # shared with Set-TcSolutionPlatform #67)
+            # the one match Get-TcPlcEntryPairing (Resolve-TcPlcCoverageNodes, shared with Set-TcSolutionPlatform #67):
+            # known paths only by path; an ambiguous name match -> fail closed (no Disabled state from any tree item)
             $entries = @($coverage.projects)
             $m = Resolve-TcPlcCoverageNodes -Entries $entries -PlcList $plcList -SolutionPath ([string]$script:TcSolutionPath)
             if ($null -ne $m.Error) {
@@ -392,7 +407,31 @@
                 $disabledMatchBy = $m.MatchBy
             }
         }
+        # re #345 round 5 (measured 2026-12-17, 4026 VS2022, an IDE that had just opened the solution): SolutionContexts listed
+        # 2 of the 3 PLC projects (or none) and the build said coverageComplete true for the 2. Every enabled PLC of the TwinCAT
+        # tree must have an entry; one without is added as 'missing' (not compiled as far as anyone knows). A PLC list that
+        # could not be read leaves $missingNodes $null: the coverage is then not proven either (below).
+        if ($null -ne $plcList) {
+            # re #345 round 10 (7-2): the tree can lack a PLC just as SolutionContexts can (an IDE that has just opened the solution); the
+            # .tsproj on disk says which PLCs the project has. One in neither is missing; a .tsproj that cannot be read proves nothing.
+            $diskPlcs = Find-TcDiskPlcsWithoutCoverage -Entries @($coverage.projects) -PlcList $plcList -SolutionPath ([string]$script:TcSolutionPath)
+            $missingNodes = @(Find-TcPlcNodesWithoutCoverage -Entries @($coverage.projects) -PlcList $plcList -SolutionPath ([string]$script:TcSolutionPath))
+            foreach ($d in @($diskPlcs.missing)) { $missingNodes += ,([PSCustomObject]@{ name = $d.name; projectFile = $d.projectFile; nodePath = $null }) }
+            foreach ($n in $missingNodes) {
+                # round 6 step 7-3: a node whose name could not be read is still named (its .plcproj, else its tree path): never ''
+                $label = [string]$n.name
+                if ([string]::IsNullOrWhiteSpace($label)) { $label = [string]$n.projectFile }
+                if ([string]::IsNullOrWhiteSpace($label)) { $label = [string]$n.nodePath }
+                if ([string]::IsNullOrWhiteSpace($label)) { $label = '(a PLC tree item without a name)' }
+                $coverage.projects = @($coverage.projects) + @([PSCustomObject]@{
+                    name = $label; uniqueName = [string]$n.projectFile; configuration = $null; platform = $null
+                    shouldBuild = $null; status = 'missing'; disabled = $false
+                })
+            }
+            if ($null -ne $diskPlcs.error) { $missingNodes = $null }
+        }
     }
+    $missingProjects = @($coverage.projects | Where-Object { $_.status -eq 'missing' } | ForEach-Object { $_.name })
     $disabledProjects = @($coverage.projects | Where-Object { $_.status -eq 'disabled' } | ForEach-Object { $_.name })
     # Solution configuration of the result (#58): the same reading as Get-TcIdeInfo / Connect-TcIde
     # data.solutionPlatform (Get-TcSolutionPlatform, DTE Solution.Properties('ActiveConfig')), not
@@ -503,9 +542,10 @@
     # restored a minimized VS2022 and gave it the foreground on the first BuildProject. Both options are off during the build and
     # put back after the Error List read (TcBuildAutoShow.ps1; the finally block puts them back on every other way out).
     $autoShow = $null
-    $autoShowRestore = $null
+    $autoShowInfo = $null
     try {
         $autoShow = Disable-TcBuildAutoShow -Dte $script:TcDte
+        $rowsBefore = Get-TcErrorListRowCount    # re #345: compared with the first Count after the build, $null = unknown
         # Entire build operation wrapped in retry for RPC_E_CALL_REJECTED (IDE busy)
         $solutionBuild = $null
         $buildWatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -637,7 +677,7 @@
 
         # Error List: COM (DTE2 ErrorList.ErrorItems, early-bound C# helper) first, UI Automation as the fallback
         # (Get-TcBuildErrors; PowerShell late binding reads a fake 0 there, 實測 2026-11-23).
-        # Every build gets the full Error List budget ($script:TcBuildErrorListTimeoutSec, 30 s):
+        # Every build gets the full Error List budget ($script:TcBuildErrorListReadTimeoutSec, 75 s):
         # the success path used to get 8 s, but the scan (show the pane, switch the scope, toggle
         # the severities, read the grid) took 16.5-17.8 s on a 4026 VS2022 XAE after a build that
         # succeeded, so a good build came back CODE_NOT_VERIFIED (#107, 實測 by the issue reporter).
@@ -655,9 +695,58 @@
         $elExpectErrors = ($null -ne $failedProjects -and [int]$failedProjects -gt 0)
         $elPaneText = if ([string]$buildPaneRead.status -eq 'read') { [string]$buildPaneRead.text } else { $null }
         # re #345: wait until the row count of the Error List stands still (5 s without a change, 30 s at most), then read. A PLC / target that
-        # keeps writing log rows after the build keeps the list growing, and the row-by-row read of such a list took 36 s for 86 rows.
+        # keeps writing log rows after the build keeps the list growing, and the row-by-row read of such a list had not ended 36 s after the build (number of rows unknown).
         $settle = Wait-TcErrorListSettled
-        if ($settle.ok -and -not $settle.skipped -and -not $settle.settled) {
+        # Not settled, but the count only ever went up (a log that appends, nothing XAE rewrites): the result of a build hangs on the Error rows, so
+        # the list is read all the same, 30 s after the build, and counts only when the Error rows read the same twice, 5 s apart
+        # (-ErrorsStableMs). Every other outcome of that read is ERRORLIST_NOT_SETTLED as before.
+        $neverSettled = ($settle.ok -and -not $settle.skipped -and -not $settle.settled)
+        # "only went up" must be something the wait could see, and no list XAE cleared for this build and fills again (review of round 3, B2: measured
+        # 2026-12-16, the list went 202 -> 0 and back to 202 rows after a build): an error row could still be on its way. Any doubt = not read.
+        $notRead = $null
+        # re #345 round 8 (step 7, 5 of 5: a new IDE, its first build): the count of the user's view went 202,0,202,0,... for the whole wait (202 =
+        # the build warnings, 0 errors; step 6: 3113 / 2911 with 2911 rows before the build). The wait never changes a button, so this is the IDE
+        # taking the same rows out and putting them back, not a list that is being filled. Flapping = exactly two levels, each seen at least twice
+        # (counts are recorded on change, at most 40), the low one not below the rows before the build: read like a list that only grew.
+        $flapping = $false
+        if ($neverSettled -and $null -ne $settle.PSObject.Properties['decreased'] -and $settle.decreased -eq $true -and $null -ne $rowsBefore) {
+            $seq = @(([string]$settle.counts) -split ',' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
+            $levels = @($seq | Sort-Object -Unique)
+            if ($seq.Count -ge 4 -and $seq.Count -lt 40 -and $levels.Count -eq 2 -and [int]$levels[0] -ge [int]$rowsBefore -and
+                @($seq | Where-Object { $_ -eq $levels[1] }).Count -ge 2 -and @($seq | Where-Object { $_ -eq $levels[0] }).Count -ge 2 -and
+                $levels -contains [int]$settle.endCount) { $flapping = $true }
+        }
+        if ($neverSettled) {
+            $flags = if ($null -ne $settle.PSObject.Properties['flagsBefore']) { $settle.flagsBefore } else { $null }
+            if (-not $flapping -and ($null -eq $settle.PSObject.Properties['decreased'] -or $settle.decreased -ne $false)) { $notRead = 'count-decreased: the list lost rows during the wait, XAE is still writing it' }
+            elseif (-not $flapping -and [int]$settle.endCount -le [int]$settle.startCount) { $notRead = 'count-did-not-grow' }
+            elseif ($null -eq $flags) { $notRead = 'buttons-unreadable: it is not known whether the wait saw the Error rows' }
+            elseif ($flags.errors -ne $true) { $notRead = 'errors-button-off: the Errors button of the Error List is off, the wait did not see the Error rows' }
+            elseif ($null -eq $rowsBefore) { $notRead = 'count-before-build-unreadable: it is not known whether XAE cleared the list for this build' }
+            elseif (-not $flapping -and [int]$settle.startCount -lt [int]$rowsBefore) { $notRead = "count-below-before-build: $rowsBefore row(s) before the build, $([int]$settle.startCount) at the first Count after it, XAE may still be filling the list again" }
+        }
+        $onlyGrew = ($neverSettled -and $null -eq $notRead)
+        $els = $null
+        if (-not $neverSettled -or $onlyGrew) {
+            $els = Get-TcErrorListSummary -TimeoutSec $script:TcBuildErrorListReadTimeoutSec -SplitRuntimeLog -FallbackErrorCount $fallbackErrors -FallbackWarningCount $fallbackWarnings `
+                -ExpectErrors:$elExpectErrors -BuildPaneText $elPaneText -RequireBuildSummary -MaxRowsPerSeverity $script:TcErrorListRowCap -ErrorsStableMs $(if ($onlyGrew) { [int]$script:TcErrorListSettleStableMs } else { 0 })
+        }
+        # the user's "show window on build" options back, read back, and the object of data.buildAutoShow (on every build that got past the options:
+        # re #345 round 5; review of PR #362: the ERRORLIST_NOT_SETTLED way out did not have it)
+        $restoreAutoShow = {
+            $restore = Restore-TcBuildAutoShow -Dte $script:TcDte -State $autoShow
+            $changed = @(if ($null -ne $autoShow) { @($autoShow.changed) })
+            $info = $null
+            if ($null -ne $autoShow) {
+                $asError = if (-not [string]::IsNullOrWhiteSpace([string]$autoShow.error)) { [string]$autoShow.error } elseif ($null -ne $restore) { $restore.error } else { $null }
+                $info = [PSCustomObject]@{
+                    read = [bool]$autoShow.read; before = $(if ([bool]$autoShow.read) { [PSCustomObject]$autoShow.before } else { $null })
+                    suppressed = @($changed); restored = [bool]($null -eq $restore -or $restore.restored); error = $asError }
+            }
+            Set-Variable -Name autoShow -Value $null -Scope 1
+            $info
+        }
+        if ($neverSettled -and ($null -eq $els -or $null -ne $els.errorListError)) {
             $waitedSec = [math]::Round([double]$settle.waitedMs / 1000, 1)
             $nsData = [PSCustomObject]@{
                 buildSucceeded = $null
@@ -669,19 +758,23 @@
                 endCount       = [int]$settle.endCount
                 newRows        = @($settle.newRows | ForEach-Object { [PSCustomObject]@{ category = $_.category; text = $_.description } })
                 waitedSec      = $waitedSec
-                errorListSettle = [PSCustomObject]@{ settled = $false; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore; stableMs = [int]$script:TcErrorListSettleStableMs; maxWaitMs = [int]$script:TcErrorListSettleMaxMs }
+                errorListSettle = [PSCustomObject]@{ settled = $false; flapping = $flapping; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore; countBefore = $rowsBefore; stableMs = [int]$script:TcErrorListSettleStableMs; maxWaitMs = [int]$script:TcErrorListSettleMaxMs }
             }
+            if ($null -ne $notRead) { $nsData | Add-Member -NotePropertyName 'errorListFallbackReason' -NotePropertyValue "not-read: $notRead" }
+            if ($null -ne $els) {
+                $nsData | Add-Member -NotePropertyName 'errorListFallbackReason' -NotePropertyValue ([string]$els.errorListFallbackReason)
+                if ($null -ne $els.comRead) { $nsData | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
+                if ($null -ne $els.blankRows) { $nsData | Add-Member -NotePropertyName 'errorListBlankRows' -NotePropertyValue $els.blankRows }
+            }
+            $asInfo = & $restoreAutoShow
+            if ($null -ne $asInfo) { $nsData | Add-Member -NotePropertyName 'buildAutoShow' -NotePropertyValue $asInfo }
             & $recordUnverified 'ERRORLIST_NOT_SETTLED' $nsData
             $newText = @($nsData.newRows | Select-Object -First 3 | ForEach-Object { "[$($_.category)] $($_.text)" }) -join ' | '
             return New-TcResult -Success $false -ErrorCode 'ERRORLIST_NOT_SETTLED' -Hint (Get-TcErrorHint -Code 'ERRORLIST_NOT_SETTLED') -Data $nsData `
-                -ErrorMessage "ERRORLIST_NOT_SETTLED: the build is over, but the Error List kept getting rows for $waitedSec s ($($nsData.startCount) -> $($nsData.endCount) rows), so it was not read and the PLC code is not verified (codeVerified = null, completeBuild = false). First new rows: $newText"
+                -ErrorMessage "ERRORLIST_NOT_SETTLED: the build is over, but the Error List kept getting rows for $waitedSec s ($($nsData.startCount) -> $($nsData.endCount) rows)$(if ($null -ne $els) { " and the Error rows could not be confirmed ($([string]$els.errorListFallbackReason))" } else { ", so it was not read ($notRead)" }); the PLC code is not verified (codeVerified = null, completeBuild = false). First new rows: $newText"
         }
-        $els = Get-TcErrorListSummary -TimeoutSec $script:TcBuildErrorListReadTimeoutSec -SplitRuntimeLog -FallbackErrorCount $fallbackErrors -FallbackWarningCount $fallbackWarnings `
-            -ExpectErrors:$elExpectErrors -BuildPaneText $elPaneText -RequireBuildSummary -MaxRowsPerSeverity $script:TcErrorListRowCap
         # the build is over and its windows decision is made: the user's options back now (read back, data.buildAutoShow)
-        $autoShowRestore = Restore-TcBuildAutoShow -Dte $script:TcDte -State $autoShow
-        $autoShowChanged = @(if ($null -ne $autoShow) { @($autoShow.changed) })
-        $autoShow = $null
+        $autoShowInfo = & $restoreAutoShow
         # re #345 (real machine 2b, 3 Hz log): the list stood still for 5 s, then grew again while it was read -> the row read gave up with
         # count-unstable / count-changed. Same cause as a list that never settles, so the same answer (not "Error List unreadable").
         if ($null -ne $els.errorListError -and [string]$els.errorListFallbackReason -match '^com-read-failed:count-(unstable|changed)') {
@@ -699,9 +792,10 @@
                 endCount       = $nsEnd
                 newRows        = @()
                 errorListFallbackReason = [string]$els.errorListFallbackReason
-                errorListSettle = [PSCustomObject]@{ settled = [bool]$settle.settled; skipped = [bool]$settle.skipped; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore }
+                errorListSettle = [PSCustomObject]@{ settled = [bool]$settle.settled; skipped = [bool]$settle.skipped; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; counts = $settle.counts; flagsBefore = $settle.flagsBefore; countBefore = $rowsBefore }
             }
             if ($null -ne $els.comRead) { $nsData | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
+            if ($null -ne $els.blankRows) { $nsData | Add-Member -NotePropertyName 'errorListBlankRows' -NotePropertyValue $els.blankRows }
             & $recordUnverified 'ERRORLIST_NOT_SETTLED' $nsData
             return New-TcResult -Success $false -ErrorCode 'ERRORLIST_NOT_SETTLED' -Hint (Get-TcErrorHint -Code 'ERRORLIST_NOT_SETTLED') -Data $nsData `
                 -ErrorMessage "ERRORLIST_NOT_SETTLED: the build is over, the Error List stood still for a while but kept getting rows while it was read ($([string]$els.errorListFallbackReason); $nsStart -> $nsEnd rows), so it was not read and the PLC code is not verified (codeVerified = null, completeBuild = false)."
@@ -714,7 +808,7 @@
         $severityUnknown = $els.severityUnknown
         $unclassifiedCount = $els.unclassifiedCount
         if ($null -ne $errorListError) {
-            Write-Verbose "Build-TcProject: Error List not readable ($($els.errorListMessage)); errors falls back to LastBuildInfo."
+            Write-Verbose "Build-TcProject: Error List not readable ($($els.errorListMessage)); errors falls back to LastBuildInfo (null when Error rows came back without text)."
         }
         $codeErrors = $els.codeErrors
         $libraryErrorItems = $els.libraryErrorItems
@@ -772,7 +866,7 @@
         $projects = @()
         foreach ($p in @($coverage.projects)) {
             $st = $p.status
-            if ($st -ne 'skipped' -and $st -ne 'disabled') {
+            if ($st -ne 'skipped' -and $st -ne 'disabled' -and $st -ne 'missing') {
                 if ($buildSucceeded -eq $true) { $st = 'built' }
                 else {
                     $pattern = "[\\/]$([regex]::Escape($p.name))[\\/]"
@@ -794,7 +888,8 @@
         # #104: disabled + skipped PLC projects ('disabled') are not part of the coverage; at least
         # one enabled PLC project must remain, else nothing was compiled (like a solution without PLC).
         $activeProjects = @($projects | Where-Object { $_.status -ne 'disabled' })
-        $coverageComplete = ($null -eq $coverage.error) -and ($activeProjects.Count -gt 0) -and (@($activeProjects | Where-Object { $_.status -ne 'built' }).Count -eq 0)
+        # re #345 round 5: and the PLC tree was read and compared ($missingNodes; a 'missing' entry is not 'built')
+        $coverageComplete = ($null -eq $coverage.error) -and ($null -ne $missingNodes) -and ($activeProjects.Count -gt 0) -and (@($activeProjects | Where-Object { $_.status -ne 'built' }).Count -eq 0)
 
         # --- coverage decides codeVerified too (#58) ---
         # A clean Error List only proves the code of the PLC projects that were compiled. With a
@@ -806,6 +901,14 @@
             if ($null -ne $coverage.error) {
                 $codeVerified = $null
                 $coverageWhy = "the PLC project list of the active solution configuration could not be read ($($coverage.error))"
+            }
+            elseif ($missingProjects.Count -gt 0) {
+                $codeVerified = $null
+                $coverageWhy = "PLC project(s) $($missingProjects -join ', ') of the TwinCAT project are not in the project list of the active solution configuration (SolutionContexts; an IDE that has just opened the solution can list only part of them, measured 2026-12-17), so it is not known whether they were compiled"
+            }
+            elseif ($null -eq $missingNodes) {
+                $codeVerified = $null
+                $coverageWhy = "the PLC projects of the TwinCAT project could not be read ($(if ($null -ne $diskPlcs -and $null -ne $diskPlcs.error) { $diskPlcs.error } else { $disabledCheckError })), so it is not known whether the project list of the active solution configuration has all of them"
             }
             elseif ($projects.Count -eq 0) {
                 $codeVerified = $false
@@ -846,6 +949,8 @@
             skippedProjects = $skippedProjects
             disabledProjects = $disabledProjects
             disabledMatchBy  = $disabledMatchBy
+            missingProjects  = $missingProjects
+            tsprojPlcs       = $(if ($null -ne $diskPlcs) { [PSCustomObject]@{ tsproj = @($diskPlcs.tsproj); plcs = @($diskPlcs.plcs); error = $diskPlcs.error } } else { $null })
             coverageComplete = $coverageComplete
             solutionConfiguration = $solutionConfiguration
             solutionPlatform = $solPlat.platform
@@ -887,9 +992,11 @@
         if ($null -ne $decidedBy) {
             $data | Add-Member -NotePropertyName 'decidedBy' -NotePropertyValue $decidedBy
         }
-        if ($autoShowChanged.Count -gt 0 -or ($null -ne $autoShowRestore -and -not $autoShowRestore.restored)) {
-            # which "show window on build" options were off for the build, and whether they read back as before
-            $data | Add-Member -NotePropertyName 'buildAutoShow' -NotePropertyValue ([PSCustomObject]@{ suppressed = @($autoShowChanged); restored = [bool]$autoShowRestore.restored; error = $autoShowRestore.error })
+        if ($null -ne $autoShowInfo) {
+            # which "show window on build" options were off for the build, and whether they read back as before. On every build (re #345 round 5: 5 of 5
+            # builds had no such field, so "both off already" and "options not readable" could not be told apart): read = the user's values were read,
+            # before = those values, error = why reading / turning off (else putting back) failed
+            $data | Add-Member -NotePropertyName 'buildAutoShow' -NotePropertyValue $autoShowInfo
         }
         # #219: a build pane that was not read is stated, never an empty list that looks like "no output"
         if ($buildPaneTruncated) {
@@ -912,6 +1019,7 @@
         # item 88: which source the Error List came from, and why COM was not used when UIA read it
         if ($null -ne $els.errorListSource) { $data | Add-Member -NotePropertyName 'errorListSource' -NotePropertyValue $els.errorListSource }
         if ($null -ne $els.errorListFallbackReason) { $data | Add-Member -NotePropertyName 'errorListFallbackReason' -NotePropertyValue $els.errorListFallbackReason }
+        if ($null -ne $els.blankRows) { $data | Add-Member -NotePropertyName 'errorListBlankRows' -NotePropertyValue $els.blankRows }
         if ($els.incomplete) { $data | Add-Member -NotePropertyName 'missingRows' -NotePropertyValue @($els.missingRows) }
         if ($null -ne $els.errorListNote) { $data | Add-Member -NotePropertyName 'errorListNote' -NotePropertyValue $els.errorListNote }
         # re #345: rows that were read are capped per severity; counts / errorsTotal / warningsTotal are the full numbers
@@ -920,8 +1028,8 @@
             if ($els.warningsTruncated) { $data | Add-Member -NotePropertyName 'warningItemsTruncated' -NotePropertyValue $true }
             if ($els.errorsTruncated) { $data | Add-Member -NotePropertyName 'errorItemsTruncated' -NotePropertyValue $true }
         }
-        if (-not $settle.skipped) { $data | Add-Member -NotePropertyName 'errorListSettle' -NotePropertyValue ([PSCustomObject]@{ settled = [bool]$settle.settled; flagsBefore = $settle.flagsBefore; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; error = $(if ($settle.ok) { $null } else { "$($settle.reason): $($settle.error)" }) }) }
-        if ($null -ne $els.comRead -and $null -ne $errorListError) { $data | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
+        if (-not $settle.skipped) { $data | Add-Member -NotePropertyName 'errorListSettle' -NotePropertyValue ([PSCustomObject]@{ settled = [bool]$settle.settled; flapping = $flapping; flagsBefore = $settle.flagsBefore; waitedMs = $settle.waitedMs; startCount = $settle.startCount; endCount = $settle.endCount; polls = $settle.polls; counts = $settle.counts; countBefore = $rowsBefore; busyRetries = $(if ($null -ne $settle.PSObject.Properties['busyRetries']) { $settle.busyRetries } else { 0 }); error = $(if ($settle.ok) { $null } else { "$($settle.reason): $($settle.error)" }) }) }
+        if ($null -ne $els.comRead -and ($null -ne $errorListError -or [bool]$els.warningsIncomplete)) { $data | Add-Member -NotePropertyName 'errorListComRead' -NotePropertyValue $els.comRead }
         # Leftover timed-out Error List scans that were dropped (#75); on a failed read it also
         # explains ERRORLIST_UNAVAILABLE (codeVerified stays $null then).
         $elScanWarning = $els.scanCleanupWarning
@@ -987,15 +1095,17 @@
             $data | Add-Member -NotePropertyName 'loadErrorFiles' -NotePropertyValue @($loadErrorItems | ForEach-Object { ([string]$_.file).Trim() } | Select-Object -Unique)
         }
 
-        # re #345: the first 500 Error rows are all runtime / system log rows and more were left unread: a compile error can be among them, so
-        # a build that looks successful is not proven (a build that already failed stays BUILD_FAILED below)
-        $truncatedRuntimeOnly = ($els.errorsTruncated -and @($errorItems).Count -eq 0 -and $buildSucceeded -ne $false)
+        # re #345: more Error rows than were read (500) and nothing read so far fails the build: a compile or load error can be among the rows left
+        # unread, so a build that looks successful is not proven (a build that already failed stays BUILD_FAILED below; a load error that was read is
+        # PROJECT_LOAD_ERRORS below). Review of PR #362 (B4): this used to need 'no Error row at all' besides the log rows, so ONE row that does not
+        # fail a build (TE1200 Static Analysis) among the 500 let a build with unread rows through as complete.
+        $truncatedRuntimeOnly = ($els.errorsTruncated -and $buildSucceeded -ne $false -and $loadErrorItems.Count -eq 0)
         if ($truncatedRuntimeOnly) {
             $data.codeVerified = $null
             $data | Add-Member -NotePropertyName 'completeBuild' -NotePropertyValue $false
             & $recordUnverified 'ERRORLIST_TRUNCATED' $data
             New-TcResult -Success $false -ErrorCode 'ERRORLIST_TRUNCATED' -Hint (Get-TcErrorHint -Code 'ERRORLIST_TRUNCATED') -Data $data `
-                -ErrorMessage "ERRORLIST_TRUNCATED: the Error List has $($els.errorsTotal) Error rows; the first $($els.rowCap.errorsRead) read are all runtime / system log rows (data.runtimeMessages), the rest were not read and may hold a compile error. The PLC code is not verified (codeVerified = null, completeBuild = false)."
+                -ErrorMessage "ERRORLIST_TRUNCATED: the Error List has $($els.errorsTotal) Error rows; none of the first $($els.rowCap.errorsRead) read fails the build ($(@($els.runtimeMessages).Count) runtime / system log row(s) in data.runtimeMessages, $(@($errorItems).Count) other row(s) in data.errorItems), the rest were not read and may hold a compile or load error. The PLC code is not verified (codeVerified = null, completeBuild = false)."
         }
         elseif ($null -eq $buildSucceeded) {
             $why = if ($null -ne $errorListError) { "LastBuildInfo not readable and Error List not readable ($errorListError)" }
@@ -1067,30 +1177,30 @@
                             $loginListError = $_.Exception.Message
                         }
                     }
-                    # entries in the order of $coverage.projects (= $projects): .plcproj path first, then name
+                    # entries in the order of $coverage.projects (= $projects): the one match Get-TcPlcEntryPairing
                     # (Resolve-TcPlcCoverageNodes). Not one to one -> no PLC is guessed: every entry gets
                     # loggedIn $null with the match error (fail closed, never a name fallback then).
+                    # A 'missing' entry (an enabled tree item without an entry, re #345) was made from its own tree item and was not in this build:
+                    # left out, so it cannot hide that the tree item matches no .plcproj entry (PR #362 final review item 2: such items are missing now)
                     $loginNodes = $null
                     $loginMatchError = $null
                     if ($null -ne $loginPlcList) {
-                        $lm = Resolve-TcPlcCoverageNodes -Entries @($coverage.projects) -PlcList $loginPlcList -SolutionPath ([string]$script:TcSolutionPath)
+                        $lm = Resolve-TcPlcCoverageNodes -Entries @($coverage.projects | Where-Object { $_.status -ne 'missing' }) -PlcList $loginPlcList -SolutionPath ([string]$script:TcSolutionPath)
                         if ($null -eq $lm.Error) { $loginNodes = $lm.Nodes }
                         else { $loginMatchError = Get-TcPlcMatchErrorText -Reasons $lm.Error -Consequence 'the login state is not read' }
                     }
                     $states = [System.Collections.Generic.List[object]]::new()
+                    $k = -1   # index into the entries given to Resolve-TcPlcCoverageNodes (the 'missing' ones left out)
                     for ($i = 0; $i -lt $projects.Count; $i++) {
                         $pj = $projects[$i]
+                        if ($pj.status -eq 'missing') { continue }
+                        $k++
                         if ($pj.status -eq 'skipped' -or $pj.status -eq 'disabled') { continue }
                         $node = $null
-                        if ($null -ne $loginNodes -and $i -lt $loginNodes.Count) { $node = $loginNodes[$i] }
-                        # an entry the match left without a node: by name, but never a node already
-                        # assigned to another entry (the same PLC would be read twice)
-                        if ($null -eq $node -and $null -ne $loginNodes) {
-                            $free = @($loginPlcList | Where-Object { $n = $_; @($loginNodes | Where-Object { [object]::ReferenceEquals($_, $n) }).Count -eq 0 })
-                            $node = Find-TcPlcProject -List $free -Spec ([string]$pj.name)
-                            # Find-TcPlcProject builds an entry from a 'TIPC^..' spec when the list is empty;
-                            # a bare name never matches that, so $null stays $null
-                        }
+                        if ($null -ne $loginNodes -and $k -lt $loginNodes.Count) { $node = $loginNodes[$k] }
+                        # an entry the match left without a node gets no name fallback here (PR #362 review of round 13: the one
+                        # match, Get-TcPlcEntryPairing, already took every safe name pair; another one could read the login state of
+                        # a PLC of another .plcproj path)
                         if ($null -eq $node) {
                             $why = if ($null -ne $loginListError) { "PLC project list not readable ($loginListError)" }
                                    elseif ($null -ne $loginMatchError) { $loginMatchError }

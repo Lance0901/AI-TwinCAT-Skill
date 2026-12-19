@@ -67,14 +67,14 @@
     .PARAMETER IncludeMessages
         Also read message rows (data.messages).
     .PARAMETER TimeoutSec
-        Limit for the whole call. Source COM (default): all of it goes to the COM read (fixed work and rows; 529 rows took 5.1-5.7 s,
-        PR #332 round 3). Source Auto: the COM path gets a quarter of it (8 s at most) for the fixed work (compile, flags, pane,
-        codes; checked between COM calls) plus time for every row it fetches, in all at most 60 % of it (18 s of the
-        default 30: 529 rows need more than a flat 7.5 s, PR #332 report item 2); the UI Automation scan gets what is
+        Limit for the whole call, not a wait. Source COM (default): all of it goes to the COM read, at most 60 s of the default 75 to the
+        error rows (re #345: the IDE refills the list while it is read, so it is read until two readings in a row are whole and the same; 3.3-15.6 s measured). Source Auto: the COM path gets a quarter of it (8 s at most) for the fixed work (compile, flags, pane,
+        codes; checked between COM calls) plus time for every row it fetches, in all at most 60 % of it (45 s of the
+        default 75: 529 rows need more than a flat 7.5 s, PR #332 report item 2); the UI Automation scan gets what is
         left (at least 1 s),
         including the one-time preparation of its helper types (the first call in a process). The UIA scan is hard;
         one COM call that blocks inside the IDE (modal dialog) cannot be interrupted, the same limit as
-        Invoke-TcComRetry (it runs under its modal-dialog watchdog). Default 30.
+        Invoke-TcComRetry (it runs under its modal-dialog watchdog). Default 75.
     .PARAMETER Source
         COM (default): the COM read only. When it cannot be accepted the result is ERRORLIST_UNVERIFIED (read, but not provably the
         whole list: search box text, scope filter, fewer rows than the build summary, 0 rows nothing proves, severities not isolated)
@@ -137,7 +137,17 @@
                          (the step the read was in: 'all-count' / 'errors' / 'warnings' / 'messages' / 'recount'); readMs; budgetMs; timing (the text of
                          the success comRead.timing: refilters / refilterMs = the refilter after a button write, already counted inside counts / countMs;
                          rows / rowMs = the per-row reads; sleeps / sleepMs = the waits between polls); expected { all; errors; warnings; messages }
-                         (the counts it had reached); rowsRead }. Absent when the read did not start (helper missing, no DTE)
+                         (the counts it had reached); rowsRead; and the time fields below }. Absent when the read did not start (helper
+                         missing, no DTE); stage = 'prepare' when the limit was used up before the read
+        data.comRead.blankRows (re #345)  rows that came back without text (the IDE had not filled them): { errors; warnings; messages = still
+                         empty at the end; seen = the most one pass met; waitedMs }. They are in no list. errors > 0: ERRORLIST_UNVERIFIED
+                         (comReason blank-error-rows); warnings / messages > 0: data.warningsIncomplete on the successful result
+        data.comRead time fields (re #345, success and failure): prepareMs (before the read: helper, DTE.Version, build pane); readMs (the
+                         last attempt); callMs (all attempts and the waits between them); attempts; stages = the steps of the last attempt in
+                         order ('open' / 'all-count' / 'errors' / 'warnings' / 'messages' / 'recount' / 'restore'), their ms add up to readMs:
+                         { name; complete ($false = the read ended there); ms; count (last row count seen, also of an unfinished step,
+                         $null = none); rowsRead (repeated passes included); rowPasses; rowMs; countMs (refilterMs is part of it);
+                         refilterMs; flagSetMs; sleepMs }
         data.partial     $true on a FAILED result (never on success) when the COM read stopped before the end and its rows are
                          shown here: data.errors / warnings / messages hold the rows read so far, data.truncated = $true,
                          data.source = 'ErrorList(COM)', data.partialRead = @{ reason; errorsComplete; warningsComplete;
@@ -172,7 +182,7 @@
 
         [Parameter()]
         [ValidateRange(5, 600)]
-        [int]$TimeoutSec = 30,
+        [int]$TimeoutSec = 75,
 
         [Parameter()]
         [ValidateSet('COM', 'Auto', 'UIA')]
@@ -294,6 +304,7 @@
         # re #345: a script flag like TcBuildErrorsNoPaneFallback, not a parameter (no part of the tool contract): fetch at most this many rows per severity
         $viaArgs = @{}
         if ([int]$script:TcBuildErrorsRowCap -gt 0) { $viaArgs['MaxRowsPerSeverity'] = [int]$script:TcBuildErrorsRowCap }
+        if ([int]$script:TcBuildErrorsStableMs -gt 0) { $viaArgs['ErrorsStableMs'] = [int]$script:TcBuildErrorsStableMs }
         $com = Get-TcErrorListViaCom -IncludeWarnings ([bool]$IncludeWarnings) -IncludeMessages ([bool]$IncludeMessages) -MaxMs $comMaxMs -CapMs $comCapMs `
             -ExpectErrors:$ExpectErrors -ZeroErrorsKnown:$ZeroErrorsKnown -BuildPaneText $BuildPaneText -RequireBuildSummary:$RequireBuildSummary @viaArgs
         if ($com.accepted) { return (New-TcResult -Success $true -Data $com.data) }
@@ -384,8 +395,12 @@
     $warnings = [System.Collections.Generic.List[object]]::new()
     $messages = [System.Collections.Generic.List[object]]::new()
     $unclassified = [System.Collections.Generic.List[object]]::new()
+    # re #345: a row without text was not read. The scan leaves such rows out itself (JunkRows, #138 F1) and reads again; one that gets through is left
+    # out here, so it is missing against the button total
+    $blankRows = 0
     foreach ($row in @($scan.Rows)) {
         $item = ConvertTo-TcErrorListItem -Row $row
+        if ([string]::IsNullOrWhiteSpace([string]$item.description)) { $blankRows++; continue }
         switch ($item.severity) {
             'Error'   { $errors.Add($item) }
             'Warning' { $warnings.Add($item) }
@@ -408,6 +423,14 @@
     # ERRORLIST_INCOMPLETE; the partial rows stay in data for diagnosis.
     $shortfall = Get-TcErrorListShortfall -Scan $scan -Errors $errors.Count -Warnings $warnings.Count -Messages $messages.Count `
         -Unclassified $unclassified.Count -IncludeWarnings ([bool]$IncludeWarnings) -IncludeMessages ([bool]$IncludeMessages)
+    # Without a button total nothing shows that rows were left out: then every row left out counts as missing, also when a later pass may have read it
+    if ($null -ne $scan.PSObject.Properties['JunkRows']) { $blankRows += [int]$scan.JunkRows }
+    if ($blankRows -gt 0) {
+        foreach ($pair in @(@('errors', $true, $errors.Count), @('warnings', [bool]$IncludeWarnings, $warnings.Count), @('messages', [bool]$IncludeMessages, $messages.Count))) {
+            if (-not $pair[1] -or ($null -ne $scan.Counts -and $null -ne $scan.Counts.($pair[0]))) { continue }
+            $shortfall.Add([PSCustomObject]@{ severity = $pair[0]; expected = $null; read = $pair[2]; blank = $blankRows })
+        }
+    }
     $scopeData = $null
     if ($null -ne $scan.PSObject.Properties['Scope'] -and $null -ne $scan.Scope) {
         $scopeData = [PSCustomObject]@{
@@ -455,7 +478,7 @@
         # $true when the Errors button total was not readable: the error rows cannot be checked
         $data | Add-Member -NotePropertyName 'errorsTotalUnknown' -NotePropertyValue ($null -eq $scan.Counts -or $null -eq $scan.Counts.errors)
         $data | Add-Member -NotePropertyName 'notes' -NotePropertyValue @($scan.Notes) -Force
-        $parts = @($shortfall | ForEach-Object { "$($_.severity): $($_.read) of $($_.expected) row(s) read" })
+        $parts = @($shortfall | ForEach-Object { "$($_.severity): $($_.read) of $(if ($null -eq $_.expected) { 'an unknown number of' } else { $_.expected }) row(s) read$(if ($null -ne $_.PSObject.Properties['blank']) { " ($($_.blank) row(s) came back without text)" })" })
         if ($scopeFiltered) {
             $parts += "scope filter is '$($scopeData.after)' (was '$($scopeData.before)'), not Entire Solution, and could not be switched"
         }

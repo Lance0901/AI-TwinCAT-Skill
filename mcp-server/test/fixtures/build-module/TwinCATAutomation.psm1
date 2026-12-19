@@ -50,7 +50,7 @@
 # PlcLogin: the real Enter-TcPlcOnline; only its BUILD_REQUIRED refusal (before any COM call) is
 # reachable here, a login that gets past it fails on the mock SysManager.
 # WritePouCode (#65): the real Write-TcPouCode on one mock item, 'TIPC^plc^plc Project^POUs^MAIN'
-# (ItemType 602, declaration + implementation); LookupTreeItem of any other path throws. A
+# (ItemType 602, declaration + implementation); LookupTreeItem also knows the PLC project node, any other path throws. A
 # successful write records BUILD_REQUIRED kind code-changed through the real Set-TcBuildRequired.
 #
 # Windows PowerShell 5.1, ASCII only.
@@ -80,6 +80,7 @@ if ([string]::IsNullOrWhiteSpace($script:FixtureScenario)) { $script:FixtureScen
 $script:FixtureRows = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\build-error-list.json') | ConvertFrom-Json
 $script:FixtureScenarios = @{
     'clean'                 = @{ Lbi = 0; Sets = @() }
+    'unloaded-object'       = @{ Lbi = 0; Sets = @(); UnloadedObject = $true }
     'library-only'          = @{ Lbi = 0; Sets = @('library') }
     'c0046'                 = @{ Lbi = 1; Sets = @('library', 'code') }
     'no-lbi'                = @{ Lbi = 'unreadable'; Sets = @('library', 'code') }
@@ -126,12 +127,23 @@ $script:FixtureMain = [PSCustomObject]@{
     PathName = $script:FixtureMainPath; Name = 'MAIN'; ItemType = 602; ItemSubType = 0; ItemSubTypeName = 'TREEITEMTYPE_PLCPOUPROG'
     Language = 1; DeclarationText = "PROGRAM MAIN`nVAR`n    n : INT;`nEND_VAR"; ImplementationText = ''
 }
+# CheckAllObjects (#279): the real Test-TcPlcProject on a project node whose CheckAllObjects() returns True
+# and whose tree has one object (MAIN); scenario 'unloaded-object': a second one XAE could not load (ItemType 0)
+$script:FixturePlcProject = [PSCustomObject]@{ PathName = 'TIPC^plc^plc Project'; Name = 'plc Project'; ItemType = 600 }
+$script:FixturePlcProject | Add-Member -MemberType ScriptProperty -Name ChildCount -Value { if ((Get-FixtureScenario).UnloadedObject) { 2 } else { 1 } }
+$script:FixturePlcProject | Add-Member -MemberType ScriptMethod -Name Child -Value {
+    param($i)
+    if ($i -eq 2) { return [PSCustomObject]@{ PathName = 'TIPC^plc^plc Project^FB_Broken'; Name = 'FB_Broken'; ItemType = 0; ChildCount = 0 } }
+    [PSCustomObject]@{ PathName = 'TIPC^plc^plc Project^MAIN'; Name = 'MAIN'; ItemType = 602; ChildCount = 0 }
+}
+$script:FixturePlcProject | Add-Member -MemberType ScriptMethod -Name CheckAllObjects -Value { $true }
 function Get-TcSysManager {
     $sm = [PSCustomObject]@{ Mock = $true }
     $sm | Add-Member -MemberType ScriptMethod -Name GetTargetNetId -Value { '127.0.0.1.1.1' }
     $sm | Add-Member -MemberType ScriptMethod -Name LookupTreeItem -Value {
         param($path)
         if ($path -eq $script:FixtureMainPath) { return $script:FixtureMain }
+        if ($path -eq 'TIPC^plc^plc Project') { return $script:FixturePlcProject }
         throw "Item not found: $path (fixture)"
     }
     $sm
@@ -164,6 +176,9 @@ function Get-TcPlcProjectList {
     }
     $list
 }
+# The .sln of this fixture (C:\Demo\Demo.sln) is not on disk: no .tsproj to cross-check
+# (Build-TcProject reads the .sln strictly, PR #362; the disk cross-check has its own unit tests).
+function Get-TcSlnTsProjFilesStrict { param([AllowNull()][string]$SolutionFile) [PSCustomObject]@{ Files = @(); Error = $null } }
 function Get-TcBuildCoverage {
     $sc = Get-FixtureScenario
     if ($sc.CoverageError) { return @{ configuration = $null; error = $sc.CoverageError; projects = @() } }
@@ -196,7 +211,7 @@ function Get-TcBuildCoverage {
 
 function Get-TcBuildErrors {
     [CmdletBinding()]
-    param([switch]$IncludeWarnings, [switch]$IncludeMessages, [int]$TimeoutSec = 30, [switch]$ExpectErrors, [string]$BuildPaneText, [switch]$RequireBuildSummary, [ValidateSet("Auto", "UIA")][string]$Source)
+    param([switch]$IncludeWarnings, [switch]$IncludeMessages, [int]$TimeoutSec = 30, [switch]$ExpectErrors, [switch]$ZeroErrorsKnown, [string]$BuildPaneText, [switch]$RequireBuildSummary, [ValidateSet("Auto", "UIA")][string]$Source)
     $sc = Get-FixtureScenario
     if ($sc.ErrorListFails) {
         return New-TcResult -Success $false -ErrorMessage 'Error List window not found (fixture)' -ErrorCode 'ERRORLIST_UNAVAILABLE'

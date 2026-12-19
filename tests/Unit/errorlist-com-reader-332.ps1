@@ -45,6 +45,8 @@ namespace TcAutomation
         public int Lag;                 // Count() answers with the previous list this many times after a flag change
         public bool NeverZero;          // flags have no effect on the list
         public int BusyOnCount;         // the Count() call with this number (per Read call 1) throws RPC_E_CALL_REJECTED once
+        public bool BusyEveryRun;       // BusyOnCount applies to every Read call, not only to the first
+        public int BusyDelayMs;         // the busy Count() takes this long before it throws
         public bool FailSetsAfterBusy;  // after that busy error every SetFlag throws RPC_E_CALL_REJECTED (the restore fails)
         public int Runs;
         public int SetCalls;
@@ -63,6 +65,7 @@ namespace TcAutomation
         readonly int run;
         List<ErrorListComRow> shown;
         int lagLeft;
+        int lastRun;
         public FakeSource(FakeState s, int run) { st = s; this.run = run; }
         List<ErrorListComRow> Current()
         {
@@ -92,10 +95,11 @@ namespace TcAutomation
         }
         public int Count()
         {
-            if (run == 1)
+            if (run == 1 || st.BusyEveryRun)
             {
+                if (run != lastRun) { lastRun = run; st.CountCallsRun1 = 0; }
                 st.CountCallsRun1++;
-                if (st.BusyOnCount > 0 && st.CountCallsRun1 == st.BusyOnCount) { st.BusyThrown = true; throw Busy(); }
+                if (st.BusyOnCount > 0 && st.CountCallsRun1 == st.BusyOnCount) { st.BusyThrown = true; if (st.BusyDelayMs > 0) System.Threading.Thread.Sleep(st.BusyDelayMs); throw Busy(); }
             }
             if (lagLeft > 0) { lagLeft--; return shown.Count; }
             shown = Current();
@@ -184,12 +188,12 @@ try {
     Reset-Fake
     $st.Exists = $false
     $st.Lag = 100000
-    $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 300, $null)
+    $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
     Check 'K3d created window gets the same defences: flags never reach the list -> flags-not-effective, flags back, hidden again' (-not $r.Ok -and $r.Reason -eq 'flags-not-effective' -and $r.Created -and $r.HiddenRestored -and $r.FlagsRestored -and $st.HideCalls -eq 1) (J @{ reason = $r.Reason; created = $r.Created; hidden = $r.HiddenRestored })
 
     Reset-Fake
     $st.Lag = 100000
-    $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 300, $null)
+    $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)   # not 300: 150 of them are kept for the restore, too little on a busy PC
     Check 'K4 the list never follows the flags (#336: no all-off step any more, the second severity shows the first one rows again): flags-not-effective, buttons back' (-not $r.Ok -and $r.Reason -eq 'flags-not-effective' -and $r.FlagsRestored -and $st.Flags[0] -and $st.Flags[2]) (J @{ reason = $r.Reason; flags = $st.Flags })
 
     Reset-Fake
@@ -202,14 +206,14 @@ try {
     Check 'N1 flags are written only when they differ: a normal read of (T,F,T) needs 8 writes (the first version wrote about 27, the all-off steps 10)' ($r.Ok -and $st.SetCalls -eq 8) "sets=$($st.SetCalls)"
     Check 'N1 the restore is read back: FlagsAfter equals FlagsBefore, FlagsMatchBefore, no note' ($r.FlagsRestored -and $r.FlagsMatchBefore -and $r.FlagsAfter[0] -and -not $r.FlagsAfter[1] -and $r.FlagsAfter[2] -and [string]::IsNullOrEmpty($r.RestoreNote)) (J @{ after = $r.FlagsAfter; note = $r.RestoreNote })
     Check 'N1 counts: errors 2 / warnings 1 / messages 1, all complete, not partial' ($r.ErrorCount -eq 2 -and $r.WarningCount -eq 1 -and $r.MessageCount -eq 1 -and $r.ErrorsComplete -and $r.WarningsComplete -and $r.MessagesComplete -and -not $r.Partial) (J @{ e = $r.ErrorCount; w = $r.WarningCount; m = $r.MessageCount })
-    Check 'N2 the timing text names every kind of call (flagSets / counts / rows / sleeps)' ($r.Timing -match 'flagSets=8 ' -and $r.Timing -match 'counts=\d+' -and $r.Timing -match 'rows=4 ' -and $r.Timing -match 'sleeps=\d+') $r.Timing
+    Check 'N2 the timing text names every kind of call (flagSets / counts / rows / sleeps)' ($r.Timing -match 'flagSets=8 ' -and $r.Timing -match 'counts=\d+' -and $r.Timing -match 'rows=8 ' -and $r.Timing -match 'sleeps=\d+') $r.Timing
     # PR #332 round 3 item 4 (measured 2026-11-28: the time is the refilter after each flag write, paid by the first Count): no Count
     # before the rows, and with all three buttons on the all-on count is read first and the final all-on step is left out
-    Check 'N7 (T,F,T): 11 Count calls and 4 refilters (all-on + 3 isolated reads, #336: no all-off baseline, was 14 / 7)' ($r.Timing -match 'counts=11 ' -and $r.Timing -match 'refilters=4 ') $r.Timing
+    Check 'N7 (T,F,T): 20 Count calls (two readings of each list, a Count before and after each, #345) and 4 refilters (all-on + 3 isolated reads, #336: no all-off baseline)' ($r.Timing -match 'counts=20 ' -and $r.Timing -match 'refilters=4 ') $r.Timing
     Reset-Fake -Flags @($true, $true, $true)
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
     Check 'N7 user has all three on: same rows and all-on count 4 (read before any flag change), buttons back to T,T,T' ($r.Ok -and (Descs $r.Errors) -eq 'e1,e2' -and (Descs $r.Warnings) -eq 'w1' -and (Descs $r.Messages) -eq 'm1' -and $r.AllCount -eq 4 -and $st.Flags[0] -and $st.Flags[1] -and $st.Flags[2] -and $r.FlagsRestored) (J @{ all = $r.AllCount; flags = $st.Flags; t = $r.Timing })
-    Check 'N7 all on: 3 refilters (the 3 isolated reads only, #336), the first Count is not a refilter' ($r.Timing -match 'refilters=3 ' -and $r.Timing -match 'counts=11 ') $r.Timing
+    Check 'N7 all on: 3 refilters (the 3 isolated reads only, #336), the first Count is not a refilter' ($r.Timing -match 'refilters=3 ' -and $r.Timing -match 'counts=20 ') $r.Timing
     Reset-Fake -Flags @($true, $true, $true) -Lag 1
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
     Check 'N7 all on with a Count that lags one read behind each flag change: still no swapped rows, all-on count 4' ($r.Ok -and (Descs $r.Errors) -eq 'e1,e2' -and (Descs $r.Warnings) -eq 'w1' -and (Descs $r.Messages) -eq 'm1' -and $r.AllCount -eq 4) ("e=$(Descs $r.Errors) w=$(Descs $r.Warnings) m=$(Descs $r.Messages) all=$($r.AllCount) $($r.Reason)")
@@ -232,13 +236,13 @@ try {
     $o = New-Object TcAutomation.ErrorListComOptions
     $o.SettleMs = 1; $o.MaxMs = 5000; $o.FetchWarnings = $false; $o.FetchMessages = $false; $o.ReadLevel = $false
     $r = [TcAutomation.ErrorListComReader]::Read($null, $o, $null)
-    Check 'N4 warnings / messages only counted: no rows fetched for them, the counts are there and the sum still equals the all-flags count' ($r.Ok -and $r.Warnings.Count -eq 0 -and $r.Messages.Count -eq 0 -and $r.WarningCount -eq 1 -and $r.MessageCount -eq 1 -and $r.AllCount -eq 4 -and $st.RowCalls -eq 2) (J @{ rowCalls = $st.RowCalls; all = $r.AllCount })
+    Check 'N4 warnings / messages only counted: no rows fetched for them, the counts are there and the sum still equals the all-flags count' ($r.Ok -and $r.Warnings.Count -eq 0 -and $r.Messages.Count -eq 0 -and $r.WarningCount -eq 1 -and $r.MessageCount -eq 1 -and $r.AllCount -eq 4 -and $st.RowCalls -eq 4) (J @{ rowCalls = $st.RowCalls; all = $r.AllCount })
     Check 'N4 ReadLevel = false: ErrorLevel is never read' ($st.LevelReads -eq 0) "levelReads=$($st.LevelReads)"
     Reset-Fake
     $r = [TcAutomation.ErrorListComReader]::Read($null, 1, 5000, $null)
-    Check 'N4 ReadLevel (default true): one level read per fetched row' ($st.LevelReads -eq 4 -and $st.RowCalls -eq 4) "levelReads=$($st.LevelReads)"
+    Check 'N4 ReadLevel (default true): one level read per fetched row (4 rows, read twice)' ($st.LevelReads -eq 8 -and $st.RowCalls -eq 8) "levelReads=$($st.LevelReads)"
 
-    # slow rows: 60 errors at 4 ms each = 240 ms of row time against a fixed budget of 80 ms
+    # slow rows: 60 errors at 4 ms each = 240 ms of row time against a fixed budget of 160 ms, half of it kept for the restore
     function Reset-Slow {
         Reset-Fake
         $st.Errs.Clear()
@@ -247,7 +251,7 @@ try {
     }
     Reset-Slow
     $o = New-Object TcAutomation.ErrorListComOptions
-    $o.SettleMs = 1; $o.MaxMs = 80
+    $o.SettleMs = 1; $o.MaxMs = 160   # twice the old value: 80 left 40 ms for everything, one slow timer tick used them up before the first row
     $r = [TcAutomation.ErrorListComReader]::Read($null, $o, $null)
     Check 'N5 the budget runs out in the middle of the rows: not ok, reason timeout, the rows read so far are KEPT (partial), errors not complete, buttons back' (-not $r.Ok -and $r.Reason -eq 'timeout' -and $r.Partial -and $r.Errors.Count -gt 0 -and $r.Errors.Count -lt 60 -and -not $r.ErrorsComplete -and $r.FlagsRestored) (J @{ ok = $r.Ok; reason = $r.Reason; partial = $r.Partial; rows = $r.Errors.Count })
     Check 'N5 the count that was reached is reported (60 errors expected), the others were not reached (-1)' ($r.ErrorCount -eq -1 -or $r.ErrorCount -eq 60) "errorCount=$($r.ErrorCount)"
@@ -273,11 +277,16 @@ try {
     Check 'T3 ReserveMs = 0 keeps the old limit (the work may use all of MaxMs)' (-not $r.Ok -and $r.Reason -eq 'timeout' -and $r.Ms -ge 95) "ms=$($r.Ms)"
 
     # --- L: Read-TcErrorListCom with the real Invoke-TcComRetry ---
-    & $mod { $script:TcDte = [PSCustomObject]@{ Version = '17.0' }; $script:TcIdeProcessId = $null; $script:TcComRetryDelayMs = 0; $script:TcErrorListComSettleMs = 1; $script:TcComCallDeadline = $null }
+    & $mod { $script:TcDte = [PSCustomObject]@{ Version = '17.0' }; $script:TcIdeProcessId = $null; $script:TcComRetryDelayMs = 0; $script:TcErrorListComSettleMs = 1; $script:TcComCallDeadline = $null
+        # re #345 round 5: the watch of the Error rows (15 s) does not fit these 5 s budgets; it has its own tests (errorlist-flip-r5.ps1)
+        $script:TcErrorListErrorsObserveMs = 0 }
     Reset-Fake
     $st.BusyOnCount = 3
+    $st.BusyDelayMs = 300
     $c = & $mod { Read-TcErrorListCom -MaxMs 5000 }
+    Check 'L1 callMs has the time of the first attempt too (300 ms before it was rejected), ms only the last one' ($c.callMs - $c.ms -ge 290) (J @{ call = $c.callMs; ms = $c.ms })
     Check 'L1 busy once, buttons restored: retried, the second attempt got the FIRST attempt flags (T,F,T), read ok' ($c.ok -and $st.Runs -eq 2 -and $st.Orig[0] -eq 'null' -and $st.Orig[1] -eq 'True,False,True' -and $c.flagsRestored -and $c.errors.Count -eq 2) (J @{ runs = $st.Runs; orig = $st.Orig; ok = $c.ok; reason = $c.reason })
+    Check 'L1 re #345: attempts = 2, callMs covers both attempts, stages are those of the attempt that counted' ($c.attempts -eq 2 -and $c.callMs -ge $c.ms -and @($c.stages).Count -ge 5 -and $c.stages[0].name -eq 'open' -and @($c.stages | Where-Object { $_.name -eq 'errors' })[0].count -eq 2) (J @{ a = $c.attempts; call = $c.callMs; st = $c.stages })
     Check 'L1 the user flags are back after the retry' ($st.Flags[0] -and -not $st.Flags[1] -and $st.Flags[2]) (J $st.Flags)
 
     Reset-Fake
@@ -288,12 +297,22 @@ try {
     $v = & $mod { param($x) Get-TcErrorListComVerdict -Com $x } $c
     Check 'L2 the verdict names it and carries flagsRestored $false up to the caller' (-not $v.accept -and $v.flagsRestored -eq $false -and $v.reason -match 'could not be set back') (J $v)
 
+    # re #345: busy on both attempts ends in an exception of Invoke-TcComRetry: the timing of the last attempt is not thrown away
+    Reset-Fake
+    $st.BusyOnCount = 3
+    $st.BusyEveryRun = $true
+    $c = & $mod { Read-TcErrorListCom -MaxMs 5000 }
+    Check 'L8 busy on every attempt: com-error, attempts 2, the stage and the timing of the last attempt are kept' (-not $c.ok -and $c.reason -eq 'com-error' -and $c.attempts -eq 2 -and $c.stage -eq 'errors' -and $c.timing -match 'counts=' -and $c.ms -gt 0 -and @($c.stages | Where-Object { $_.name -eq 'errors' -and -not $_.complete }).Count -eq 1) (J @{ a = $c.attempts; stage = $c.stage; t = $c.timing; st = $c.stages; e = $c.error })
+
+    # MaxMs 160, not 80 (CI run 50207768176 on d064552: budget 80, 0 rows, ok false; the reader is the same as on the two heads before, whose CI
+    # passed, and 10 of 10 local runs passed): 80 left too little for the fixed work before the first row, one slow timer tick on the runner used it
+    # up - the same as the direct C# read above (MaxMs 160). 60 rows of at least 4 ms each are still more than 160 ms, so the first read stays partial.
     Reset-Slow
-    $c = & $mod { Read-TcErrorListCom -MaxMs 80 }
-    Check 'L6 Read-TcErrorListCom: a read that runs out of time returns the rows read (partial = $true, 1..59 rows), reason timeout, buttons restored' (-not $c.ok -and $c.partial -and $c.reason -eq 'timeout' -and $c.errors.Count -gt 0 -and $c.errors.Count -lt 60 -and $c.flagsRestored -and -not $c.errorsComplete) (J @{ ok = $c.ok; partial = $c.partial; rows = $c.errors.Count; reason = $c.reason })
+    $c = & $mod { Read-TcErrorListCom -MaxMs 160 }
+    Check 'L6 Read-TcErrorListCom: a read that runs out of time returns the rows read (partial = $true, 1..59 rows), reason timeout, buttons restored' (-not $c.ok -and $c.partial -and $c.reason -eq 'timeout' -and $c.errors.Count -gt 0 -and $c.errors.Count -lt 60 -and $c.flagsRestored -and -not $c.errorsComplete) (J @{ ok = $c.ok; partial = $c.partial; rows = $c.errors.Count; reason = $c.reason; stage = $c.stage; budget = $c.budgetMs })
     Reset-Slow
-    $c = & $mod { Read-TcErrorListCom -MaxMs 80 -CapMs 3000 }
-    Check 'L6 the same read with -CapMs: all 60 rows, ok, budgetMs above the fixed 80, timing reported' ($c.ok -and $c.errors.Count -eq 60 -and $c.budgetMs -gt 80 -and $c.timing -match 'flagSets=') (J @{ ok = $c.ok; rows = $c.errors.Count; budget = $c.budgetMs })
+    $c = & $mod { Read-TcErrorListCom -MaxMs 160 -CapMs 3000 }
+    Check 'L6 the same read with -CapMs: all 60 rows, ok, budgetMs above the fixed 160, timing reported' ($c.ok -and $c.errors.Count -eq 60 -and $c.budgetMs -gt 160 -and $c.timing -match 'flagSets=') (J @{ ok = $c.ok; rows = $c.errors.Count; budget = $c.budgetMs; reason = $c.reason; stage = $c.stage; timing = $c.timing })
     Reset-Fake
     $c = & $mod { Read-TcErrorListCom -MaxMs 5000 -FetchWarnings $false -FetchMessages $false -ReadLevel $false }
     Check 'L7 -FetchWarnings / -FetchMessages $false: counted (1 / 1), not fetched (0 rows), errors fetched (2)' ($c.ok -and $c.warningCount -eq 1 -and $c.messageCount -eq 1 -and $c.warnings.Count -eq 0 -and $c.messages.Count -eq 0 -and $c.errors.Count -eq 2) (J @{ w = $c.warningCount; m = $c.messageCount })

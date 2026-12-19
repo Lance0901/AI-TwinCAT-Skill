@@ -128,30 +128,30 @@ describe('validateParams', () => {
 });
 
 describe('computeTimeoutMs', () => {
-  // #354: what EnableConfig does outside TimeoutSec / ActivateTimeoutSec (platform switch + rebuild, checks, diagnostics): 1100 s
-  test('#354 EnableConfig: the larger of TimeoutSec / ActivateTimeoutSec + 1100 s', () => {
-    const t = { name: 'EnableConfig', timeoutMs: 1400000 };
-    assert.equal(computeTimeoutMs(t, {}), 1400000);
-    assert.equal(computeTimeoutMs(t, { TimeoutSec: 120 }), 1400000);
-    assert.equal(computeTimeoutMs(t, { TimeoutSec: 900 }), 2000000);
-    assert.equal(computeTimeoutMs(t, { ActivateTimeoutSec: 3600 }), 4700000, 'without Force Activate is bounded by ActivateTimeoutSec only');
-    assert.equal(computeTimeoutMs(t, { Force: true, TimeoutSec: 900, ActivateTimeoutSec: 600 }), 2000000);
+  // #354: what EnableConfig does outside TimeoutSec / ActivateTimeoutSec (platform switch + rebuild, checks, diagnostics): 1115 s
+  test('#354 EnableConfig: the larger of TimeoutSec / ActivateTimeoutSec + 1115 s', () => {
+    const t = { name: 'EnableConfig', timeoutMs: 1415000 };
+    assert.equal(computeTimeoutMs(t, {}), 1415000);
+    assert.equal(computeTimeoutMs(t, { TimeoutSec: 120 }), 1415000);
+    assert.equal(computeTimeoutMs(t, { TimeoutSec: 900 }), 2015000);
+    assert.equal(computeTimeoutMs(t, { ActivateTimeoutSec: 3600 }), 4715000, 'without Force Activate is bounded by ActivateTimeoutSec only');
+    assert.equal(computeTimeoutMs(t, { Force: true, TimeoutSec: 900, ActivateTimeoutSec: 600 }), 2015000);
     assert.equal(computeTimeoutMs({ name: 'Other', timeoutMs: 120000 }, { ActivateTimeoutSec: 3600 }), 120000);
   });
   // #354: the test cases of RunTestCycle come on top of the fixed steps: wait + 10 s per read / write
   test('#354 RunTestCycle: timeoutMs + wait and reads / writes of every test case', () => {
-    const t = { name: 'RunTestCycle', timeoutMs: 2820000 };
+    const t = { name: 'RunTestCycle', timeoutMs: 2850000 };
     const a = [{ Path: 'MAIN.n', Expected: 1 }];
-    assert.equal(computeTimeoutMs(t, { TestCases: [] }), 2820000);
-    assert.equal(computeTimeoutMs(t, { TestCases: [{ waitUntil: [{ Path: 'x' }], waitTimeoutMs: 600000, assertions: a }] }), 2820000 + 600000 + 20000);
-    assert.equal(computeTimeoutMs(t, { TestCases: [{ waitUntil: { Path: 'x' }, assertions: a }] }), 2820000 + 5000 + 20000, 'default waitTimeoutMs 5000, one condition');
-    assert.equal(computeTimeoutMs(t, { TestCases: [{ waitMs: 1000, setup: a, teardown: a, assertions: a }, { WaitMs: 2000, Assertions: a }] }), 2820000 + 1000 + 30000 + 2000 + 10000);
-    assert.equal(computeTimeoutMs(t, { TestCases: [null, { waitMs: 'x' }, { waitMs: -5 }] }), 2820000);
+    assert.equal(computeTimeoutMs(t, { TestCases: [] }), 2850000);
+    assert.equal(computeTimeoutMs(t, { TestCases: [{ waitUntil: [{ Path: 'x' }], waitTimeoutMs: 600000, assertions: a }] }), 2850000 + 600000 + 20000);
+    assert.equal(computeTimeoutMs(t, { TestCases: [{ waitUntil: { Path: 'x' }, assertions: a }] }), 2850000 + 5000 + 20000, 'default waitTimeoutMs 5000, one condition');
+    assert.equal(computeTimeoutMs(t, { TestCases: [{ waitMs: 1000, setup: a, teardown: a, assertions: a }, { WaitMs: 2000, Assertions: a }] }), 2850000 + 1000 + 30000 + 2000 + 10000);
+    assert.equal(computeTimeoutMs(t, { TestCases: [null, { waitMs: 'x' }, { waitMs: -5 }] }), 2850000);
     assert.equal(computeTimeoutMs(t, { TestCases: Array(20).fill({ waitUntil: a, waitTimeoutMs: 600000 }) }), MAX_CALL_TIMEOUT_MS);
   });
-  test('BuildProject gets a 135 s grace after TimeoutSec (Error List read after the build #107 / #138, pre-build modal gate #352)', () => {
-    assert.equal(computeTimeoutMs({ name: 'BuildProject', timeoutMs: 735000 }, { TimeoutSec: 900 }), 1035000);
-    assert.equal(computeTimeoutMs({ name: 'BuildProject', timeoutMs: 735000 }, {}), 735000);
+  test('BuildProject gets a 310 s grace after TimeoutSec (Error List read after the build #107 / #138, pre-build modal gate #352)', () => {
+    assert.equal(computeTimeoutMs({ name: 'BuildProject', timeoutMs: 910000 }, { TimeoutSec: 900 }), 1210000);
+    assert.equal(computeTimeoutMs({ name: 'BuildProject', timeoutMs: 910000 }, {}), 910000);
     assert.equal(computeTimeoutMs({ name: 'CleanProject', timeoutMs: 120000 }, { TimeoutSec: 300 }), 360000);
     assert.equal(computeTimeoutMs({ name: 'ConnectIde', timeoutMs: 120000 }, { TimeoutSec: 300 }), 330000);
   });
@@ -359,7 +359,10 @@ describe('cmdlet name rewriting in hints', () => {
         + pick(build, /\[int\]\$TimeoutSec = (\d+)/)
         + pick(el, /\$script:TcErrorListSettleMaxMs = (\d+)/) / 1000
         + pick(el, /\$script:TcBuildErrorListReadTimeoutSec = (\d+)/);
-      assert.equal(buildSec, 880);
+      assert.equal(buildSec, 895);
+      // BuildProject itself: the same sum + 15 s for the readbacks (#345)
+      assert.equal(catalogReal.get('BuildProject').timeoutMs, (buildSec + 15) * 1000);
+      assert.equal(computeTimeoutMs({ name: 'BuildProject', timeoutMs: 1000 }, { TimeoutSec: 600 }), (buildSec + 15) * 1000);
       // EnableConfig: rebuild after the platform switch + the scan before Activate without Force + 90 s margin
       assert.equal(e.timeoutMs, (def + buildSec + scan + 90) * 1000);
       // RunTestCycle: Build + EnableConfig + login + port 851 + PLC Run (set, wait) + PLC Stop + 120 s margin

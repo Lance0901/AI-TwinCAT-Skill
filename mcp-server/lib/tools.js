@@ -4,25 +4,26 @@ import { MAX_CALL_TIMEOUT_MS, MIN_CALL_TIMEOUT_MS } from './config.js';
 export const DEFAULT_TIMEOUT_MS = 120000;
 const GRACE_MS = 30000;
 // Tools that do work AFTER their TimeoutSec budget ran out: BuildProject's TimeoutSec bounds the
-// build wait only, then the Error List is read with its own 30 s upper bound
-// ($script:TcBuildErrorListTimeoutSec, #107) plus the build output / coverage readbacks. A 30 s
+// build wait only, then the Error List is waited for (30 s at most, $script:TcErrorListSettleMaxMs) and read with its own 75 s
+// upper bound ($script:TcBuildErrorListReadTimeoutSec, #107 / #345) plus the build output / coverage readbacks. A 30 s
 // grace would let the bridge be killed while a build that used its whole TimeoutSec is still
-// reading the Error List (#138), so it gets 90 s. Bounding the Error List by the build's remaining
+// reading the Error List (#138). Bounding the Error List by the build's remaining
 // time instead was not chosen: a long build would get a short Error List budget again and come
 // back CODE_NOT_VERIFIED, the bug #107 fixed.
 // #352: the pre-build modal gate runs BEFORE the build wait: first scan 5 s (+ up to 60 s prepare on a cold
 // bridge) and, when it timed out, a retry of ModalScanTimeoutSec (default and maximum 60 s, + 5 s prepare) =
-// 130 s, 45 s more than the fixed 15 s retry of #230; the grace grows by those 45 s.
+// 130 s. The Build() call itself has 60 s. Together 130 + 60 + 30 + 75 + 15 s readbacks = 310 s (#345; 135 s before did
+// not cover the sum).
 // CleanProject reads the Error List (30 s) after a failed clean as well: 30 s more than the default.
 // #229: GetPackageInfo runs up to 6 tcpkg calls of TimeoutSec each (list -i + list -a per id, at
 // most 5 ids, TimeoutSec <= 120: 6 x 120 = 720 s = 120 s + 600 s, + 30 s margin); InstallPackage runs 3 tcpkg list
 // calls of 120 s around the install of TimeoutSec (<= 6600 s, so the total stays under the 7200 s cap).
 // #354: EnableConfig works outside its TimeoutSec (with Force) / ActivateTimeoutSec (without Force: Activate only) too.
-// 1100 s = 880 s rebuild after an automatic platform switch (Build-TcProject: modal gate 130 + Build call 60 +
-// build wait 600 + Error List settle 30 + read 60) + 130 s modal gate before Activate without Force (no deadline
+// 1115 s = 895 s rebuild after an automatic platform switch (Build-TcProject: modal gate 130 + Build call 60 +
+// build wait 600 + Error List settle 30 + read 75) + 130 s modal gate before Activate without Force (no deadline
 // there) + 90 s margin (checks, platform switch, readbacks, diagnostics). The limits are read from the module
 // source and compared in test/tools.test.js.
-export const TOOL_GRACE_MS = Object.freeze({ BuildProject: 135000, EnableConfig: 1100000, CleanProject: 60000, GetPackageInfo: 630000, InstallPackage: 400000 });
+export const TOOL_GRACE_MS = Object.freeze({ BuildProject: 310000, EnableConfig: 1115000, CleanProject: 60000, GetPackageInfo: 630000, InstallPackage: 400000 });
 // #354: RunTestCycle has no time limit for its test cases. tools.json covers the fixed steps; every test case adds its
 // wait (waitTimeoutMs with waitUntil, default 5000 as in Invoke-TcTest; else waitMs) + 10 s for each read / write it
 // names (allowance for a slow ADS answer, not measured).
@@ -200,7 +201,7 @@ function testCasesMs(testCases) {
 /**
  * Node-side timeout for one call. When the caller passes the cmdlet's own
  * TimeoutSec / TimeoutMs / DurationMs, that budget plus a 30 s grace (TOOL_GRACE_MS for the
- * tools listed there: BuildProject 135 s, EnableConfig 1100 s, CleanProject 60 s) wins when larger,
+ * tools listed there: BuildProject 310 s, EnableConfig 1115 s, CleanProject 60 s) wins when larger,
  * so the bridge is only killed when the cmdlet itself is stuck. EnableConfig: the larger of TimeoutSec and
  * ActivateTimeoutSec counts. RunTestCycle: tools.json + the time its test cases may take.
  * The result is clamped to [MIN_CALL_TIMEOUT_MS, MAX_CALL_TIMEOUT_MS] (1 s .. 2 h): a value

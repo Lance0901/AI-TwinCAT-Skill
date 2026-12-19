@@ -1,7 +1,7 @@
 function Test-TcPlcProject {
     <#
     .SYNOPSIS
-        Checks the syntax of EVERY object of the PLC project (ITcPlcIECProject2.CheckAllObjects), also the ones no build compiles; returns the Error List rows like BuildProject. Rows XAE wrote while loading a project file (no compiler code, File = a bare object file) make it PROJECT_LOAD_ERRORS (passed false) even when CheckAllObjects returns True (#275). Generates no code, never changes BUILD_REQUIRED.
+        Checks the syntax of EVERY object of the PLC project (ITcPlcIECProject2.CheckAllObjects), also the ones no build compiles; returns the Error List rows like BuildProject. Rows XAE wrote while loading a project file (no compiler code, File = a bare object file) make it PROJECT_LOAD_ERRORS (passed false) even when CheckAllObjects returns True (#275). Before it passes, the project tree of this PLC is walked: an object with item type 0 (not loaded by XAE, data.unloadedObjects) is PROJECT_LOAD_ERRORS too (new, unit tested only, not yet run on an IDE). True while the Error List cannot be read, XAE cut it short, or the walk did not finish is NOT a pass: success with passed null, codeVerified null, warningCode CODE_NOT_VERIFIED (#279); only passed true is a pass. Generates no code, never changes BUILD_REQUIRED.
     .DESCRIPTION
         Use it after editing code that nothing calls yet (a new function block, a library project):
         Build-TcProject only compiles the objects that are referenced, so a syntax error in an
@@ -43,8 +43,30 @@ function Test-TcPlcProject {
           An exception from CheckAllObjects (TE1000 5.28.2 lists E_FAIL Error_CheckAllObjectsFailed;
           not seen in the probe) -> CHECK_FAILED with data.passed = $null and data.callError; the
           method missing -> CHECK_UNAVAILABLE. IDE_BUSY / IDE_CRASHED / IDE_MODAL_DIALOG keep their code.
-        When the Error List cannot be read, data.errorListError says why (the result is still
-        decided by the return value).
+        data.checkReturned is the raw return value of CheckAllObjects() ($null: exception / no boolean), on every result
+        after the call; it is NOT the verdict. data.passed is the verdict and is written last: a result that failed on
+        the way (IDE_CRASHED while the PLC list was read) has passed = $null whatever CheckAllObjects() returned.
+        The project tree (refs #279, Find-TcUnloadedPlcObject): when everything else says pass, the tree below '<Plc> Project' is
+        walked and every item type read. Item type 0 = XAE could not load the object -> PROJECT_LOAD_ERRORS, data.passed = $false,
+        data.unloadedObjects = the tree paths (no Error List row needed: measured 2026-12-16, 4026 VS2022, a .TcPOU without the
+        <Declaration> element or without the </Declaration> end tag gives True and no row, GetProjectTree shows item type 0; this
+        walk itself has not run on an IDE yet, and the 0 may also be a property read that failed -> not verified). Walk not finished (time limit 120 s, a
+        node that cannot be read, IDE busy) -> NOT verified as below, data.treeScan.reason. Not walked when the result is already
+        failed or not verified. data.treeScan { complete; reason; nodes; sec; maxSec; unreadable }.
+        By design this also covers load rows hidden from COM by the Error List search box or a column filter (0/0/0 with 6 errors
+        in the list, measured 2026-11-24), because the tree does not depend on the list; that combination was NOT tried on an IDE.
+        Error List not readable, or its error rows not proven complete (data.errorListError), or cut short by XAE itself
+        (a 'Message truncated due to maximum output task items reached.' row, data.errorListTruncatedByIde = $true):
+          True  -> NOT verified (#279): a broken object that nothing references shows only as a load
+                   row in the Error List, so True alone proves nothing about it. Same fields as
+                   Build-TcProject: success = $true, data.warningCodes / warningCode =
+                   CODE_NOT_VERIFIED, data.warning with the reason, data.codeVerified = $null; and
+                   data.passed = $null, data.checkReturned = $true, data.errors = $null. Never read
+                   it as passed. Load rows among error rows that were read to the end (the read gave up later, in
+                   the warnings) -> PROJECT_LOAD_ERRORS as above.
+          False -> CHECK_FAILED, data.passed = $false (the return value is enough for a failure).
+        data.codeVerified has the value of data.passed (the field name and meaning of $null of
+        Build-TcProject); it says nothing about generated code and never replaces a build.
         BUILD_REQUIRED: CheckAllObjects generates no code (InfoSys link above; measured 2026-10-31
         4026 VS2022 XAE 3.1.4026.18, self-built client: no file of the solution directory changed, _Boot and _CompileInfo included),
         so this cmdlet neither sets nor clears BUILD_REQUIRED and records no code change. A
@@ -54,10 +76,14 @@ function Test-TcPlcProject {
         PLC name or tree path ('TIPC^<Plc>^<Plc> Project') when the solution has more than one PLC
         project (otherwise PLC_PROJECT_AMBIGUOUS).
     .OUTPUTS
-        data: plcProjectPath, passed, checkSec, errors (code error count), warnings (warning count),
+        data: treeScan, unloadedObjects (only when the tree was walked), plcProjectPath, passed ($true / $false / $null = not verified), codeVerified, checkSec, errors (code error count), warnings (warning count),
         errorItems, codeErrors, libraryErrorItems, staleErrorItems, runtimeMessages (runtime / system
         log rows '<source>' (<number>): ..., e.g. TcUnit output; never in errorItems, #66), warningItems, codeWarnings;
-        errorListError, callError and warningTexts only when they apply.
+        errorListBlankRows { errors; warnings; messages; seen; waitedMs } (rows that came back without text, re #345; errors > 0 = the
+        Error List was not read: errorListError, errors $null, never in staleErrorItems),
+        errorListError, errorListComRead (where the time of a failed Error List read went), callError, checkReturned
+        (raw return value, not the verdict), errorListTruncatedByIde,
+        warningTexts, warningCodes / warningCode / warning only when they apply.
     .EXAMPLE
         Test-TcPlcProject
     .EXAMPLE
@@ -124,14 +150,17 @@ function Test-TcPlcProject {
             }
             else { $callError = 'CheckAllObjects returned no value' }
         }
-        $data.passed = $passed
+        # The raw return value only. data.passed stays $null until every decision is made (below): an exception on the way
+        # (IDE_CRASHED while the PLC list is read) must not leave a passed = true in a failed result (refs #279).
+        $checkReturned = $passed
+        $data | Add-Member -NotePropertyName checkReturned -NotePropertyValue $checkReturned
         $data | Add-Member -NotePropertyName checkSec -NotePropertyValue ([Math]::Round($sw.Elapsed.TotalSeconds, 2))
         if ($null -ne $callError) { $data | Add-Member -NotePropertyName callError -NotePropertyValue $callError }
 
         # Error List: the full budget on every path, as Build-TcProject (#107: 8 s on the passed
         # path was too short for the VS2022 Error List scan; an upper bound, not a wait).
         # item 88: COM first; CheckAllObjects returned False -> a COM list without an error row is not accepted (UIA reads)
-        $els = Get-TcErrorListSummary -TimeoutSec $script:TcBuildErrorListTimeoutSec -SplitRuntimeLog -ExpectErrors:($passed -eq $false) -ZeroErrorsKnown:($passed -eq $true)
+        $els = Get-TcErrorListSummary -TimeoutSec $script:TcBuildErrorListReadTimeoutSec -SplitRuntimeLog -ExpectErrors:($passed -eq $false) -ZeroErrorsKnown:($passed -eq $true)
         if ($null -ne $els.errorListSource) { $data | Add-Member -NotePropertyName errorListSource -NotePropertyValue $els.errorListSource -Force }
         if ($null -ne $els.errorListFallbackReason) { $data | Add-Member -NotePropertyName errorListFallbackReason -NotePropertyValue $els.errorListFallbackReason -Force }
         # stale = left over from earlier operations: no file (category other) AND no compiler code
@@ -164,27 +193,50 @@ function Test-TcPlcProject {
             if ($null -ne (Get-TcTreeItemPassThroughError -ErrorRecord $_)) { throw }
             Write-Verbose "Test-TcPlcProject: PLC project list not readable ($($_.Exception.Message)); every load row counts as own"
         }
-        $loadSplit = Split-TcLoadErrorRows -Rows @($els.loadErrorItems) -ExcludeNames $otherNames
+        # refs #279: a COM read that gave up after the error rows were read to the end (a PLC that writes log rows while the
+        # warnings are read): its load rows are proven, they decide; the rest of the list stays unknown.
+        $loadSource = @($els.loadErrorItems)
+        $partialLoad = ($checkReturned -eq $true -and $null -ne $els.errorListError -and $loadSource.Count -eq 0 -and @($els.partialLoadErrorItems).Count -gt 0)
+        if ($partialLoad) { $loadSource = @($els.partialLoadErrorItems) }
+        $loadSplit = Split-TcLoadErrorRows -Rows $loadSource -ExcludeNames $otherNames
         $loadRows = @($loadSplit.Kept)
         $otherLoad = @($loadSplit.Excluded)
-        $checkReturned = $passed
         if ($passed -eq $true -and $loadRows.Count -gt 0) {
             $passed = $false
-            $data.passed = $false
-            $data | Add-Member -NotePropertyName checkReturned -NotePropertyValue $true
             $located = $loadRows
             $stale = @($els.errorItems | Where-Object { -not (Test-TcProjectLoadErrorItem $_) -and $otherLoad -notcontains $_ })
             if ($stale.Count -gt 0) { $warningTexts += "the Error List also shows $($stale.Count) other error row(s) (data.staleErrorItems) that CheckAllObjects did not report" }
         }
+        # #279: True with an Error List that was not read (or whose error rows are not proven complete) is no pass:
+        # a broken object that nothing references is only visible there. Not verified, like Build-TcProject.
+        # The same when XAE itself cut the list short: what it left out can be such a row.
+        $cutByIde = (@(@($els.errorItems) + @($els.warningItems) + @($els.runtimeMessages) | Where-Object { Test-TcErrorListCutRow $_ }).Count -gt 0)
+        if ($cutByIde) { $data | Add-Member -NotePropertyName errorListTruncatedByIde -NotePropertyValue $true }
+        $notVerified = ($passed -eq $true -and ($null -ne $els.errorListError -or $cutByIde))
+        # refs #279: True and a clean, complete Error List: the tree has the last word. Some damage leaves no row at all, and a search text
+        # hides rows from COM; the item type of the object is 0 in both cases. Last, because it costs a COM walk over the whole PLC project.
+        $treeScan = $null
+        $unloaded = @()
+        if ($passed -eq $true -and -not $notVerified) {
+            $treeScan = Find-TcUnloadedPlcObject -Item $prj -Path $prjPath
+            $unloaded = @($treeScan.unloaded)
+            $data | Add-Member -NotePropertyName treeScan -NotePropertyValue ($treeScan | Select-Object complete, reason, nodes, sec, maxSec, unreadable)
+            $data | Add-Member -NotePropertyName unloadedObjects -NotePropertyValue $unloaded
+            if ($unloaded.Count -gt 0) { $passed = $false }
+            elseif (-not $treeScan.complete) { $notVerified = $true }
+        }
+        $scanOpen = ($notVerified -and $null -ne $treeScan)
+        if ($notVerified) { $passed = $null }
+        $data | Add-Member -NotePropertyName codeVerified -NotePropertyValue $passed
         if ($otherLoad.Count -gt 0) { $warningTexts += "the Error List shows $($otherLoad.Count) project load error row(s) of other PLC project(s) (data.otherLoadErrorItems); they do not count for '$prjPath'" }
-        if ($passed -eq $true) {
+        if ($passed -eq $true -or $notVerified -or $unloaded.Count -gt 0) {
             $data | Add-Member -NotePropertyName errorItems -NotePropertyValue @()
             $data | Add-Member -NotePropertyName codeErrors -NotePropertyValue @()
             $data | Add-Member -NotePropertyName libraryErrorItems -NotePropertyValue @()
             # #275 N1: other-PLC load rows are in otherLoadErrorItems only
             $stale = @($els.errorItems | Where-Object { $otherLoad -notcontains $_ })
             if ($stale.Count -gt 0) { $warningTexts += "CheckAllObjects returned True, but the Error List still shows $($stale.Count) error row(s) (data.staleErrorItems); they are not results of this check" }
-            $data | Add-Member -NotePropertyName errors -NotePropertyValue 0
+            $data | Add-Member -NotePropertyName errors -NotePropertyValue $(if ($notVerified) { $null } else { $unloaded.Count })
         }
         elseif ($checkReturned -eq $true) {
             # #275: CheckAllObjects said True, only the load rows count
@@ -204,13 +256,16 @@ function Test-TcPlcProject {
         if ($otherLoad.Count -gt 0) { $data | Add-Member -NotePropertyName otherLoadErrorItems -NotePropertyValue $otherLoad }
         # #66: runtime / system log rows ('<source>' (<number>): ..., e.g. TcUnit / ADSLOGSTR) are no check results
         $data | Add-Member -NotePropertyName runtimeMessages -NotePropertyValue @($els.runtimeMessages)
-        $data | Add-Member -NotePropertyName warnings -NotePropertyValue $(if ($null -eq $els.errorListError) { $els.warningCount } else { $null })
+        $data | Add-Member -NotePropertyName warnings -NotePropertyValue $(if ($null -eq $els.errorListError -and -not $notVerified) { $els.warningCount } else { $null })
         $data | Add-Member -NotePropertyName warningItems -NotePropertyValue $els.warningItems
         $data | Add-Member -NotePropertyName codeWarnings -NotePropertyValue $els.codeWarnings
         if ($null -ne $els.errorListError) {
             $data | Add-Member -NotePropertyName errorListError -NotePropertyValue $els.errorListError
-            $warningTexts += "the Error List could not be read ($($els.errorListError): $($els.errorListMessage)); the result comes from the CheckAllObjects return value only"
+            if ($null -ne $els.comRead) { $data | Add-Member -NotePropertyName errorListComRead -NotePropertyValue $els.comRead }
+            if ($partialLoad -and $loadRows.Count -gt 0) { $warningTexts += "the Error List was not read to the end ($($els.errorListError): $([string]$els.errorListFallbackReason)); its error rows were, and data.loadErrorItems are among them; warnings are unknown" }
+            elseif (-not $notVerified) { $warningTexts += "the Error List could not be read ($($els.errorListError): $($els.errorListMessage)); the result comes from the CheckAllObjects return value only" }
         }
+        if ($null -ne $els.blankRows) { $data | Add-Member -NotePropertyName errorListBlankRows -NotePropertyValue $els.blankRows }
         if ($els.incomplete) { $data | Add-Member -NotePropertyName missingRows -NotePropertyValue @($els.missingRows) }
         if ($null -ne $els.errorListNote) {
             # warnings (only) read short (#138): the error rows are complete, not a blocking failure
@@ -224,7 +279,29 @@ function Test-TcPlcProject {
         if ($null -ne $els.scanCleanupWarning) { $data | Add-Member -NotePropertyName scanCleanupWarning -NotePropertyValue $els.scanCleanupWarning }
         if ($warningTexts.Count -gt 0) { $data | Add-Member -NotePropertyName warningTexts -NotePropertyValue $warningTexts }
 
+        if ($scanOpen) {
+            Add-TcBuildWarning -Data $data -Code 'CODE_NOT_VERIFIED' -Text "Test-TcPlcProject: CheckAllObjects on '$prjPath' returned True and the Error List shows no load error, but the walk over the project tree did not finish ($($treeScan.reason); $($treeScan.nodes) node(s) in $($treeScan.sec) s, data.treeScan), so an object XAE could not load may be missed: not verified, not a pass (passed = null, codeVerified = null, CODE_NOT_VERIFIED). $(Get-TcCheckUnverifiedNextStep -Reason 'tree-scan-incomplete')"
+            return New-TcResult -Success $true -Data $data
+        }
+        if ($notVerified) {
+            $how = if ($null -eq $els.errorListError) { "was truncated by XAE itself ('Message truncated due to maximum output task items reached.', data.errorListTruncatedByIde)" }
+                elseif ($els.incomplete) { "was read only in part ($($els.errorListError), data.missingRows)" } else { "could not be read ($($els.errorListError))" }
+            $reason = [string]$els.errorListFallbackReason
+            # own text: the hints of GetBuildErrors name parameters that this cmdlet does not have
+            $next = Get-TcCheckUnverifiedNextStep -Reason $(if ($null -eq $els.errorListError) { 'list-truncated-by-ide' } else { $reason })
+            $why = if ([string]::IsNullOrWhiteSpace($reason)) { '' } else { " Reason: $reason." }
+            Add-TcBuildWarning -Data $data -Code 'CODE_NOT_VERIFIED' -Text "Test-TcPlcProject: CheckAllObjects on '$prjPath' returned True but the Error List $how, so objects XAE could not load would not show: not verified, not a pass (passed = null, codeVerified = null, CODE_NOT_VERIFIED).$why $next"
+            return New-TcResult -Success $true -Data $data
+        }
+        $data.passed = $passed   # the verdict, last: $true / $false, $null only with data.callError
         if ($passed -eq $true) { return New-TcResult -Success $true -Data $data }
+        if ($unloaded.Count -gt 0) {
+            $list = @($unloaded | Select-Object -First 5) -join ', '
+            if ($unloaded.Count -gt 5) { $list += " ... (+$($unloaded.Count - 5) more)" }
+            $part = if ($treeScan.complete) { '' } else { " The tree was not walked to the end ($($treeScan.reason)), there may be more." }
+            return New-TcResult -Success $false -ErrorCode 'PROJECT_LOAD_ERRORS' -Hint (Get-TcErrorHint -Code 'PROJECT_LOAD_ERRORS') -Data $data `
+                -ErrorMessage "CheckAllObjects on '$prjPath' returned True and the Error List has no load error row, but XAE could not load $($unloaded.Count) object(s) of the project tree (item type 0, data.unloadedObjects): $list; those objects were not checked.$part"
+        }
         if ($checkReturned -eq $true) {
             $files = @($loadRows | ForEach-Object { ([string]$_.file).Trim() } | Select-Object -Unique)
             $data | Add-Member -NotePropertyName loadErrorFiles -NotePropertyValue $files
@@ -257,6 +334,9 @@ function Test-TcPlcProject {
     }
     catch {
         $errData = $data
+        # no verdict when something failed on the way, whatever CheckAllObjects() returned (data.checkReturned)
+        $errData.passed = $null
+        if ($null -ne $errData.PSObject.Properties['codeVerified']) { $errData.codeVerified = $null }
         if ($null -ne $script:TcLastModalDialog) {
             $errData | Add-Member -NotePropertyName dialogTitle -NotePropertyValue ([string]$script:TcLastModalDialog.Title) -Force
             $errData | Add-Member -NotePropertyName dialogText -NotePropertyValue ([string]$script:TcLastModalDialog.Text) -Force

@@ -745,6 +745,8 @@ else {
             $unitSerial = @(
                 'activate-timeout.ps1'               # timeout-at-deadline 3 s <= t < 14 s, worst-case bound
                 'blocked-solution-ide.ps1'           # reset guard times out within 3.25 s / 8.25 s (#241: 1/4 time scale)
+                'errorlist-blank-rows-345.ps1'       # limits of 200 - 500 ms for empty rows and a busy IDE, with a fake list (re #345)
+                'errorlist-settle-cap-345.ps1'       # WaitSettled / read limits of 200 - 800 ms with a fake list (re #345)
                 'ide-solutions-lock.ps1'             # held mutex waited >= 1.5 s and < 30 s
                 'issue-report-121.ps1'               # 15000-token regex < 2 s
                 'launch-record-persist-73.ps1'       # restored record answers in < 5 s

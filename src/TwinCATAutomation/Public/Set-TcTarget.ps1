@@ -170,7 +170,7 @@ function Set-TcTarget {
         $wanted = [string]$tp.targetPlatform
         $source = "target ($($tp.source))"
         if (-not $PSBoundParameters.ContainsKey('Configuration')) {
-            $active = Get-TcSolutionPlatform
+            $active = Read-TcSolutionPlatformRetry   # an empty read would pick 'Release' whatever is active
             $config = if ([string]::IsNullOrWhiteSpace($active.configuration)) { 'Release' } else { [string]$active.configuration }
         }
     }

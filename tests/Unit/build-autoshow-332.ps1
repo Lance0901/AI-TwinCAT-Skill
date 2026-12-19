@@ -1,6 +1,8 @@
 # Unit: Build-TcProject turns the Visual Studio "show Output window when build starts" / "show Error List after a build with errors"
 # options off for the build and puts the user's values back (PR #332 round 3 A-3: the first BuildProject restored a minimized
 # VS2022 and gave it the foreground). Mock DTE.Properties objects, no IDE.
+#   E  a busy IDE (RPC_E_CALL_REJECTED, measured 2026-12-16: the first build of a new hidden IDE came back IDE_BUSY without any retry): every step is
+#      retried, the user's values are read once (a retry must not take the 'false' this code wrote for the user's value)
 #   A  Disable-TcBuildAutoShow / Restore-TcBuildAutoShow: only options that are on are changed, the restore is read back
 #   B  a host without the options page (Properties throws): nothing changed, no exception
 #   C  the IDE ignores the restore write: restored = $false
@@ -62,6 +64,46 @@ try {
     }
     $rs = & $mod { param($d, $s) Restore-TcBuildAutoShow -Dte $d -State $s } $dte $st
     Check 'C1 the write does not take: restored = false (judged by the readback, not by the write)' (-not $rs.restored) (J $rs)
+
+    # --- E: the IDE rejects the call number n .. m of the page (reads and writes counted together) ---
+    function New-BusyDte([int[]]$BusyCalls, [bool]$First = $true, [bool]$Second = $true) {
+        $global:BusyPage = @{ Calls = 0; Busy = $BusyCalls; Vals = @{ ShowOutputWindowBeforeBuild = $First; ShowTaskListAfterBuild = $Second }; Log = @() }
+        $global:BusyHit = { $global:BusyPage.Calls++; if ($global:BusyPage.Busy -contains $global:BusyPage.Calls) { throw [System.Runtime.InteropServices.COMException]::new('call rejected. (Exception from HRESULT: 0x80010001 (RPC_E_CALL_REJECTED))', [int]0x80010001) } }
+        $dte = [PSCustomObject]@{}
+        $dte | Add-Member ScriptMethod Properties {
+            param($a, $b)
+            $p = [PSCustomObject]@{}
+            $p | Add-Member ScriptMethod Item {
+                param($n)
+                & $global:BusyHit
+                [PSCustomObject]@{ N = $n } | Add-Member ScriptProperty Value { $global:BusyPage.Vals[$this.N] } { param($v) $global:BusyPage.Vals[$this.N] = [bool]$v; $global:BusyPage.Log += "$($this.N)=$v" } -PassThru
+            }
+            $p
+        }
+        $dte
+    }
+    & $mod { $script:TcComRetryDelayMs = 0 }
+    # calls: 1, 2 = the two reads; 3, 4 = the two writes
+    foreach ($busy in @(1), @(2), @(3), @(4), @(1, 2), @(3, 4), @(4, 5, 6)) {
+        $dte = New-BusyDte $busy
+        $st = $null; $err = $null
+        try { $st = & $mod { param($d) Disable-TcBuildAutoShow -Dte $d } $dte } catch { $err = $_.Exception.Message }
+        $off = -not $global:BusyPage.Vals.ShowOutputWindowBeforeBuild -and -not $global:BusyPage.Vals.ShowTaskListAfterBuild
+        $rs = $null
+        if ($null -ne $st) { $rs = & $mod { param($d, $s) Restore-TcBuildAutoShow -Dte $d -State $s } $dte $st }
+        Check "E1 busy at call $($busy -join ','): retried, both off, the user's values (on / on) kept and put back" ($null -eq $err -and $off -and $st.before['ShowOutputWindowBeforeBuild'] -eq $true -and $st.before['ShowTaskListAfterBuild'] -eq $true -and @($st.changed).Count -eq 2 -and $rs.restored -and $global:BusyPage.Vals.ShowOutputWindowBeforeBuild -and $global:BusyPage.Vals.ShowTaskListAfterBuild) "$err $(J $st) $(J $rs)"
+    }
+    $dte = New-BusyDte @()
+    $st = & $mod { param($d) Disable-TcBuildAutoShow -Dte $d } $dte
+    $global:BusyPage.Busy = @(5, 7)
+    $rs = $null; $err = $null
+    try { $rs = & $mod { param($d, $s) Restore-TcBuildAutoShow -Dte $d -State $s } $dte $st } catch { $err = $_.Exception.Message }
+    Check 'E2 busy during the restore: retried, both on again, restored = true' ($null -eq $err -and $rs.restored -and @($rs.changed).Count -eq 2 -and $global:BusyPage.Vals.ShowOutputWindowBeforeBuild -and $global:BusyPage.Vals.ShowTaskListAfterBuild) "$err $(J $rs)"
+    # busy for good at the second write (5 attempts: calls 4 .. 8): IDE_BUSY goes to the caller, the option that was already off is on again
+    $dte = New-BusyDte (4..8)
+    $err = $null
+    try { $null = & $mod { param($d) Disable-TcBuildAutoShow -Dte $d } $dte } catch { $err = $_.Exception.Message }
+    Check 'E3 busy for good at the second option: IDE_BUSY, and the first option is put back (the caller has no state to do it)' ($err -match '^IDE_BUSY' -and $global:BusyPage.Vals.ShowOutputWindowBeforeBuild -and $global:BusyPage.Vals.ShowTaskListAfterBuild) "$err $(J $global:BusyPage.Vals)"
 
     # --- D: Build-TcProject calls both around the build (source check: the build itself needs an IDE) ---
     $src = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\Public\Build-TcProject.ps1'))

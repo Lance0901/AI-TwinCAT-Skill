@@ -95,3 +95,32 @@
     }
     return $out
 }
+
+# An IDE that has just finished a build can answer the platform reads with nothing (實測 2026-12-17, 4026.22 VS2022, Set-TcTarget right after
+# Build-TcProject: solution and project platform empty; both readable when asked again later).
+$script:TcPlatformRereadMs = 200
+$script:TcPlatformRereadMaxMs = 3000
+
+function Read-TcSolutionPlatformRetry {
+    <#
+    .SYNOPSIS
+        Get-TcSolutionPlatform, read again for a short time ($script:TcPlatformRereadMaxMs) while it comes back empty. A platform that was
+        read is returned at once, whatever it is; still empty at the end -> the empty result (the caller decides, never a guess).
+    .PARAMETER Source
+        Only these platformSource values count as read (default: any).
+    .PARAMETER NeedProjectFor
+        This solution platform with an empty projectPlatform counts as not read as well (the solution has a .tsproj).
+    #>
+    [CmdletBinding()]
+    param([string[]]$Source, [string]$NeedProjectFor)
+    $tries = [int][Math]::Ceiling($script:TcPlatformRereadMaxMs / $script:TcPlatformRereadMs)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    for ($i = 0; ; $i++) {
+        $p = Get-TcSolutionPlatform
+        $read = -not [string]::IsNullOrWhiteSpace([string]$p.platform) -and -not [string]::IsNullOrWhiteSpace([string]$p.platformSource)
+        if ($read -and $null -ne $Source) { $read = $Source -contains [string]$p.platformSource }
+        if ($read -and -not [string]::IsNullOrWhiteSpace($NeedProjectFor) -and [string]$p.platform -ieq $NeedProjectFor) { $read = -not [string]::IsNullOrWhiteSpace([string]$p.projectPlatform) }
+        if ($read -or $null -eq $script:TcDte -or $i -ge $tries -or $sw.ElapsedMilliseconds -ge $script:TcPlatformRereadMaxMs) { return $p }
+        Start-Sleep -Milliseconds $script:TcPlatformRereadMs
+    }
+}
