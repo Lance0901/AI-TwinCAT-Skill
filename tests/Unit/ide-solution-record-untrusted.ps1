@@ -23,6 +23,7 @@ $env:TCAUTO_STATE_DIR = Join-Path $tmpRoot 'state'   # records + mutex name foll
 $null = New-Item -ItemType Directory -Path $env:TCAUTO_STATE_DIR -Force
 Import-Module (Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\TwinCATAutomation.psm1') -Force -WarningAction SilentlyContinue
 $mod = Get-Module TwinCATAutomation
+& $mod { $script:TcConnectLoadTimeScale = 0.002 }   # #363: these mocks have no SolutionContexts: the wait ends with a warning after 0.18 s, not 90 s
 $fail = 0
 function Check([string]$Name, [bool]$Ok, [string]$Detail) {
     "{0} {1} {2}" -f $(if ($Ok) { 'PASS' } else { 'FAIL' }), $Name, $Detail
@@ -119,6 +120,7 @@ try {
     Check 'released-find-old-file-record-not-used' (@($h | Where-Object { $_.Strong }).Count -eq 0) "hits=$(@($h | ForEach-Object { "$($_.MatchedBy) strong=$($_.Strong)" }) -join ',')"
     $r = Open-TcProject -Path $slnB
     Check 'released-open-no-warning' ($r.success -and $null -eq $r.data.PSObject.Properties['sessionRecordWarning']) "warn=$($r.data.sessionRecordWarning)"
+    Check '#363 Open-TcProject: solution not read completely -> success + data.solutionLoadWarning' ($r.success -and [string]$r.data.solutionLoadWarning -match 'not read completely' -and $r.data.solutionContextsComplete -ne $true) "complete=$($r.data.solutionContextsComplete) warn=$($r.data.solutionLoadWarning)"
     Check 'released-record-trusted' ((Get-Rec 1231) -eq $slnB -and $null -eq (Get-Warn 1231)) "record=$(Get-Rec 1231)"
     $h = @(Find-Hit $slnA)
     Check 'released-find-old-solution-not-strong' (@($h | Where-Object { $_.Strong }).Count -eq 0) "hits=$(@($h | ForEach-Object { "$($_.MatchedBy) strong=$($_.Strong)" }) -join ',')"

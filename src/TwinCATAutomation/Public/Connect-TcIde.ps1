@@ -172,6 +172,9 @@ function Connect-TcIde {
         data.pidSource    rot-identity | main-window | known-pid | start-time (guess) | ''
         data.candidates   every DTE instance seen in the ROT: @{ progId; solution; pid }
         data.connectSec   seconds the whole call took (every successful path)
+        data.solutionContextsComplete / solutionLoadWarning   #363: after the open the call waits (90 s; 15 s for a solution
+                          that was already open) until the PLC tree and the SolutionContexts of all configurations are
+                          read completely twice in a row; not by then: success with the warning (what is missing)
         data.targetKind   (#307, when ITcSysManager is available) kind of the IDE target data.amsNetId:
                           local-umrt | local-xar | remote | unknown (uncertain is never local-umrt);
                           data.targetKindSource says what decided it
@@ -1305,6 +1308,7 @@ function Connect-TcIde {
     $script:TcSilentMode = $silentMode
 
     # --- Auto-open solution if -SolutionPath specified and not already open ---
+    $openedByThisCall = $false
     if (-not [string]::IsNullOrWhiteSpace($SolutionPath)) {
         $currentSln = try { [string]$dte.Solution.FullName } catch { '' }
         $currentNormalized = if ([string]::IsNullOrWhiteSpace($currentSln)) { '' } else { try { Get-TcLongPath $currentSln } catch { $currentSln } }
@@ -1312,6 +1316,7 @@ function Connect-TcIde {
             try {
                 Write-Verbose "Opening solution: $SolutionPath"
                 Invoke-TcComRetry -OperationName 'Solution.Open' -ScriptBlock { $dte.Solution.Open($normalizedSolutionPath) } | Out-Null
+                $openedByThisCall = $true
             }
             catch {
                 if ($null -ne $orphan) { Reset-TcOrphanTakeoverAttach }   # #196 review: nothing stays attached
@@ -1538,6 +1543,19 @@ function Connect-TcIde {
     }
     # #72: what the launched ProgID was derived from (.tsproj TcVersion per project, .sln VisualStudioVersion)
     if ($null -ne $progIdEvidence) { $data | Add-Member -NotePropertyName 'solutionVersion' -NotePropertyValue $progIdEvidence }
+    # #363: the DTE answers "open, with projects" long before the solution can be read completely; Set-TcTarget right after this call
+    # then failed with BUILD_SELECTION_UNKNOWN. Wait for it: 90 s when this call opened the solution (never past 300 s of the MCP limit
+    # 360 s), 15 s when it was already open. Not loaded by then is a warning, not an error.
+    if (-not [string]::IsNullOrWhiteSpace([string]$ideSolution)) {
+        $loadMaxSec = if ($openedByThisCall) { 90 } else { 15 }
+        $load = Get-TcSolutionLoadWarning -SolutionPath ([string]$ideSolution) -TimeoutSec ([math]::Max(1, [math]::Min($loadMaxSec, 300 - [int]$swTotal.Elapsed.TotalSeconds)))
+        if ($null -ne $load.Crashed) {
+            if ($null -ne $orphan) { Reset-TcOrphanTakeoverAttach }   # #196 review: nothing stays attached
+            return New-TcAdsErrorResult -ErrorRecord ([Exception]::new([string]$load.Crashed)) -DefaultCode 'IDE_CRASHED' -MessagePrefix 'Connect-TcIde (waiting for the solution to load)' -Data (& $orphanFailData $null)
+        }
+        $data | Add-Member -NotePropertyName 'solutionContextsComplete' -NotePropertyValue $load.ContextsComplete
+        if ($null -ne $load.Warning) { $data | Add-Member -NotePropertyName 'solutionLoadWarning' -NotePropertyValue $load.Warning }
+    }
     # Active solution platform / configuration ($null when unreadable or no solution).
     $solPlatform = Get-TcSolutionPlatform
     # PR #268 review N3 (measured 2026-11-13, VS2022 4026, MCP): right after Solution.Open on a reused

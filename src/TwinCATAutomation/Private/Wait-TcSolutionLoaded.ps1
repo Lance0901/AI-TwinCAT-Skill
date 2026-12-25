@@ -276,6 +276,11 @@ function Wait-TcSolutionLoaded {
           - when the .sln references a .tsproj: LookupTreeItem('TIPC') is not $null, every
             expected PLC name is a child of TIPC (case-insensitive) and it has at least
             minPlcCount children
+        Then (#363) the SolutionContexts of ALL configurations are read (Read-TcConfigurationRows) until
+        two reads in a row have every name and value: an IDE that is still loading gave a complete
+        list and then an incomplete one again (measured 2026-12-25, VS2022 + 4026). Contexts that are
+        still incomplete at the deadline do not make the solution "not loaded": .Complete stays
+        $true and .ContextsWarning says what is missing (the callers report it as data).
         A poll whose read got no answer (exception, DTE.Solution / FullName $null) scans for a
         modal dialog (Find-TcIdeModalDialog); a dialog (an incomplete scan does not count, #42)
         ends the wait with .Dialog set. Before giving up at the deadline the dialog is scanned
@@ -286,7 +291,8 @@ function Wait-TcSolutionLoaded {
         $null>; LoadCheck = [PSCustomObject]@{ complete; sec; polls; expectedFrom ('disk' |
         'memory' | 'none'); expectationSource (same value; 'none' = no PLC names expected); expected{requireTipc, plcs, minPlcCount, tsproj}; expectationError;
         last{fullName, isOpen, projectCount, solutionBuild, activeConfiguration, tipc, plcs};
-        lastError } }.
+        lastError; contextsComplete (bool; $null = not read, the solution was not loaded) };
+        ContextsWarning = <text or $null> }.
     #>
     [CmdletBinding()]
     param(
@@ -301,11 +307,15 @@ function Wait-TcSolutionLoaded {
         [System.Diagnostics.Stopwatch]$Stopwatch,
 
         [Parameter(Mandatory)]
-        [int]$TimeoutSec
+        [int]$TimeoutSec,
+
+        # factor on the deadline and the polls; default: the one of the caller Reset-TcSolution (#241)
+        [Parameter()]
+        [object]$TimeScale = $script:TcResetTimeScale
     )
     $wsw = [System.Diagnostics.Stopwatch]::StartNew()
-    # #241: same time scale as the caller Reset-TcSolution ($script:TcResetTimeScale, 1.0 = real seconds)
-    $timeScale = Get-TcTimeScale -Value $script:TcResetTimeScale
+    # #241: 1.0 = real seconds
+    $timeScale = Get-TcTimeScale -Value $TimeScale
     $pollMs = if ($timeScale -eq 1.0) { 500 } else { [int][math]::Max(1, [math]::Round(500 * $timeScale)) }
     $exp = Get-TcSolutionLoadExpectation -SolutionPath $SolutionPath -MemoryBaseline $MemoryBaseline
     $want = try { Get-TcLongPath $SolutionPath } catch { $SolutionPath }
@@ -315,6 +325,9 @@ function Wait-TcSolutionLoaded {
     $crashed = $null
     $last = $null
     $lastError = $null
+    $cleanReads = 0
+    $contextsComplete = $null
+    $contextsWarning = $null
     while ($true) {
         $polls++
         $snap = Read-TcSolutionLoadState -Dte $script:TcDte -NeedTipc:($exp.requireTipc)
@@ -339,7 +352,29 @@ function Wait-TcSolutionLoaded {
                 elseif (@($snap.plcs).Count -lt $exp.minPlcCount) { $missing.Add("TIPC has $(@($snap.plcs).Count) child(ren), expected at least $($exp.minPlcCount)") }
             }
         }
-        if ($missing.Count -eq 0) { $complete = $true; $lastError = $null; break }
+        if ($missing.Count -eq 0) {
+            $complete = $true
+            $lastError = $null
+            $contextsWarning = $null
+            try {
+                $rows = Invoke-TcComRetry -MaxRetries 1 -OperationName 'SolutionContexts (load check)' -ScriptBlock { Read-TcConfigurationRows -Scope All }
+                $gaps = Get-TcContextGaps -Rows $rows
+                if ($gaps.Any) { $contextsWarning = if ($null -ne $gaps.Text) { $gaps.Text } else { 'ConfigurationName / PlatformName / ShouldBuild of a context could not be read' } }
+            }
+            catch {
+                $contextsWarning = [string]$_.Exception.Message
+                if (Test-TcIdeCrashedMessage $contextsWarning) { $complete = $false; $crashed = $contextsWarning; $lastError = $crashed; break }
+            }
+            if ($null -eq $contextsWarning) { $cleanReads++ } else { $cleanReads = 0 }
+            $contextsComplete = ($null -eq $contextsWarning)
+            if ($cleanReads -ge 2 -or $Stopwatch.Elapsed.TotalSeconds / $timeScale -ge $TimeoutSec) { break }
+            Start-Sleep -Milliseconds $pollMs
+            continue
+        }
+        $complete = $false
+        $cleanReads = 0
+        $contextsComplete = $null
+        $contextsWarning = $null
         $lastError = if ($null -ne $snap.error) { "$($snap.error); $($missing -join '; ')" } else { $missing -join '; ' }
 
         $timeUp = $Stopwatch.Elapsed.TotalSeconds / $timeScale -ge $TimeoutSec
@@ -370,6 +405,32 @@ function Wait-TcSolutionLoaded {
             plcs                = @($last.plcs)
         }
         lastError        = $lastError
+        contextsComplete = $contextsComplete
     }
-    return @{ Complete = $complete; Dialog = $dialog; Crashed = $crashed; LoadCheck = $loadCheck }
+    return @{ Complete = $complete; Dialog = $dialog; Crashed = $crashed; LoadCheck = $loadCheck; ContextsWarning = $contextsWarning }
+}
+
+function Get-TcSolutionLoadWarning {
+    <#
+    .SYNOPSIS
+        Connect-TcIde / Open-TcProject (#363): waits up to -TimeoutSec until the solution that is open is loaded (Wait-TcSolutionLoaded:
+        PLC tree and the SolutionContexts of all configurations).
+    .OUTPUTS
+        @{ Crashed ($null or the IDE_CRASHED message); Warning ($null = loaded; else the text of data.solutionLoadWarning);
+           ContextsComplete (bool; $null = not read) }
+    #>
+    param([Parameter(Mandatory)][string]$SolutionPath, [Parameter(Mandatory)][int]$TimeoutSec)
+    # a solution that is not a .sln on disk (a .tsproj opened directly, not saved yet): nothing to compare with
+    if ($SolutionPath -notmatch '(?i)\.sln$' -or -not (Test-Path -LiteralPath $SolutionPath -PathType Leaf)) { return @{ Crashed = $null; Warning = $null; ContextsComplete = $null } }
+    $smBefore = $script:TcSysManager
+    $w = Wait-TcSolutionLoaded -SolutionPath $SolutionPath -Stopwatch ([System.Diagnostics.Stopwatch]::StartNew()) -TimeoutSec $TimeoutSec -TimeScale $script:TcConnectLoadTimeScale
+    $why = if ($null -ne $w.Dialog) { "a dialog is open in the IDE: '$($w.Dialog.Title)' | $($w.Dialog.Text)" } elseif (-not $w.Complete) { [string]$w.LoadCheck.lastError } else { $w.ContextsWarning }
+    # the wait drops a stale ITcSysManager (review S3); the caller reads the target through it
+    if ($null -eq $script:TcSysManager -and $null -eq $w.Crashed) {
+        try { $null = Get-TcSysManager -MaxRetries 1 } catch { Write-Verbose "Get-TcSolutionLoadWarning: $($_.Exception.Message)" }
+        if ($null -eq $script:TcSysManager) { $script:TcSysManager = $smBefore }
+    }
+    $text = $null
+    if ($null -ne $why) { $text = "the solution is open, but it was not read completely within $($w.LoadCheck.sec) s: $why. The IDE may still be loading it; Set-TcTarget / Build-TcProject read it again and refuse if it is still incomplete." }
+    @{ Crashed = $w.Crashed; Warning = $text; ContextsComplete = $w.LoadCheck.contextsComplete }
 }

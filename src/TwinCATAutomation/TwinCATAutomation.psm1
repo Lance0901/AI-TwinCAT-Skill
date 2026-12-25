@@ -42,6 +42,8 @@ $script:TcLastSolutionPlatform = $null   # #198: last Get-TcSolutionPlatform rea
 $script:TcComRetryDelayMs = 1000         # Invoke-TcComRetry: first busy backoff, doubled per retry (1, 2, 4, 8 s)
 $script:TcSysManagerRetryMs = 1000       # Connect-TcIde: pause between the up to 10 ITcSysManager probes
 $script:TcAdsWaitTimeScale = 1.0         # Wait-TcAdsState: factor on -TimeoutSec, -IntervalMs and -CrashUnreachableSec (Get-TcTimeScale)
+$script:TcContextRereadTimeScale = 1.0   # #363: Read-TcSolutionContexts / Get-TcPlcProjectList: factor on the re-read limits and the 500 ms pause
+$script:TcConnectLoadTimeScale = 1.0     # #363: Connect-TcIde / Open-TcProject: factor on the wait for a loaded solution and its 500 ms polls
 $script:TcResetTimeScale = 1.0           # Reset-TcSolution / Wait-TcSolutionLoaded: factor on the -TimeoutSec deadline and the 500 ms polls
 
 # Import private functions

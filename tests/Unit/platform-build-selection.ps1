@@ -1,4 +1,4 @@
-# Unit: build selection check of the solution platform switch (#67), no IDE / runtime needed.
+﻿# Unit: build selection check of the solution platform switch (#67), no IDE / runtime needed.
 # On 4026 a PLC's Disabled mirrors whether the ACTIVE configuration has a Build.0 for it (measured
 # 2026-11-03, openspec/changes/complete-automation-interface/verification/issue67-realmachine.md), so
 # Set-TcSolutionPlatform (Set-TcTarget, Enable-TcConfig platform-fix) compares ShouldBuild per PLC
@@ -15,6 +15,7 @@
 #   (f) Enable-TcConfig platform-fix blocked   -> no Build, no Activate, code passed on (also
 #       Set-TcTarget passes it on)
 #   (g) no PLC project                         -> switched as before, buildSelection = @()
+#   (h) #363: a context / configuration / PLC node that reads back empty -> read again; until the end -> BUILD_SELECTION_UNKNOWN
 #   plus: unknown-platform candidates (one changes, one does not), already active.
 #   Review round 2: ShouldBuild $null in the DTE context (real Get-TcSolutionConfigurations /
 #   Get-TcBuildCoverage, Build-TcProject fails closed), Disabled not readable (real
@@ -63,7 +64,16 @@ function New-MockDte {
         foreach ($k in @($r.SB.Keys | Sort-Object)) {
             $ctx += [PSCustomObject]@{ ProjectName = "Demo\$k\$k.plcproj"; ConfigurationName = $r.Name; PlatformName = $pp; ShouldBuild = $r.SB[$k] }
         }
-        $c = [PSCustomObject]@{ Name = $r.Name; PlatformName = $(if ($NoPlatformName) { $null } else { $r.Sol }); SolutionContexts = $ctx; MockIndex = $i; MockSol = $r.Sol }
+        $c = [PSCustomObject]@{ PlatformName = $(if ($NoPlatformName) { $null } else { $r.Sol }); MockName = $r.Name; MockContexts = $ctx; MockIndex = $i; MockSol = $r.Sol }
+        $c | Add-Member -MemberType ScriptProperty -Name Name -Value { if (Test-MockBlank $this 'name') { $null } else { $this.MockName } }
+        $c | Add-Member -MemberType ScriptProperty -Name SolutionContexts -Value {
+            if (-not (Test-MockBlank $this 'context')) { return $this.MockContexts }
+            @($this.MockContexts | ForEach-Object {
+                    if ($_.ProjectName -ne $global:MockBlank.Project) { $_ }
+                    elseif ($global:MockBlank.AsNull) { $null }
+                    else { [PSCustomObject]@{ ProjectName = $null; ConfigurationName = $null; PlatformName = $null; ShouldBuild = $null } }
+                })
+        }
         $c | Add-Member -MemberType ScriptMethod -Name Activate -Value {
             $null = $global:MockState.Activations.Add($this.MockIndex)
             $global:MockState.Active = $this.MockIndex
@@ -71,7 +81,10 @@ function New-MockDte {
         $cfgs += $c
     }
     $global:MockCfgs = $cfgs
-    $sb = [PSCustomObject]@{ SolutionConfigurations = $cfgs }
+    $sb = [PSCustomObject]@{}
+    $sb | Add-Member -MemberType ScriptProperty -Name SolutionConfigurations -Value {
+        @($global:MockCfgs | ForEach-Object { if (Test-MockBlank $_ 'config') { $null } else { $_ } })
+    }
     $sb | Add-Member -MemberType ScriptProperty -Name ActiveConfiguration -Value { $global:MockCfgs[$global:MockState.Active] }
     $props = [PSCustomObject]@{}
     $props | Add-Member -MemberType ScriptMethod -Name Item -Value {
@@ -84,6 +97,29 @@ function New-MockDte {
     & $mod { param($d) $script:TcDte = $d; $script:TcSolutionPath = $null } $dte
 }
 
+# #363: something that reads back empty for the next Times enumerations. Basis (measured 2026-12-25, 4026 VS2022, 14 configurations x 4
+# projects, seconds after Connect-TcIde): the enumeration gave $null instead of a context (-AsNull) or of a whole configuration, no
+# HRESULT; data.platformMap then had rows with project '', platform '', shouldBuild null (the default here: an object with empty fields).
+# Where: 'active' (Get-TcBuildCoverage before the switch), 'target' (the list of configurations), 'after' (Get-TcBuildCoverage after
+# Activate()). What: 'context' | 'name' (the configuration name) | 'config' ($null configuration). $global:MockBlank = $null: nothing is blank.
+$global:MockBlank = $null
+$global:MockInCoverage = $false
+function Set-Blank([string]$Where, [int]$Times, [string]$What = 'context', [string]$Project = 'Demo\B\B.plcproj', [int]$Index = 0, [switch]$AsNull) {
+    $global:MockBlank = @{ AsNull = [bool]$AsNull; Where = $Where; Left = $Times; What = $What; Project = $Project; Index = $Index }
+}
+function global:Test-MockBlank($Cfg, [string]$What) {
+    $b = $global:MockBlank
+    if ($null -eq $b -or $b.What -ne $What -or $b.Left -le 0) { return $false }
+    $n = $global:MockState.Activations.Count
+    $hit = switch ($b.Where) {
+        'active' { $global:MockInCoverage -and $n -eq 0 }
+        'after' { $global:MockInCoverage -and $n -gt 0 }
+        default { -not $global:MockInCoverage -and $n -eq 0 -and $Cfg.MockIndex -eq $b.Index }
+    }
+    if ($hit) { $b.Left-- }
+    [bool]$hit
+}
+
 # PLC tree: @{ name; disabled; flip (Disabled toggles once another configuration is active) }.
 # $global:PlcListThrows: 'always' | 'after-switch' | $null. $global:CoverageError: Get-TcBuildCoverage error.
 # disabled $null = not readable. $global:PlcListThrowMsg: the text thrown (default 'TIPC not readable (mock)').
@@ -91,6 +127,7 @@ function Set-Tree([object[]]$Nodes) { $global:PlcTree = @($Nodes); $global:PlcLi
 function N([string]$Name, $Disabled, [switch]$Flip, [string]$File) { @{ name = $Name; disabled = $Disabled; flip = [bool]$Flip; file = $(if ($File) { $File } else { $null }) } }
 
 & $mod {
+    $script:TcContextRereadTimeScale = 0.02   # #363: re-read limits 45 s / 30 s / 15 s / 5 s -> 0.9 s / 0.6 s / 0.3 s / 0.1 s, pause 10 ms
     $script:TcIdeProcessId = $null
     $script:UtOrigCoverage = ${function:Get-TcBuildCoverage}
     $script:UtOrigPlcList = ${function:Get-TcPlcProjectList}
@@ -129,7 +166,8 @@ function N([string]$Name, $Disabled, [switch]$Flip, [string]$File) { @{ name = $
     }
     function script:Get-TcBuildCoverage {
         if ($null -ne $global:CoverageError) { return @{ configuration = $null; error = $global:CoverageError; projects = @() } }
-        & $script:UtOrigCoverage
+        $global:MockInCoverage = $true
+        try { & $script:UtOrigCoverage } finally { $global:MockInCoverage = $false }
     }
 }
 
@@ -415,6 +453,68 @@ try {
     $global:PlcListThrows = 'after-switch'
     $r = & $mod { Set-TcSolutionPlatform -Platform 'TwinCAT OS (x64)' }
     Check '(e) readback not readable -> restored + BUILD_SELECTION_UNKNOWN' ($r.error.code -eq 'BUILD_SELECTION_UNKNOWN' -and $r.restored -eq $true -and ($global:MockState.Activations -join ',') -eq '0,1') "$($r.error.code) restored=$($r.restored) activations: $($global:MockState.Activations -join ',')"
+
+    # --- (h) #363: a context that reads back empty for a moment is read again, never taken as missing ---
+    $rows = @(
+        @{ Name = 'Release'; Sol = $OS; SB = @{ A = $true; B = $true } }
+        @{ Name = 'Release'; Sol = $RT; SB = @{ A = $true; B = $true } }
+    )
+    foreach ($w in @('active', 'target', 'after')) {
+        foreach ($asNull in @($false, $true)) {
+            New-MockDte -Rows $rows -Active 1
+            Set-Tree @((N 'A' $false), (N 'B' $false))
+            Set-Blank $w 1 -AsNull:$asNull
+            $r = & $mod { Set-TcSolutionPlatform -Platform 'TwinCAT OS (x64)' }
+            $used = ($global:MockBlank.Left -eq 0)
+            $global:MockBlank = $null
+            Check "(h) one empty context (null object: $asNull) while reading '$w': read again, switched" ($used -and $r.success -and $r.platform -eq $OS -and ($global:MockState.Activations -join ',') -eq '0' -and @($r.buildSelection).Count -eq 2) "used=$used $($r.error.code): $($r.error.message)"
+        }
+        # empty until the end: fail closed, the message says how many contexts have no name and which, not "0 SolutionContexts"
+        New-MockDte -Rows $rows -Active 1
+        Set-Tree @((N 'A' $false), (N 'B' $false))
+        Set-Blank $w 100000 -AsNull
+        $r = & $mod { Set-TcSolutionPlatform -Platform 'TwinCAT OS (x64)' }
+        $global:MockBlank = $null
+        $acts = $global:MockState.Activations -join ','
+        Check "(h) context empty until the end while reading '$w': BUILD_SELECTION_UNKNOWN, names the gap" ((-not $r.success) -and $r.error.code -eq 'BUILD_SELECTION_UNKNOWN' -and $r.error.message -match "有 1 筆 context 讀不到名稱\(#0 'Release' 第 3 筆\)" -and $r.error.message -notmatch '0 SolutionContexts|context only under' -and $acts -eq $(if ($w -eq 'after') { '0,1' } else { '' })) "activations '$acts' $($r.error.code): $($r.error.message)"
+    }
+    # a whole configuration that is not given: read again; until the end -> not "platform not found"
+    foreach ($n in @(1, 100000)) {
+        New-MockDte -Rows $rows -Active 1
+        Set-Tree @((N 'A' $false), (N 'B' $false))
+        Set-Blank 'target' $n 'config'
+        $r = & $mod { Set-TcSolutionPlatform -Platform 'TwinCAT OS (x64)' }
+        $global:MockBlank = $null
+        if ($n -eq 1) { Check '(h) one null configuration: read again, switched' ($r.success -and ($global:MockState.Activations -join ',') -eq '0') "$($r.error.code): $($r.error.message)" }
+        else { Check '(h) configuration null until the end: BUILD_SELECTION_UNKNOWN, nothing switched' ($r.error.code -eq 'BUILD_SELECTION_UNKNOWN' -and $r.error.message -match '有 1 個 configuration 讀不到\(#0\)' -and $global:MockState.Activations.Count -eq 0) "$($r.error.code): $($r.error.message)" }
+    }
+    # Build-TcProject's reader: a context without a name is an error, not a PLC project less
+    New-MockDte -Rows $rows -Active 0
+    Set-Blank 'active' 100000 -AsNull
+    $cov = & $mod { Get-TcBuildCoverage }
+    $global:MockBlank = $null
+    Check '(h) Get-TcBuildCoverage: context without a name -> error, no partial list' ([string]$cov.error -match '有 1 筆 context 讀不到名稱' -and @($cov.projects).Count -eq 0 -and $cov.configuration -eq 'Release|TwinCAT OS (x64)') (J $cov)
+    # the platform read keeps ActiveConfig when the contexts cannot be read
+    New-MockDte -Rows $rows -Active 0
+    Set-Blank 'target' 100000 -Project 'Demo\Demo.tsproj' -AsNull
+    $p = & $mod { Get-TcSolutionPlatform }
+    $global:MockBlank = $null
+    Check '(h) Get-TcSolutionPlatform: .tsproj context missing -> platform kept, projectPlatform $null' ($p.platform -eq $OS -and $p.platformSource -eq 'ActiveConfig' -and $null -eq $p.projectPlatform) (J $p)
+    # PLC tree node without a path once / always (12-09: 'TIPC^FrameworkUnitTest' found 0 times after the switch)
+    foreach ($n in @(1, 100000)) {
+        $global:MockNodeBlank = $n
+        $node = [PSCustomObject]@{ Name = 'X'; Disabled = 0 }
+        $node | Add-Member -MemberType ScriptProperty -Name PathName -Value { if ($global:MockNodeBlank -gt 0) { $global:MockNodeBlank--; $null } else { 'TIPC^X' } }
+        $node | Add-Member -MemberType ScriptMethod -Name ProduceXml -Value { param($x) '<TreeItem><AdsPort>851</AdsPort></TreeItem>' }
+        $tipcH = [PSCustomObject]@{ ChildCount = 1; Node = $node }
+        $tipcH | Add-Member -MemberType ScriptMethod -Name Child -Value { param($i) $this.Node }
+        $smH = [PSCustomObject]@{ Tipc = $tipcH }
+        $smH | Add-Member -MemberType ScriptMethod -Name LookupTreeItem -Value { param($p) $this.Tipc }
+        $l = @(& $mod { param($s) & $script:UtOrigPlcList -SysManager $s } $smH)
+        $t = & $mod { param($x) Get-TcUnnamedPlcNodeText -PlcList $x } $l
+        if ($n -eq 1) { Check '(h) PLC node without a path once: read again' ($l.Count -eq 1 -and $l[0].nodePath -eq 'TIPC^X' -and $l[0].adsPort -eq 851 -and $null -eq $t) (J $l) }
+        else { Check '(h) PLC node without a path until the end: named as such' ([string]$t -match '有 1 個 PLC 節點讀不到名稱') "$t $(J $l)" }
+    }
 
     # --- (g) no PLC project: switched as before ---
     $rows = @(

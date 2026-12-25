@@ -2155,7 +2155,7 @@
                   {
                       "name":  "OpenProject",
                       "cmdlet":  "Open-TcProject",
-                      "description":  "Open a solution (.sln) in the connected IDE and wait until the TwinCAT project is loaded.",
+                      "description":  "Open a solution (.sln) in the connected IDE and wait until the TwinCAT project is loaded (max 90 s after the open; not read completely by then: still success, data.solutionLoadWarning).",
                       "timeoutMs":  180000,
                       "annotations":  {
                                           "readOnlyHint":  false,

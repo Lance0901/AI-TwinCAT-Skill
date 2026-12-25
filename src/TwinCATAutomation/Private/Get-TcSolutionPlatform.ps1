@@ -35,37 +35,20 @@
     $out = [PSCustomObject]@{ platform = $null; configuration = $null; projectPlatform = $null; platformSource = $null }
     if ($null -eq $script:TcDte) { return $out }
     try {
-        $raw = Invoke-TcComRetry -MaxRetries 2 -OperationName 'SolutionBuild.ActiveConfiguration' -ScriptBlock {
-            $activeConfig = $null
-            try { $activeConfig = [string]$script:TcDte.Solution.Properties.Item('ActiveConfig').Value } catch { $activeConfig = $null }
-            $name = $null
-            $cfgPlat = $null
-            $ctxs = New-Object System.Collections.ArrayList
-            $active = $null
-            try { $active = $script:TcDte.Solution.SolutionBuild.ActiveConfiguration } catch { $active = $null }
-            if ($null -ne $active) {
-                try { $name = [string]$active.Name } catch { $name = $null }
-                try { $cfgPlat = [string]$active.PlatformName } catch { $cfgPlat = $null }
-                try {
-                    foreach ($ctx in $active.SolutionContexts) {
-                        $pn = $null; $cn = $null; $pl = $null
-                        try { $pn = [string]$ctx.ProjectName } catch { }
-                        try { $cn = [string]$ctx.ConfigurationName } catch { }
-                        try { $pl = [string]$ctx.PlatformName } catch { }
-                        $null = $ctxs.Add([PSCustomObject]@{ ProjectName = $pn; ConfigurationName = $cn; PlatformName = $pl })
-                    }
-                }
-                catch { }
-            }
-            [PSCustomObject]@{ ActiveConfig = $activeConfig; Name = $name; PlatformName = $cfgPlat; Contexts = $ctxs.ToArray() }
+        $activeConfig = Invoke-TcComRetry -MaxRetries 2 -OperationName "Solution.Properties('ActiveConfig')" -ScriptBlock {
+            try { [string]$script:TcDte.Solution.Properties.Item('ActiveConfig').Value } catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; $null }
         }
+        # contexts that cannot be read do not lose the platform just read from ActiveConfig
+        $raw = $null
+        try { $raw = (Read-TcSolutionContexts -Scope Active -MaxMs 3000 -MaxRetries 2 -OperationName 'SolutionBuild.ActiveConfiguration' -IgnoreShouldBuild).Rows[0] }
+        catch { Write-Verbose "Get-TcSolutionPlatform: contexts: $($_.Exception.Message)" }
 
-        $ctxs = @($raw.Contexts)
+        $ctxs = @(if ($null -ne $raw) { $raw.Contexts })
         $firstCtx = if ($ctxs.Count -gt 0) { $ctxs[0] } else { $null }
         $projCtx = Select-TcTsprojContext -Contexts $ctxs
         if ($null -ne $projCtx -and -not [string]::IsNullOrWhiteSpace([string]$projCtx.PlatformName)) { $out.projectPlatform = [string]$projCtx.PlatformName }
 
-        $ac = [string]$raw.ActiveConfig
+        $ac = [string]$activeConfig
         $i = $ac.IndexOf('|')
         if ($i -gt 0 -and $i -lt $ac.Length - 1) {
             $out.configuration = $ac.Substring(0, $i).Trim()
