@@ -255,7 +255,9 @@ function Reset-TcSolution {
                                    (same value; 'none' = no PLC names expected), expected{requireTipc,
                                    plcs, minPlcCount, tsproj}, expectationError, last{fullName, isOpen,
                                    projectCount, solutionBuild, activeConfiguration, tipc, plcs},
-                                   lastError
+                                   lastError, contextsComplete
+        data.solutionContextsWarning  (#363) the solution is loaded, but its SolutionContexts were not
+                                   read completely within -TimeoutSec (success stays true)
         data.reopenedSolution      Solution.Close + Solution.Open were done (false on the
                                    Yes-only path)
         data.projectCheck          step 1b: checked, plcs[] (plc, checked, reason, plcproj, tsproj,
@@ -840,6 +842,7 @@ function Reset-TcSolution {
         param([string]$Where)
         $wait = Wait-TcSolutionLoaded -SolutionPath $path -MemoryBaseline $baseline -Stopwatch $sw -TimeoutSec $TimeoutSec
         $progress['loadCheck'] = $wait.LoadCheck
+        if ($null -ne $wait.ContextsWarning) { $progress['solutionContextsWarning'] = "SolutionContexts not read completely within $TimeoutSec s: $($wait.ContextsWarning). The IDE may still be loading; Set-TcTarget / Build-TcProject read them again and refuse if they are still incomplete." }
         if ($wait.Complete) { return $null }
         if (-not [string]::IsNullOrWhiteSpace([string]$wait.Crashed)) {
             return New-TcResult -Success $false -ErrorCode 'IDE_CRASHED' -Hint (Get-TcErrorHint -Code 'IDE_CRASHED') -Data (Get-ProgressData) `

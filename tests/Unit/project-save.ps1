@@ -94,7 +94,7 @@ $solution | Add-Member -NotePropertyName FullName -NotePropertyValue $sln
 $solution | Add-Member -MemberType ScriptProperty -Name Saved -Value { if ([string]$global:Mock.SlnSaved -eq 'null') { $null } else { [bool]$global:Mock.SlnSaved } }
 # #135 F5 readback: a loaded solution
 $solution | Add-Member -NotePropertyName IsOpen -NotePropertyValue $true
-$solution | Add-Member -NotePropertyName SolutionBuild -NotePropertyValue ([PSCustomObject]@{ ActiveConfiguration = [PSCustomObject]@{ Name = 'Release' } })
+$solution | Add-Member -NotePropertyName SolutionBuild -NotePropertyValue ([PSCustomObject]@{ ActiveConfiguration = [PSCustomObject]@{ Name = 'Release' }; SolutionConfigurations = @([PSCustomObject]@{ Name = 'Release'; SolutionContexts = @() }) })   # #363: the reset also reads the contexts of all configurations
 $solution | Add-Member -MemberType ScriptMethod -Name Close -Value { param($s) $global:Mock.Closed = $true }
 $solution | Add-Member -MemberType ScriptMethod -Name Open -Value { param($p) $global:Mock.Opened = $true }
 $docs = New-Object PSObject

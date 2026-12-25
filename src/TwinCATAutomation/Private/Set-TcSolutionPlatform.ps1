@@ -139,6 +139,9 @@
     )
 
     $reliableSources = @('ActiveConfig', 'PlatformName')
+    # #363: time for re-reading contexts / PLC nodes that come back empty, shared by every read below (Get-TcRereadLimitMs): 45 s up to
+    # Activate(), 20 s from there on (set again below), so that SetTarget stays within its MCP limit of 120 s
+    $TcContextRereadBudget = @{ Watch = [System.Diagnostics.Stopwatch]::StartNew(); LimitMs = 45000 }
     $before = Read-TcSolutionPlatformRetry
     $out = [PSCustomObject]@{
         success                  = $false
@@ -184,6 +187,25 @@
     $candidates = @($res.Candidates)
     $alreadyActive = ($reliableSources -contains [string]$before.platformSource) -and ([string]$before.platform -ieq $Platform) -and ([string]$before.configuration -ieq $Configuration)
 
+    # guard (#67): an earlier switch left the IDE at a configuration with a changed build selection
+    # and could not switch back; switching to the configuration it came from is always allowed
+    $guard = Get-TcBuildSelectionGuard
+    $returning = Test-TcBuildSelectionGuardTarget -Guard $guard -Configuration $Configuration -Platform $Platform
+
+    # #363: contexts without a name below the candidates (no candidate: anywhere, the wanted one may be among them) -> nothing about
+    # the target is known; neither "platform not found" nor "0 SolutionContexts" would be true
+    if (-not $alreadyActive -and -not $returning) {
+        $gaps = Get-TcConfigurationItemGaps -Items $(if ($candidates.Count -gt 0) { $candidates } else { $configs })
+        if ($null -ne $gaps) {
+            $out.error = [PSCustomObject]@{
+                message = "Build selection under '$Configuration|$Platform' could not be read; nothing was switched: $gaps"
+                code    = 'BUILD_SELECTION_UNKNOWN'
+                hint    = (Get-TcErrorHint -Code 'BUILD_SELECTION_UNKNOWN')
+            }
+            return $out
+        }
+    }
+
     if ($candidates.Count -eq 0 -and -not $alreadyActive) {
         $availText = if ($available.Count -gt 0) { "'" + ($available -join "', '") + "'" }
         elseif (-not $res.PlatformMapReliable) { '(not readable: data.platformMapReliable = false, see platformMapReason)' }
@@ -228,10 +250,6 @@
     # --- build selection (#67): before Activate; a candidate that would change it is not used ---
     $targetLabel = "$Configuration|$Platform"
     $beforeLabel = if ([string]::IsNullOrWhiteSpace([string]$before.configuration)) { [string]$before.platform } else { "$($before.configuration)|$($before.platform)" }
-    # guard (#67): an earlier switch left the IDE at a configuration with a changed build selection
-    # and could not switch back; switching to the configuration it came from is always allowed
-    $guard = Get-TcBuildSelectionGuard
-    $returning = Test-TcBuildSelectionGuardTarget -Guard $guard -Configuration $Configuration -Platform $Platform
     $selState = Get-TcBuildSelectionState -ConfigurationLabel $beforeLabel
     $selByIndex = @{}
     $excluded = @()
@@ -344,6 +362,7 @@
     try { $prevCom = Invoke-TcComRetry -MaxRetries 2 -OperationName 'SolutionBuild.ActiveConfiguration' -ScriptBlock { $script:TcDte.Solution.SolutionBuild.ActiveConfiguration } }
     catch { $prevCom = $null }
 
+    $TcContextRereadBudget = @{ Watch = [System.Diagnostics.Stopwatch]::StartNew(); LimitMs = 20000 }
     $after = $before
     $tried = @()
     $activateError = $null
@@ -728,6 +747,8 @@ function Get-TcBuildSelectionState {
     $plcList = @()
     try { $plcList = @(Get-TcPlcProjectList -SysManager $sm) }
     catch { $out.Error = (New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'BUILD_SELECTION_UNKNOWN' -MessagePrefix 'PLC project list (TIPC) not readable').error; return $out }
+    $noName = Get-TcUnnamedPlcNodeText -PlcList $plcList
+    if ($null -ne $noName) { $out.Error = & $unknown $noName; return $out }
     # #67 N3: Disabled $null (not readable) is never taken as enabled here
     $noDis = @($plcList | Where-Object { $_.disabled -isnot [bool] })
     if ($noDis.Count -gt 0) { $out.Error = & $unknown "Disabled of PLC tree item(s) $(($noDis | ForEach-Object { "'$($_.name)'" }) -join ', ') not readable"; return $out }
@@ -759,6 +780,23 @@ function Get-TcBuildSelectionState {
     }
     $out.Entries = $list
     $out
+}
+
+function Get-TcUnnamedPlcNodeText {
+    # $null, or how many PLC tree items came without a tree path (#363; not "found 0 times").
+    param([object[]]$PlcList)
+    $l = @($PlcList)
+    $pos = @(for ($i = 0; $i -lt $l.Count; $i++) { if ([string]::IsNullOrWhiteSpace([string]$l[$i].nodePath)) { $i + 1 } })
+    if ($pos.Count -eq 0) { return $null }
+    "TIPC 有 $($pos.Count) 個 PLC 節點讀不到名稱(第 $($pos -join '、') 個)"
+}
+
+function Get-TcConfigurationItemGaps {
+    # Get-TcContextGaps text of Get-TcSolutionConfigurations items ($null = every configuration and context has a name).
+    param([object[]]$Items)
+    (Get-TcContextGaps -IgnoreShouldBuild -Rows @(@($Items) | ForEach-Object {
+                [PSCustomObject]@{ Index = $_.Index; Name = [string]$_.Name; Com = $true; ContextsRead = ($_.ContextsRead -ne $false); Contexts = @($_.Contexts) }
+            })).Text
 }
 
 function Compare-TcBuildSelection {
@@ -835,6 +873,8 @@ function Test-TcBuildSelectionAfter {
         if ($null -eq $sm) { return [PSCustomObject]@{ Error = 'the TwinCAT project (ITcSysManager) is not readable'; ErrorCode = 'BUILD_SELECTION_UNKNOWN'; ErrorHint = $null; Changes = @() } }
         try { $plcList = @(Get-TcPlcProjectList -SysManager $sm) }
         catch { return (& $fail $_ 'PLC project list (TIPC) not readable') }
+        $noName = Get-TcUnnamedPlcNodeText -PlcList $plcList
+        if ($null -ne $noName) { return [PSCustomObject]@{ Error = $noName; ErrorCode = 'BUILD_SELECTION_UNKNOWN'; ErrorHint = $null; Changes = @() } }
     }
     $problems = @()
     $changes = @()

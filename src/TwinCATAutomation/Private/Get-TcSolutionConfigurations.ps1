@@ -52,6 +52,8 @@
                             'anchor-mismatch'  ActiveConfig not readable, or the .sln row at
                                                the active configuration's index differs from it
                           $null on every item when the .sln was used or not needed.
+        Read with Read-TcSolutionContexts (#363): repeated while a name or value is missing; what is
+        still missing after 30 s stays '' / $null in the items (Get-TcConfigurationItemGaps).
         Throws on a COM failure (mapped by Invoke-TcComRetry: IDE_BUSY, IDE_CRASHED ...).
     .OUTPUTS
         [PSCustomObject[]] @{ Index (0-based); Name; SolutionPlatform;
@@ -60,6 +62,7 @@
                 'anchor-mismatch'; the same on every item);
             Contexts = @(@{ ProjectName; ConfigurationName; PlatformName;
                 ShouldBuild ($true / $false, or $null when it was not read as a bool) });
+            ContextsRead ($false: SolutionContexts could not be read, Contexts is then empty);
             Com (the SolutionConfiguration COM object, for Activate()) }
     #>
     [CmdletBinding()]
@@ -67,35 +70,8 @@
 
     if ($null -eq $script:TcDte) { return @() }
 
-    # Invoke-TcComRetry hands the array back as ONE object (Write-Output -NoEnumerate).
-    $raw = Invoke-TcComRetry -OperationName 'SolutionConfigurations' -ScriptBlock {
-        $list = New-Object System.Collections.ArrayList
-        $i = 0
-        foreach ($cfg in $script:TcDte.Solution.SolutionBuild.SolutionConfigurations) {
-            $cfgName = $null
-            $cfgPlatform = $null
-            try { $cfgName = [string]$cfg.Name } catch { $cfgName = $null }
-            try { $cfgPlatform = [string]$cfg.PlatformName } catch { $cfgPlatform = $null }
-            $ctxList = New-Object System.Collections.ArrayList
-            try {
-                foreach ($ctx in $cfg.SolutionContexts) {
-                    $pn = $null; $cn = $null; $pl = $null; $sb = $null
-                    try { $pn = [string]$ctx.ProjectName } catch { }
-                    try { $cn = [string]$ctx.ConfigurationName } catch { }
-                    try { $pl = [string]$ctx.PlatformName } catch { }
-                    # only a real bool (#67 M1): [bool]$null would read a failed getter as False
-                    try { $v = $ctx.ShouldBuild; if ($v -is [bool]) { $sb = $v } } catch { }
-                    $null = $ctxList.Add([PSCustomObject]@{ ProjectName = $pn; ConfigurationName = $cn; PlatformName = $pl; ShouldBuild = $sb })
-                }
-            }
-            catch { }
-            $null = $list.Add([PSCustomObject]@{ Index = $i; Name = $cfgName; PlatformName = $cfgPlatform; Contexts = $ctxList.ToArray(); Com = $cfg })
-            $i++
-        }
-        Write-Output -NoEnumerate $list.ToArray()
-    }
-    $items = @()
-    foreach ($r in $raw) { $items += $r }
+    # Count + Item(i), read again while anything is missing (#363); what is still missing stays $null in the items
+    $items = @((Read-TcSolutionContexts -Scope All -MaxMs 30000 -MaxRetries 5 -OperationName 'SolutionConfigurations').Rows)
 
     # .sln SolutionConfigurationPlatforms, only read when a PlatformName is missing.
     $slnRows = $null
@@ -137,7 +113,8 @@
         if ($null -ne $anchor.ActiveCom) {
             $idx = @($items | Where-Object { [object]::ReferenceEquals($_.Com, $anchor.ActiveCom) } | ForEach-Object { $_.Index })
             if ($idx.Count -ne 1) {
-                $sig = Get-TcConfigSignature -Name ([string]$anchor.ActiveCom.Name) -Contexts @(Get-TcComContexts -Config $anchor.ActiveCom)
+                $ar = (Read-TcSolutionContexts -Scope Config -Config $anchor.ActiveCom -MaxMs 5000 -OperationName 'ActiveConfiguration.SolutionContexts').Rows[0]
+                $sig = Get-TcConfigSignature -Name $ar.Name -Contexts @($ar.Contexts)
                 $idx = @($items | Where-Object { (Get-TcConfigSignature -Name $_.Name -Contexts $_.Contexts) -eq $sig } | ForEach-Object { $_.Index })
             }
         }
@@ -159,6 +136,7 @@
             SolutionPlatformSource = $src
             SlnUnusableReason      = $slnReason
             Contexts               = @($it.Contexts)
+            ContextsRead           = $it.ContextsRead
             Com                    = $it.Com
         }
     }
@@ -197,24 +175,6 @@ function Get-TcSlnConfigurationPlatforms {
     }
     if (-not $found) { return $null }
     Write-Output -NoEnumerate $rows.ToArray()
-}
-
-function Get-TcComContexts {
-    # SolutionContexts of a COM SolutionConfiguration as plain objects (never throws).
-    param($Config)
-    $list = New-Object System.Collections.ArrayList
-    try {
-        foreach ($ctx in $Config.SolutionContexts) {
-            $pn = $null; $cn = $null; $pl = $null; $sb = $null
-            try { $pn = [string]$ctx.ProjectName } catch { }
-            try { $cn = [string]$ctx.ConfigurationName } catch { }
-            try { $pl = [string]$ctx.PlatformName } catch { }
-            try { $v = $ctx.ShouldBuild; if ($v -is [bool]) { $sb = $v } } catch { }
-            $null = $list.Add([PSCustomObject]@{ ProjectName = $pn; ConfigurationName = $cn; PlatformName = $pl; ShouldBuild = $sb })
-        }
-    }
-    catch { }
-    Write-Output -NoEnumerate $list.ToArray()
 }
 
 function Get-TcConfigSignature {

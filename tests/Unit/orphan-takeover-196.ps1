@@ -91,6 +91,7 @@ function Restart-Module {
         $script:TcLaunchPendingWaitSec = 1
         $script:TcLaunchRotWaitSec = 0
         $script:TcSysManagerRetryMs = 20   # #241: an ITcSysManager probe that finds none waits 20 ms, not 1 s
+        $script:TcConnectLoadTimeScale = 0.002   # #363: these mocks have no SolutionContexts: the wait ends with a warning after 0.18 s, not 90 s
         $script:UnitNewFakeDte = $NewFakeDte; $script:UnitNewRotEntry = $NewRotEntry
         $script:UnitOrigComRetry = ${function:Invoke-TcComRetry}
         function script:Test-TcProgIdRegistered { [CmdletBinding()] param([string]$ProgId) $true }

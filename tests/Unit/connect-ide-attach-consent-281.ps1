@@ -36,6 +36,7 @@ $ErrorActionPreference = 'Stop'
 $env:TCAUTO_OWNER_ID = 'owner-281'
 Import-Module (Join-Path $PSScriptRoot '..\..\src\TwinCATAutomation\TwinCATAutomation.psm1') -Force -WarningAction SilentlyContinue
 $mod = Get-Module TwinCATAutomation
+& $mod { $script:TcConnectLoadTimeScale = 0.002 }   # #363: these mocks have no SolutionContexts: the wait ends with a warning after 0.18 s, not 90 s
 $fail = 0
 function Check([string]$Name, [bool]$Ok, [string]$Detail) {
     if ($Detail.Length -gt 700) { $Detail = $Detail.Substring(0, 700) }

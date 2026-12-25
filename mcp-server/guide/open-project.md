@@ -9,6 +9,7 @@
 6. Finish: `DisconnectIde` (`Quit=true` only for an IDE this session launched).
 
 ## When it fails
+- `data.solutionLoadWarning` of `ConnectIde` / `OpenProject` (success=true): the solution is open but was not read completely in time. Go on; `SetTarget` / `BuildProject` read it again and refuse if it is still incomplete.
 - `IDE_ATTACH_CONSENT_REQUIRED`: the IDE is not TcAuto's (the user opened it, or it already has the .sln open). Ask the user; yes -> `ConnectIde ProcessId=<pid>` (plus `SolutionPath`); no -> the user closes that solution, then `ConnectIde SolutionPath`. Never start a second IDE for the same solution.
 - `IDE_MODAL_DIALOG` / `MODAL_SCAN_INCOMPLETE` / `IDE_BUSY`: `GetIdeModalDialog`; a dialog with one OK button you may close, anything with a choice: report it.
 - `BRIDGE_TIMEOUT` of `ConnectIde` (slow cold start): call `ConnectIde` again with the same parameters.

@@ -162,15 +162,16 @@ function Invoke-Wait([int]$TimeoutSec, [switch]$Detect) {
 # constants they replaced), only the .psm1 assigns them, Get-TcTimeScale gives 1.0 for anything but a
 # number in (0, 1], and the knobs really drive the waits (default = real seconds). The busy mock is the
 # RPC_E_CALL_REJECTED HResult Invoke-TcComRetry already classifies; no TwinCAT behaviour is asserted.
-$v = & $mod { [PSCustomObject]@{ Delay = $script:TcComRetryDelayMs; SysMgr = $script:TcSysManagerRetryMs; Ads = $script:TcAdsWaitTimeScale; Reset = $script:TcResetTimeScale } }
+$v = & $mod { [PSCustomObject]@{ Delay = $script:TcComRetryDelayMs; SysMgr = $script:TcSysManagerRetryMs; Ads = $script:TcAdsWaitTimeScale; Reset = $script:TcResetTimeScale; Reread = $script:TcContextRereadTimeScale; Load = $script:TcConnectLoadTimeScale } }
 Check '#241 default TcComRetryDelayMs 1000 (busy backoff 1, 2, 4, 8 s)' ($v.Delay -is [int] -and $v.Delay -eq 1000) "$($v.Delay)"
 Check '#241 default TcSysManagerRetryMs 1000 (Connect-TcIde ITcSysManager probes 1 s apart)' ($v.SysMgr -is [int] -and $v.SysMgr -eq 1000) "$($v.SysMgr)"
 Check '#241 default TcAdsWaitTimeScale / TcResetTimeScale 1.0' ($v.Ads -is [double] -and $v.Ads -eq 1.0 -and $v.Reset -is [double] -and $v.Reset -eq 1.0) "$($v.Ads) / $($v.Reset)"
+Check '#363 default TcContextRereadTimeScale / TcConnectLoadTimeScale 1.0' ($v.Reread -is [double] -and $v.Reread -eq 1.0 -and $v.Load -is [double] -and $v.Load -eq 1.0) "$($v.Reread) / $($v.Load)"
 # #251: the "only the .psm1 assigns the knobs" guard parses every .ps1 / .psm1 below src/ and
 # mcp-server/ (recursive) with the PowerShell AST, so it also sees compound assignments (*=, ++),
 # typed assignments, Set-Variable / New-Variable (and the aliases sv / nv) naming a knob, and a knob
 # passed as [ref]. The self-test below plants each form in a temp folder first.
-$knobNames = @('TcComRetryDelayMs', 'TcSysManagerRetryMs', 'TcAdsWaitTimeScale', 'TcResetTimeScale')
+$knobNames = @('TcComRetryDelayMs', 'TcSysManagerRetryMs', 'TcAdsWaitTimeScale', 'TcResetTimeScale', 'TcContextRereadTimeScale', 'TcConnectLoadTimeScale')
 function Test-KnobVariable($Ast, [string[]]$Names) {
     while ($Ast -is [System.Management.Automation.Language.AttributedExpressionAst]) { $Ast = $Ast.Child }   # [double]$x, [ref]$x
     $Ast -is [System.Management.Automation.Language.VariableExpressionAst] -and $Names -contains ($Ast.VariablePath.UserPath -replace '^(script|global|local|private):', '')

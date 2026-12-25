@@ -292,7 +292,7 @@ $sol | Add-Member -NotePropertyName Saved -NotePropertyValue $true   # #175: rea
 $solProjects = [PSCustomObject]@{ Count = 1 }
 $solProjects | Add-Member -MemberType ScriptMethod -Name Item -Value { param($i) [PSCustomObject]@{ Name = 'Demo'; UniqueName = 'Demo\Demo.tsproj'; Object = $null } }
 $sol | Add-Member -NotePropertyName Projects -NotePropertyValue $solProjects
-$sol | Add-Member -NotePropertyName SolutionBuild -NotePropertyValue ([PSCustomObject]@{ ActiveConfiguration = [PSCustomObject]@{ Name = 'Release' } })
+$sol | Add-Member -NotePropertyName SolutionBuild -NotePropertyValue ([PSCustomObject]@{ ActiveConfiguration = [PSCustomObject]@{ Name = 'Release' }; SolutionConfigurations = @([PSCustomObject]@{ Name = 'Release'; SolutionContexts = @() }) })   # #363: the reset also reads the contexts of all configurations
 $docs = [PSCustomObject]@{ Count = 1 }
 # #175: Reset-TcSolution reads Document.Saved of every open document (all saved here)
 $docs | Add-Member -MemberType ScriptMethod -Name Item -Value { param($i) [PSCustomObject]@{ FullName = 'C:\mock\MAIN.TcPOU'; Saved = $true } }

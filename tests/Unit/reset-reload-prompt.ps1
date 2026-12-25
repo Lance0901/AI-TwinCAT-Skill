@@ -120,6 +120,7 @@ function Reset-World {
         NoScanFlags = [System.Collections.Generic.List[string]]::new(); ScanIncomplete = 0; ScanIncompleteAfterYes = 0; ChainAfterYes = 0; AfterConnect = [System.Collections.Generic.List[object]]::new(); ConnectDialogs = [System.Collections.Generic.List[object]]::new()
         AfterYes = [System.Collections.Generic.List[object]]::new(); ScanQueue = [System.Collections.Generic.List[string]]::new(); ScanPids = [System.Collections.Generic.List[string]]::new(); CleanScanSinceYes = $true; Violations = [System.Collections.Generic.List[string]]::new() }
     Remove-Item -Path (Join-Path $env:TCAUTO_STATE_DIR 'build-required.json*') -Force -ErrorAction SilentlyContinue
+    $global:W.CtxReads = [System.Collections.Generic.List[bool]]::new(); $global:W.CtxDefault = $true   # #363
     & $mod { $script:TcBuildRequiredLocal = @{} }
 }
 # Load state of a solution mock (#135 F5): IsOpen, Projects (1 project, .Object $null so
@@ -145,7 +146,12 @@ function Add-LoadState {
             if ($null -ne $global:W.DialogAtLoadPoll) { $global:W.Dialog = $global:W.DialogAtLoadPoll; $global:W.DialogAtLoadPoll = $null }
             return $null
         }
-        [PSCustomObject]@{ ActiveConfiguration = [PSCustomObject]@{ Name = 'Release' } }
+        # #363: contexts of all configurations. W.CtxReads: per read of the list $true = complete, $false = one context is $null
+        # (measured 2026-12-25, 4026 VS2022: $null items while the solution loads); when used up: W.CtxDefault
+        $ok = if ($global:W.CtxReads.Count -gt 0) { $v = $global:W.CtxReads[0]; $global:W.CtxReads.RemoveAt(0); $v } else { $global:W.CtxDefault }
+        $cx = [PSCustomObject]@{ ProjectName = 'Demo\Demo.tsproj'; ConfigurationName = 'Release'; PlatformName = 'TwinCAT OS (x64)'; ShouldBuild = $true }
+        $cfg = [PSCustomObject]@{ Name = 'Release'; PlatformName = 'TwinCAT OS (x64)'; SolutionContexts = $(if ($ok) { @($cx) } else { @($cx, $null) }) }
+        [PSCustomObject]@{ ActiveConfiguration = $cfg; SolutionConfigurations = @($cfg) }
     }
 }
 $sol = [PSCustomObject]@{ Mock = $true }
@@ -444,6 +450,25 @@ try {
     $global:W.CrashOnLoad = $true
     $r = Start-Reset -ModulePath $sln -Params @{ DiscardProjectChanges = $true }
     Check 'L4 IDE_CRASHED during the readback -> IDE_CRASHED (not SOLUTION_RELOAD_INCOMPLETE), at once, recorded' ((-not $r.success) -and $r.error.code -eq 'IDE_CRASHED' -and $r.data.loadCheck.complete -eq $false -and $r.data.loadCheck.polls -eq 1 -and $global:LastSec -lt 3 -and [string]$r.data.buildRequired -like '*solution reopened from disk*') ("{0:N1}s {1} | {2}" -f $global:LastSec, (Get-LogText), (J $r))
+
+    # L4b (#363): contexts. SolutionBuild is read twice per poll (load state, contexts), so each value is given twice
+    $loadRead = { param($reads, [bool]$default)
+        $global:W.CtxReads.Clear(); foreach ($x in $reads) { $global:W.CtxReads.Add($x); $global:W.CtxReads.Add($x) }; $global:W.CtxDefault = $default }
+    Reset-World -Dialog $fileDlg
+    & $loadRead @($true, $false) $true
+    $r = Start-Reset -ModulePath $sln -Params @{ DiscardProjectChanges = $true }
+    Check 'L4b contexts complete, incomplete, then complete: only two complete reads in a row end the wait (4 polls)' ($r.success -and $r.data.loadCheck.complete -eq $true -and $r.data.loadCheck.contextsComplete -eq $true -and $r.data.loadCheck.polls -eq 4 -and $null -eq $r.data.PSObject.Properties['solutionContextsWarning']) (J $r.data.loadCheck)
+    Reset-World -Dialog $fileDlg
+    & $loadRead @() $false
+    $r = Invoke-WithResetScale $RS { Start-Reset -ModulePath $sln -Params @{ DiscardProjectChanges = $true } -TimeoutSec 5 }
+    Check 'L4c contexts incomplete until the end: success (the solution is loaded) + solutionContextsWarning' ($r.success -and $r.data.loadCheck.complete -eq $true -and $r.data.loadCheck.contextsComplete -eq $false -and [string]$r.data.solutionContextsWarning -match "有 1 筆 context 讀不到名稱\(#0 'Release' 第 2 筆\)") ("{0:N1}s {1} | {2}" -f $global:LastSec, $r.error.code, (J $r.data))
+    # Connect-TcIde / Open-TcProject wait through Get-TcSolutionLoadWarning
+    foreach ($ok in @($true, $false)) {
+        Reset-World
+        $global:W.CtxDefault = $ok
+        $lw = & $mod { param($s) $script:TcConnectLoadTimeScale = 0.01; try { Get-TcSolutionLoadWarning -SolutionPath $s -TimeoutSec 20 } finally { $script:TcConnectLoadTimeScale = 1.0 } } $sln
+        Check "L4d Get-TcSolutionLoadWarning, contexts complete=${ok}: warning only when they are not" ($null -eq $lw.Crashed -and $lw.ContextsComplete -eq $ok -and ($null -eq $lw.Warning) -eq $ok -and ($ok -or $lw.Warning -match '讀不到名稱')) (J $lw)
+    }
 
     # L5 (review S2): a solution without a TwinCAT project (no .tsproj, no ITcSysManager) is not a regression
     Reset-World -Dialog $fileDlg

@@ -42,18 +42,35 @@ function Get-TcPlcProjectList {
     $sm = $SysManager
     $tipc = Invoke-TcComRetry -OperationName 'LookupTreeItem TIPC' -ScriptBlock { Write-Output -NoEnumerate $sm.LookupTreeItem('TIPC') }
     if ($null -eq $tipc) { return @() }
-    $count = [int](Invoke-TcComRetry -OperationName 'TIPC.ChildCount' -ScriptBlock { $tipc.ChildCount })
+    # #363: a read that ends without an error but with nothing (an IDE that is still loading) is repeated, 5 s for the whole list
+    $limitMs = Get-TcRereadLimitMs -MaxMs 5000
+    $pauseMs = [int][math]::Max(1, 500 * (Get-TcTimeScale -Value $script:TcContextRereadTimeScale))
+    $rereadSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $count = $null
+    while ($true) {
+        $count = Invoke-TcComRetry -OperationName 'TIPC.ChildCount' -ScriptBlock { Read-TcComValue -Object $tipc -Name 'ChildCount' }
+        if ($null -ne $count) { break }
+        # not 0: that would say "no PLC project"
+        if ($rereadSw.ElapsedMilliseconds + $pauseMs -gt $limitMs) { throw 'TIPC.ChildCount could not be read' }
+        Start-Sleep -Milliseconds $pauseMs
+    }
 
     $list = @()
-    for ($i = 1; $i -le $count; $i++) {
-        $info = Invoke-TcComRetry -OperationName "TIPC.Child($i)" -ScriptBlock {
-            $n = $tipc.Child($i)
-            $xml = $null
-            try { $xml = [string]$n.ProduceXml($false) } catch { $xml = $null }
-            # not readable -> $null (#67 N3), never 0 (= enabled); [int]$null would be 0
-            $dis = $null
-            try { $v = $n.Disabled; if ($null -ne $v) { $dis = [int]$v } } catch { $dis = $null }
-            @{ Name = [string]$n.Name; Path = [string]$n.PathName; Xml = $xml; Disabled = $dis }
+    for ($i = 1; $i -le [int]$count; $i++) {
+        while ($true) {
+            $info = Invoke-TcComRetry -OperationName "TIPC.Child($i)" -ScriptBlock {
+                $n = $tipc.Child($i)
+                $xml = $null
+                if ($null -ne $n) { try { $xml = [string]$n.ProduceXml($false) } catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; $xml = $null } }
+                # not readable -> $null (#67 N3), never 0 (= enabled); [int]$null would be 0
+                $dis = $null
+                $v = Read-TcComValue -Object $n -Name 'Disabled'
+                if ($null -ne $v) { try { $dis = [int]$v } catch { $dis = $null } }
+                @{ Name = [string](Read-TcComValue -Object $n -Name 'Name'); Path = [string](Read-TcComValue -Object $n -Name 'PathName'); Xml = $xml; Disabled = $dis }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($info.Path) -and $null -ne $info.Disabled) { break }
+            if ($rereadSw.ElapsedMilliseconds + $pauseMs -gt $limitMs) { break }
+            Start-Sleep -Milliseconds $pauseMs
         }
         $port = $null
         if (-not [string]::IsNullOrWhiteSpace($info.Xml)) {

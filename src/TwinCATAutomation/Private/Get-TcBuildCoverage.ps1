@@ -26,24 +26,7 @@ function Get-TcBuildCoverage {
 
     $result = @{ configuration = $null; error = $null; projects = @() }
     try {
-        $rows = Invoke-TcComRetry -MaxRetries 3 -OperationName 'SolutionBuild.ActiveConfiguration.SolutionContexts' -ScriptBlock {
-            $ac = $script:TcDte.Solution.SolutionBuild.ActiveConfiguration
-            $out = @()
-            $out += ,@{ Kind = 'config'; Name = [string]$ac.Name; Platform = $(try { [string]$ac.PlatformName } catch { '' }) }
-            foreach ($ctx in $ac.SolutionContexts) {
-                # only a real bool (#67 M1); anything else stays $null (status 'unreadable')
-                $sbv = $null
-                try { $v = $ctx.ShouldBuild; if ($v -is [bool]) { $sbv = $v } } catch { $sbv = $null }
-                $out += ,@{
-                    Kind          = 'ctx'
-                    ProjectName   = [string]$ctx.ProjectName
-                    Configuration = [string]$ctx.ConfigurationName
-                    Platform      = [string]$ctx.PlatformName
-                    ShouldBuild   = $sbv
-                }
-            }
-            Write-Output -NoEnumerate $out
-        }
+        $read = Read-TcSolutionContexts -Scope Active -MaxMs 15000 -OperationName 'SolutionBuild.ActiveConfiguration.SolutionContexts'
     }
     catch {
         if ($_.Exception.Message -match 'IDE_CRASHED|IDE_MODAL_DIALOG') { throw }
@@ -51,29 +34,29 @@ function Get-TcBuildCoverage {
         return $result
     }
 
+    $row = $read.Rows[0]
+    # SolutionConfiguration2.PlatformName is the SOLUTION platform
+    # (https://learn.microsoft.com/en-us/dotnet/api/envdte80.solutionconfiguration2?view=visualstudiosdk-2022);
+    # it is non-empty in TcXaeShell.DTE.15.0 and $null through the PowerShell COM binder in
+    # VisualStudio.DTE.17.0 (VS2022) (measured 2026-10-22, TwinCAT 3.1.4026.22, same reading
+    # as Get-TcSolutionPlatform 'PlatformName'); then only the name is kept.
+    # The platform of the PLC contexts is NOT used for the label: that is the project
+    # platform ('TwinCAT OS (ARMT2)' under solution 'TwinCAT OS (x64)', #58).
+    # Build-TcProject reports the solution configuration from Get-TcSolutionPlatform.
+    if (-not [string]::IsNullOrWhiteSpace($row.Name)) {
+        $result.configuration = if ([string]::IsNullOrWhiteSpace($row.PlatformName)) { $row.Name } else { "$($row.Name)|$($row.PlatformName)" }
+    }
+    # #363: a context without a name may be a PLC project: the list is not known (it was dropped silently before)
+    if ($null -ne $read.Gaps.Text) { $result.error = "active configuration: $($read.Gaps.Text)"; return $result }
+
     $projects = @()
-    foreach ($r in @($rows)) {
-        if ($r.Kind -eq 'config') {
-            # SolutionConfiguration2.PlatformName is the SOLUTION platform
-            # (https://learn.microsoft.com/en-us/dotnet/api/envdte80.solutionconfiguration2?view=visualstudiosdk-2022);
-            # it is non-empty in TcXaeShell.DTE.15.0 and $null through the PowerShell COM binder in
-            # VisualStudio.DTE.17.0 (VS2022) (measured 2026-10-22, TwinCAT 3.1.4026.22, same reading
-            # as Get-TcSolutionPlatform 'PlatformName'); then only the name is kept.
-            # The platform of the PLC contexts is NOT used for the label: that is the project
-            # platform ('TwinCAT OS (ARMT2)' under solution 'TwinCAT OS (x64)', #58).
-            # Build-TcProject reports the solution configuration from Get-TcSolutionPlatform.
-            $result.configuration = $r.Name
-            if (-not [string]::IsNullOrWhiteSpace($r.Name) -and -not [string]::IsNullOrWhiteSpace($r.Platform)) {
-                $result.configuration = "$($r.Name)|$($r.Platform)"
-            }
-            continue
-        }
+    foreach ($r in @($row.Contexts)) {
         if ($r.ProjectName -notmatch '(?i)\.plcproj$') { continue }
         $projects += [PSCustomObject]@{
             name          = [IO.Path]::GetFileNameWithoutExtension($r.ProjectName)
             uniqueName    = $r.ProjectName
-            configuration = $r.Configuration
-            platform      = $r.Platform
+            configuration = $r.ConfigurationName
+            platform      = $r.PlatformName
             shouldBuild   = $r.ShouldBuild
             status        = if ($null -eq $r.ShouldBuild) { 'unreadable' } elseif ($r.ShouldBuild) { 'pending' } else { 'skipped' }
         }
