@@ -180,6 +180,14 @@ $global:T.Sm = $sm
             $rt = Join-Path $root '_Config\RT'; $null = New-Item -ItemType Directory -Path $rt -Force
             [System.IO.File]::WriteAllText((Join-Path $rt 'FastTask.xti'), $(if ($global:T.SaveMode -eq 'separate-badxml') { '<TcSmItem>' } else { '<TcSmItem><Task><Name>Other</Name></Task></TcSmItem>' }))
         }
+        if ($null -ne $global:T.TaskFiles) {
+            # own files of the task: relative path -> task name inside; $global:T.TaskRefs = the File attributes
+            [System.IO.File]::WriteAllText($ts, '<TcSmProject><Project><System><Tasks><Task Id="1"><Name>PlcTask</Name></Task>' + ((@($global:T.TaskRefs) | ForEach-Object { "<Task File=`"$_`" />" }) -join '') + '</Tasks></System></Project></TcSmProject>')
+            foreach ($f in $global:T.TaskFiles.Keys) {
+                $full = Join-Path $root $f; $null = New-Item -ItemType Directory -Path (Split-Path -Parent $full) -Force
+                [System.IO.File]::WriteAllText($full, "<TcSmItem><Task><Name>$($global:T.TaskFiles[$f])</Name></Task></TcSmItem>")
+            }
+        }
         # the .plcproj lists a <Compile Include> for every PLC task in memory ('stale': a removed one stays)
         $tasks = @($global:T.Nodes.Values | Where-Object { $_.ItemType -eq 621 } | ForEach-Object { $_.Name })
         if ($global:T.SaveMode -eq 'no-tsproj-stale') { $tasks = @($tasks + @($global:T.StaleTasks)) + @($tasks); $global:T.StaleTasks = @($tasks | Select-Object -Unique) }
@@ -260,6 +268,30 @@ try {
     Reset-Mock; Reset-BuildRequired; $global:T.SaveMode = 'separate-noname'
     $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
     Check 'save-verify own file read, without the task -> still rolled back' ($r.error.code -eq 'TASK_VERIFY_FAILED' -and $r.data.step -eq 'save-verify' -and $r.data.rolledBack -and -not $global:T.Nodes.ContainsKey('TIRT^FastTask')) "$(J $r.data)"
+    # several files of the task's name: the one the .tsproj means decides, never the first one found
+    $own = @(
+        @{ N = 'wrong file first below _Config'; Refs = @('FastTask.xti'); Files = @{ '_Config\A\FastTask.xti' = 'Other'; '_Config\RT\FastTask.xti' = 'FastTask' }; Want = 'kept' }
+        @{ N = 'wrong file next to the .tsproj'; Refs = @('FastTask.xti'); Files = @{ 'FastTask.xti' = 'Other'; '_Config\RT\FastTask.xti' = 'FastTask' }; Want = 'kept' }
+        @{ N = 'right file first, still not unique'; Refs = @('FastTask.xti'); Files = @{ '_Config\A\FastTask.xti' = 'FastTask'; '_Config\RT\FastTask.xti' = 'Other' }; Want = 'kept' }
+        @{ N = 'two references of that name'; Refs = @('_Config\RT\FastTask.xti', '_Config\A\FastTask.xti'); Files = @{ '_Config\A\FastTask.xti' = 'Other'; '_Config\RT\FastTask.xti' = 'FastTask' }; Want = 'kept' }
+        @{ N = 'folder that cannot be listed'; Refs = @('FastTask.xti'); Files = @{ 'FastTask.xti' = 'Other'; '_Config\RT\FastTask.xti' = 'FastTask' }; Want = 'kept'; Deny = $true }
+        @{ N = 'reference with its folder below _Config'; Refs = @('RT\FastTask.xti'); Files = @{ '_Config\A\FastTask.xti' = 'Other'; '_Config\RT\FastTask.xti' = 'FastTask' }; Want = '_Config\RT\FastTask.xti' }
+        @{ N = 'reference relative to the .tsproj'; Refs = @('_Config/RT/FastTask.xti'); Files = @{ '_Config\A\FastTask.xti' = 'Other'; '_Config\RT\FastTask.xti' = 'FastTask' }; Want = '_Config\RT\FastTask.xti' }
+        @{ N = 'reference with folder, that file has another task'; Refs = @('RT\FastTask.xti'); Files = @{ '_Config\A\FastTask.xti' = 'FastTask'; '_Config\RT\FastTask.xti' = 'Other' }; Want = 'rollback' }
+    )
+    foreach ($c in $own) {
+        Reset-Mock; Reset-BuildRequired; $global:T.TaskRefs = $c.Refs; $global:T.TaskFiles = $c.Files
+        if ($c.Deny) { & $mod { function script:Get-ChildItem { [CmdletBinding()] param($LiteralPath, [switch]$Recurse, [switch]$File, $Filter) Write-Error 'Access denied (mock)' } } }
+        try { $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false }
+        finally { if ($c.Deny) { . $mod { Remove-Item function:Get-ChildItem } }; $global:T.TaskFiles = $null; Remove-Item -LiteralPath (Join-Path $Root 'FastTask.xti') -Force -ErrorAction SilentlyContinue }
+        $deletes = @(Get-Writes | Where-Object { $_ -like 'DeleteChild*' }).Count
+        $ok = switch ($c.Want) {
+            'kept' { $r.error.code -eq 'TASK_VERIFY_FAILED' -and $r.data.step -eq 'save-verify' -and $r.data.rolledBack -eq $false -and (@($r.data.unreadable) -join ',') -eq '.tsproj TIRT task' -and $deletes -eq 0 -and @($global:T.Saves).Count -eq 1 -and $global:T.Nodes.ContainsKey('TIRT^FastTask') -and $global:T.Nodes.ContainsKey("$P^FastTask") }
+            'rollback' { $r.error.code -eq 'TASK_VERIFY_FAILED' -and $r.data.rolledBack -eq $true -and $deletes -eq 2 }
+            default { $r.success -and @($r.data.warnings | Where-Object { $_ -like "*$($c.Want)*" }).Count -eq 1 }
+        }
+        Check "own task file, $($c.N) -> $($c.Want)" ([bool]$ok) "$($r.error.message) deletes=$deletes $(J $r.data.warnings)"
+    }
     Reset-Mock; $global:T.SaveMode = 'ok'; $null = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
     $h = & $mod { param($p) Test-TcTsProjHasTask -Path $p -Name 'fasttask' } (Join-Path $Root 'Task.tsproj')
     Check 'P4 Test-TcTsProjHasTask: case-sensitive name' (-not $h.Found) "$($h | ConvertTo-Json -Compress)"

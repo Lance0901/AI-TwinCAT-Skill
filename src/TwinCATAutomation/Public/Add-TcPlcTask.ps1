@@ -1,7 +1,7 @@
 function Add-TcPlcTask {
     <#
     .SYNOPSIS
-        Adds a PLC task: a real-time task TIRT^<Name> with CycleTimeUs / Priority plus the PLC task object '<Plc> Project^<Name>' linked to it. Dry-run by default; rolls back what it created when a step fails.
+        Adds a PLC task: a real-time task TIRT^<Name> with CycleTimeUs / Priority plus the PLC task object '<Plc> Project^<Name>' linked to it. Dry-run by default; rolls back what it created when a step fails, keeps it when only the readback could not be done.
     .DESCRIPTION
         Two objects, created in this order (measured 2026-10-31 4026 VS2022 XAE 3.1.4026.18, self-built
         client, openspec/changes/complete-automation-interface/verification/phase2-probe.md 3.5):
@@ -22,10 +22,14 @@ function Add-TcPlcTask {
              verification/phase2-3.8.md P4). Invoke-TcPlcObjectSave (DTE Project.Save), then the project file
              (.plcproj) read back from disk must list <Compile Include="<Name>.TcTTO"> (else
              PROJECT_SAVE_FAILED / IDE_MODAL_DIALOG / PROJECT_SAVE_TIMEOUT, objects kept in XAE memory
-             as with Add-TcPou) and the .tsproj a <Task><Name><Name></Name> (else TASK_VERIFY_FAILED
-             step save-verify, rolled back, then saved again: the .plcproj read back must no longer
-             list <Name>.TcTTO, else data.rolledBack = false and data.diskState). A <Task File=...>
-             entry is read back from that file (not measured). data.projectSaved.
+             as with Add-TcPou) and the .tsproj a <Task><Name><Name></Name>. data.projectSaved. Else
+             TASK_VERIFY_FAILED step save-verify:
+             - the file was read and has no such task: rolled back, then saved again; the .plcproj read
+               back must no longer list <Name>.TcTTO, else data.rolledBack = false and data.diskState
+             - the file could not be read back (locked, no valid XML): both tasks are kept, no second
+               save, data.rolledBack = false, data.unreadable
+             A <Task File=...> entry is read back from that file (not measured); no such file, or several
+             files it can mean, counts as not read back.
              Add-TcTaskProgram / Remove-TcTaskProgram need no save: CreateChild / DeleteChild 650
              rewrite <task>.TcTTO on disk at once (measured 2026-10-31, phase2-probe.md 3.5).
         Each step uses the generic tree cmdlets with their backup, modal dialog check and readback.
@@ -34,13 +38,14 @@ function Add-TcPlcTask {
         VS2022 XAE 3.1.4026.18, self-built client, task 2.1);
         no TIRT task and no object below '<Plc> Project' with that name (case-insensitive), else
         TASK_ALREADY_EXISTS (data.existingIn; the hint differs when only TIRT has the name).
-        A failed step: what this call created is deleted again (Remove-TcTreeItem on the path the
+        A failed step (not a readback without a value: step verify / save-verify with data.unreadable, or an
+        exception after the create steps, keeps both tasks): what this call created is deleted again (Remove-TcTreeItem on the path the
         generic cmdlet reported as created (data.createdPath), PLC task first, -AllowNoExport because
         it is the object just created); when the PLC task cannot be deleted the TIRT task it is linked
         to is left alone (rollback code SKIPPED_DEPENDENT: delete the PLC task first). data.step,
         data.stepError, data.steps, data.rollback[] (path, removed, code, message), data.rolledBack;
         also on an exception. Code TASK_CREATE_FAILED
-        (step tirt-create / cycle-time / plc-create) or TASK_VERIFY_FAILED (step verify);
+        (step tirt-create / cycle-time / plc-create) or TASK_VERIFY_FAILED (step verify / save-verify);
         IDE_MODAL_DIALOG / IDE_BUSY / IDE_CRASHED / PLC_LOGGED_IN keep their code.
         DryRun (default true): nothing is created; data.plannedSteps, data.xml, data.cycleTime.
         BUILD_REQUIRED: recorded (code-changed) as soon as a CreateChild / ConsumeXml was called
