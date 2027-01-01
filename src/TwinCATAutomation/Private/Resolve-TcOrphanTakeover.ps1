@@ -163,7 +163,7 @@ function Resolve-TcOrphanTakeover {
         # No dialog right before this read (a modal is what makes a DTE call hang); a plain property
         # read like Get-TcDirtyDocuments (same accepted risk, CODING_STANDARDS 1). Unreadable = open.
         $docs = $null; $docError = $null
-        try { $docs = [int](Invoke-TcComRetry -MaxRetries 5 -TimeoutSec 30 -OperationName 'Empty orphan: DTE.Documents.Count' -ScriptBlock { $d = $c.Object.Documents; if ($null -eq $d) { throw 'DTE.Documents answered $null' }; [int]$d.Count }) }
+        try { $docs = [int](Invoke-TcComRetry -MaxRetries 5 -TimeoutSec 30 -OperationName 'Empty orphan: DTE.Documents.Count' -ScriptBlock { $d = Read-TcComValue -Object $c.Object -Name 'Documents'; if ($null -eq $d) { throw 'DTE.Documents answered $null' }; $k = Read-TcComValue -Object $d -Name 'Count'; if ($null -eq $k) { throw 'DTE.Documents.Count could not be read' }; [int]$k }) }
         catch { $docs = $null; $docError = $_.Exception.Message }
         if ($null -eq $docs -or $docs -gt 0) {
             $r = & $refuse 'documents-open' "the IDE (pid $procId) has $(if ($null -eq $docs) { "documents that cannot be counted ($docError)" } else { "$docs document(s) open" })" $other $rec
@@ -237,10 +237,16 @@ function Resolve-TcOrphanTakeover {
         # dialog that comes up between that scan and this read; it is not measured.
         try {
             $seen = Invoke-TcComRetry -MaxRetries 5 -TimeoutSec 30 -OperationName 'Orphan takeover: DTE.Version / Solution.FullName after the reload prompt' -ScriptBlock {
-                $ver = [string]$c.Object.Version
+                $ver = [string](Read-TcComValue -Object $c.Object -Name 'Version')
                 if ([string]::IsNullOrWhiteSpace($ver)) { throw 'DTE.Version is empty' }
-                $sol = $c.Object.Solution
-                if ($null -ne $sol) { [string]$sol.FullName } else { '' }
+                # '$sol.FullName' gives $null without an error when the IDE is busy, which read as "no solution open"
+                $sol = Read-TcComValue -Object $c.Object -Name 'Solution'
+                if ($null -eq $sol) { '' }
+                else {
+                    $full = Read-TcComValue -Object $sol -Name 'FullName'
+                    if ($null -eq $full) { throw 'Solution.FullName could not be read' }
+                    [string]$full
+                }
             }
         }
         catch { $seen = $null; $readError = $_.Exception.Message }
@@ -332,15 +338,17 @@ function Get-TcDirtyDocuments {
     if ($null -eq $Dte) { return @{ Documents = @(); Count = 0; Error = 'no DTE' } }
     try {
         $r = Invoke-TcComRetry -MaxRetries 5 -TimeoutSec $TimeoutSec -OperationName 'DTE.Documents (Document.Saved)' -ScriptBlock {
-            $docs = $Dte.Documents
+            $docs = Read-TcComValue -Object $Dte -Name 'Documents'
             if ($null -eq $docs) { throw 'DTE.Documents answered $null' }
-            $n = [int]$docs.Count
+            $n = Read-TcComValue -Object $docs -Name 'Count'   # '$docs.Count' gives $null (0 documents) when the IDE is busy
+            if ($null -eq $n) { throw 'DTE.Documents.Count could not be read' }
+            $n = [int]$n
             $dirty = [System.Collections.Generic.List[string]]::new()
             for ($i = 1; $i -le $n; $i++) {
                 $d = $docs.Item($i)
-                $saved = $d.Saved
+                $saved = Read-TcComValue -Object $d -Name 'Saved'
                 if ($null -eq $saved) { throw "Document.Saved of document $i could not be read" }
-                if (-not [bool]$saved) { $dirty.Add([string]$d.FullName) }
+                if (-not [bool]$saved) { $dirty.Add([string](Read-TcComValue -Object $d -Name 'FullName')) }
             }
             @{ Count = $n; Dirty = $dirty.ToArray() }
         }

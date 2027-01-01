@@ -89,13 +89,13 @@ function Export-TcTreeItem {
         $r = Resolve-TcTreeItem -SysManager $sm -Path $Path -Data $data
         if ($null -ne $r.Result) { return $r.Result }
         $item = $r.Item
-        $nodeName = try { [string]$item.Name } catch { Get-TcTreePathLeaf -Path $Path }
+        $nodeName = [string](Read-TcComValueRetry -Object $item -Name 'Name')
         if ([string]::IsNullOrEmpty($nodeName)) { $nodeName = Get-TcTreePathLeaf -Path $Path }
         $parentPath = Get-TcTreePathParent -Path $Path
         # A PLC folder below TIPC: XAE refuses any file name but .zip ("doesn't specify a zip
         # archive"); measured 2026-10-30 4026 VS2022 on a PLC folder (601) only, so only that type is
         # refused here; other TIPC nodes go to XAE as given.
-        $itemType = try { [int]$item.ItemType } catch { -1 }
+        $itemType = Get-TcTreeItemTypeNumber -Item $item
         if ($Path -like 'TIPC^*' -and $itemType -eq 601 -and [System.IO.Path]::GetExtension($FilePath) -ine '.zip') {
             $data | Add-Member -NotePropertyName reason -NotePropertyValue 'plc-requires-zip'
             $data | Add-Member -NotePropertyName itemType -NotePropertyValue $itemType

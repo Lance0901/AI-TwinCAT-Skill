@@ -257,7 +257,7 @@ function New-TcPlcObject {
         $d = $Declaration
         try {
             Invoke-TcComRetry -OperationName 'Set DeclarationText' -ScriptBlock { $item.DeclarationText = $d } | Out-Null
-            $decl = [string](Invoke-TcComRetry -OperationName 'Get DeclarationText' -ScriptBlock { $item.DeclarationText })
+            $decl = [string](Invoke-TcComRetry -OperationName 'Get DeclarationText' -ScriptBlock { Read-TcComValue -Object $item -Name 'DeclarationText' })
         }
         catch { throw "declare: '$path' was created but writing / reading its declaration failed ($($_.Exception.Message)). $stays" }
         $norm = { param([string]$s) (($s -replace "`r`n", "`n") -split "`n" | ForEach-Object { $_.TrimEnd() }) -join "`n" }
@@ -266,7 +266,7 @@ function New-TcPlcObject {
         }
     }
     else {
-        try { $decl = [string](Invoke-TcComRetry -OperationName 'Get DeclarationText' -ScriptBlock { $item.DeclarationText }) }
+        try { $decl = [string](Invoke-TcComRetry -OperationName 'Get DeclarationText' -ScriptBlock { Read-TcComValue -Object $item -Name 'DeclarationText' }) }
         catch { throw "declare: '$path' was created but reading its declaration failed ($($_.Exception.Message)). $stays" }
     }
     if (-not $NoDeclaration -and -not [string]::IsNullOrWhiteSpace($DeclarationPattern) -and $decl -notmatch $DeclarationPattern) {
@@ -346,21 +346,26 @@ function Find-TcPlcNameConflict {
             $__queue.Enqueue($sm.LookupTreeItem($projPath))
             while ($__queue.Count -gt 0 -and -not $__over) {
                 $__node = $__queue.Dequeue()
-                $__cnt = 0
-                try { $__cnt = [int]$__node.ChildCount }
-                catch {
-                    if ($_.Exception.ToString() -match $retryPattern) { throw }
-                    $__skipped++; continue
-                }
+                # Read-TcComValue: '$__node.ChildCount' gives $null (0 children) without an error when the IDE is busy
+                $__cnt = Read-TcComValue -Object $__node -Name 'ChildCount'
+                if ($null -eq $__cnt) { $__skipped++; continue }
+                $__cnt = [int]$__cnt
                 for ($__j = 1; $__j -le $__cnt; $__j++) {
                     $__visited++
                     if ($__visited -gt $MaxNodes) { $__over = $true; break }
                     try {
                         $__c = $__node.Child($__j)
-                        $__t = [int]$__c.ItemType
-                        $__n = [string]$__c.Name
+                        $__t = Read-TcComValue -Object $__c -Name 'ItemType'
+                        if ($null -eq $__t) { $__skipped++; continue }
+                        $__t = [int]$__t
                         if ($__t -eq 601) { $__queue.Enqueue($__c); continue }
-                        if ($topLevel -contains $__t -and $__n -ieq $Name) { $__hits.Add([string]$__c.PathName) }
+                        if ($topLevel -notcontains $__t) { continue }
+                        $__n = [string](Read-TcComValue -Object $__c -Name 'Name')
+                        if ([string]::IsNullOrWhiteSpace($__n)) { $__skipped++; continue }
+                        if ($__n -ieq $Name) {
+                            $__hp = [string](Read-TcComValue -Object $__c -Name 'PathName')
+                            $__hits.Add($(if ([string]::IsNullOrWhiteSpace($__hp)) { "$projPath^...^$__n" } else { $__hp }))
+                        }
                     }
                     catch {
                         if ($_.Exception.ToString() -match $retryPattern) { throw }

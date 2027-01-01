@@ -605,7 +605,7 @@ function Get-TcPlatformMapStatus {
         be trusted (#110). Never throws.
     .OUTPUTS
         @{ Reliable; Code ($null | a Get-TcSolutionConfigurations SlnUnusableReason ('unsaved',
-           'sln-unreadable', 'sln-mismatch', 'anchor-mismatch'; 'unknown' when an unknown item
+           'saved-unknown', 'sln-unreadable', 'sln-mismatch', 'anchor-mismatch'; 'unknown' when an unknown item
            carries none) | 'duplicate-platform'); Reason (text, $null when reliable) }
     #>
     param([object[]]$SameConfig)
@@ -624,6 +624,7 @@ function Get-TcPlatformMapStatus {
     if ($null -ne $code) {
         $reason = switch ($code) {
             'unsaved' { "Solution.Saved read back False, so the .sln on disk may differ from the loaded solution; $sln" }
+            'saved-unknown' { "Solution.Saved could not be read, so the .sln on disk may differ from the loaded solution; $sln" }
             'sln-unreadable' { "the .sln file or its SolutionConfigurationPlatforms section could not be read; $sln" }
             'sln-mismatch' { "the .sln SolutionConfigurationPlatforms rows do not match the solution configurations of the IDE (row count or names); $sln" }
             'anchor-mismatch' { "the .sln row of the active configuration does not equal the solution's ActiveConfig; $sln" }

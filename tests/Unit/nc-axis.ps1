@@ -206,6 +206,11 @@ try {
     $r = Set-TcNcAxisParameter -Axis 'Axis 1' -DriveType 7 -DryRun $false
     Check 'SetNcAxisParameter DriveType 7 -> success, drive subType 7 named' ($r.success -and $r.data.drive.subType -eq 7 -and $r.data.drive.subTypeName -eq 'Two speed drive') (J $r.data)
     Reset-Mock; Reset-BuildRequired
+    # PR #366 review: $null = the name could not be read, '' = XAE has no name for the type. Nothing is sent back for $null
+    $global:T.Nodes["$Axes^Axis 1^Drive"] | Add-Member -Force ScriptProperty ItemSubTypeName { $null } { }
+    $r = Set-TcNcAxisParameter -Axis 'Axis 1' -DriveType 7 -DryRun $false
+    Check 'SetNcAxisParameter type name without a value -> NC_AXIS_PARAM_VERIFY_FAILED, data.unreadable, not reverted' ($r.error.code -eq 'NC_AXIS_PARAM_VERIFY_FAILED' -and @($r.data.unreadable).Count -eq 1 -and $r.data.reverted -eq $false -and $global:T.Nodes["$Axes^Axis 1^Drive"].ItemSubType -eq 7 -and @(Get-MockWrites | Where-Object { $_ -like 'ConsumeXml*' }).Count -eq 1) "$(J $r) writes=$((Get-MockWrites) -join ';')"
+    Reset-Mock; Reset-BuildRequired
     $r = Set-TcNcAxisParameter -Axis 'Axis 1' -ControllerType 3 -DryRun $false
     $ctr = $global:T.Nodes["$Axes^Axis 1^Ctrl"]
     Check 'SetNcAxisParameter type stored without a name -> NC_INVALID_SUBTYPE, previous type sent back' ($r.error.code -eq 'NC_INVALID_SUBTYPE' -and $r.data.reverted -and $ctr.ItemSubType -eq 1 -and @(Get-MockWrites | Where-Object { $_ -like 'ConsumeXml*' }).Count -eq 2) "$(J $r.data) sub=$($ctr.ItemSubType)"

@@ -194,6 +194,45 @@ try {
     $q = Disconnect-TcIde -Quit
     Check 'Q4 own IDE -> -Quit still quits it' ($q.success -and $q.data.quit -eq $true -and @($global:Quits210) -contains 9002) (J $q)
 
+    # PR #366: the FullName of the open solution is rejected (busy) -> IDE_BUSY; Solution.Open would reload it without its unsaved changes
+    Set-Desktop; $global:Opens210.Clear()
+    & $mod {
+        $script:UnitComMember = ${function:Get-TcComMember}; $script:UnitDelay = $script:TcComRetryDelayMs; $script:TcComRetryDelayMs = 1
+        function script:Get-TcComMember { param($Object, [string]$Name, [object[]]$Arguments, [switch]$Method)
+            if ($Name -eq 'FullName') { throw [System.Runtime.InteropServices.COMException]::new('Call was rejected by callee. (0x80010001 (RPC_E_CALL_REJECTED))', [int]0x80010001) }
+            & $script:UnitComMember @PSBoundParameters }
+    }
+    $r = Connect-TcIde -ProcessId 9001 -SolutionPath $slnA
+    Check 'P15 open solution not readable (busy) -> IDE_BUSY, Solution.Open not called' ((-not $r.success) -and $r.error.code -eq 'IDE_BUSY' -and $global:Opens210.Count -eq 0) (J $r)
+    & $mod { Set-Item function:script:Get-TcComMember $script:UnitComMember; $script:TcComRetryDelayMs = $script:UnitDelay }
+
+    # PR #366: FullName gives no value (rejected, swallowed by the COM adapter) -> not "this IDE has no solution open"
+    Set-Desktop
+    (@($global:Rot210 | Where-Object { $_.ProcessId -eq 9001 })[0]).Object.Solution.FullName = $null
+    $global:Opens210.Clear()
+    $r = Connect-TcIde -ProcessId 9001 -SolutionPath $slnB
+    Check 'P16 FullName without a value -> not attached, Solution.Open not called' ((-not $r.success) -and $r.data.attached -eq $false -and $global:Opens210.Count -eq 0) (J $r)
+
+    # PR #366 review: the same just before Solution.Open, on an IDE this session launched (the checks above it passed): no value is
+    # not "no solution open". A busy answer is retried by Invoke-TcComRetry; no value is not waited for, the next call reads again.
+    foreach ($kind in 'none', 'busy') {
+        Set-Desktop; $global:Opens210.Clear(); $global:FullNameBad = $kind; $global:FullNameReads = 0
+        & $mod {
+            Add-TcLaunchedIde -ProcessId 9002
+            $script:UnitComMember = ${function:Get-TcComMember}; $script:UnitDelay = $script:TcComRetryDelayMs; $script:TcComRetryDelayMs = 1
+            function script:Get-TcComMember { param($Object, [string]$Name, [object[]]$Arguments, [switch]$Method)
+                if ($Name -eq 'FullName' -and @(Get-PSCallStack | Where-Object { $_.Command -eq 'Read-TcComValueRetry' }).Count -gt 0) {
+                    $global:FullNameReads++
+                    if ($global:FullNameReads -eq 1) { if ($global:FullNameBad -eq 'busy') { throw [System.Runtime.InteropServices.COMException]::new('RPC_E_CALL_REJECTED (mock)', [int]0x80010001) }; return $null }
+                }
+                & $script:UnitComMember @PSBoundParameters }
+        }
+        $r = Connect-TcIde -ProcessId 9002 -SolutionPath $slnB
+        if ($kind -eq 'none') { Check 'P17 FullName without a value before Solution.Open -> PROJECT_OPEN_FAILED after one read, Solution.Open not called' ($global:FullNameReads -eq 1 -and (-not $r.success) -and $r.error.code -eq 'PROJECT_OPEN_FAILED' -and $r.error.message -match 'could not be read' -and $global:Opens210.Count -eq 0) (J $r) }
+        else { Check 'P18 FullName busy once -> retried, connected, Solution.Open not called' ($r.success -and $global:FullNameReads -ge 2 -and $global:Opens210.Count -eq 0) "reads=$($global:FullNameReads) $(J $r)" }
+        & $mod { Set-Item function:script:Get-TcComMember $script:UnitComMember; $script:TcComRetryDelayMs = $script:UnitDelay }
+    }
+
     # #227 without -ProcessId: solution-match on the user's IDE (#281 C: only after the user's
     # consent, i.e. an earlier -ProcessId bind that was not released)
     Set-Desktop

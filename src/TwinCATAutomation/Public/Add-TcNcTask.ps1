@@ -16,7 +16,7 @@ function Add-TcNcTask {
         (both probe projects already had one).
         Uses New-TcTreeItem (backup of TINC, modal dialog check, readback of the parent and the child
         names). Afterwards '<task>^Axes' must exist (data.axesPath), else NC_TASK_VERIFY_FAILED and
-        the created task is deleted again (data.rollback).
+        the created task is deleted again (data.rollback). When ItemType has no value (data.unreadable) the task is kept.
         BUILD_REQUIRED (code-changed) is recorded once CreateChild was called.
         DryRun (default true): nothing is created; data.plannedSteps.
         Verified with registered tcauto on 4026 and 4024 (openspec/changes/complete-automation-interface/verification/phase3-4.6.md).
@@ -82,9 +82,15 @@ function Add-TcNcTask {
         $axesPath = "$taskPath^Axes"
         $task = Find-TcTreeItemNoThrow -SysManager $sm -Path $taskPath
         $axes = Find-TcTreeItemNoThrow -SysManager $sm -Path $axesPath
-        $t = if ($null -ne $task) { try { [int]$task.ItemType } catch { -1 } } else { -1 }
+        $t = if ($null -ne $task) { Get-TcTreeItemTypeNumber -Item $task } else { -1 }
+        # -1 = ItemType has no value: unknown, not "another type"; the task is kept
+        if ($null -ne $task -and $t -eq -1 -and $null -ne $axes) {
+            $data | Add-Member -NotePropertyName axesPath -NotePropertyValue $axesPath
+            $res = New-TcCreatedUnreadableResult -Code 'NC_TASK_VERIFY_FAILED' -Data $data -Fields @('ItemType') -What "The task '$taskPath'"
+            return Register-TcCodeChange -Result $res -Change "Add-TcNcTask $Name [not verified]"
+        }
         if ($null -eq $task -or $t -ne $script:TcNcTaskItemType -or $null -eq $axes) {
-            $why = if ($null -eq $task) { "'$taskPath' is not found" } elseif ($t -ne $script:TcNcTaskItemType) { "'$taskPath' has ItemType $t, not 1" } else { "'$axesPath' is not found" }
+            $why = if ($null -eq $task) { "'$taskPath' is not found" } elseif ($null -eq $axes) { "'$axesPath' is not found" } else { "'$taskPath' has ItemType $t, not 1" }
             $rb = Invoke-TcNcAxisRollback -Path $taskPath
             $data | Add-Member -NotePropertyName rollback -NotePropertyValue @($rb)
             $data | Add-Member -NotePropertyName rolledBack -NotePropertyValue $rb.removed

@@ -17,7 +17,8 @@ function Add-TcNcAxis {
         Uses New-TcTreeItem (backup of Axes, modal dialog check, parent / child readback). Readback:
         the axis exists with ItemType 22 and the requested subType, the encoder is the simulation
         encoder (EncType 0 / 1); otherwise NC_AXIS_VERIFY_FAILED and the axis is deleted again
-        (data.rollback). data: axisPath, axisId (ProduceXml ItemId; the NC uses it in ADS index group
+        (data.rollback). A readback without a value (data.unreadable) is NC_AXIS_VERIFY_FAILED as well, but the axis is
+        kept (rolledBack = false). data: axisPath, axisId (ProduceXml ItemId; the NC uses it in ADS index group
         0x4100 + id, InfoSys https://infosys.beckhoff.com/content/1033/tc3_ads_intro/713094155.html),
         encoder / drive / controller (subType, subTypeName), simulation.
         Set velocity / dynamics with Set-TcNcAxisParameter, link the PLC AXIS_REF with
@@ -100,19 +101,23 @@ function Add-TcNcAxis {
         $data | Add-Member -NotePropertyName axisPath -NotePropertyValue $axisPath
         $item = Find-TcTreeItemNoThrow -SysManager $sm -Path $axisPath
         $mism = [System.Collections.Generic.List[object]]::new()
+        $unread = [System.Collections.Generic.List[string]]::new()   # no value (-1): not a mismatch, never a reason to delete the axis
         if ($null -eq $item) { $mism.Add([PSCustomObject]@{ field = 'axis'; expected = $axisPath; actual = '(not found)' }) }
         else {
-            $it = try { [int]$item.ItemType } catch { -1 }
-            $st = try { [int]$item.ItemSubType } catch { -1 }
-            if ($it -ne $script:TcNcAxisItemType) { $mism.Add([PSCustomObject]@{ field = 'ItemType'; expected = '22'; actual = [string]$it }) }
-            if ($st -ne $subType) { $mism.Add([PSCustomObject]@{ field = 'ItemSubType'; expected = [string]$subType; actual = [string]$st }) }
+            $it = Get-TcTreeItemTypeNumber -Item $item
+            $st = [int](Get-TcTreeItemPropertyNoThrow -Item $item -Name 'ItemSubType' -Default -1)
+            if ($it -eq -1) { $unread.Add('ItemType') }
+            elseif ($it -ne $script:TcNcAxisItemType) { $mism.Add([PSCustomObject]@{ field = 'ItemType'; expected = '22'; actual = [string]$it }) }
+            if ($st -eq -1) { $unread.Add('ItemSubType') }
+            elseif ($st -ne $subType) { $mism.Add([PSCustomObject]@{ field = 'ItemSubType'; expected = [string]$subType; actual = [string]$st }) }
             $types = Get-TcNcAxisChildTypes -SysManager $sm -AxisPath $axisPath
             $data | Add-Member -NotePropertyName encoder -NotePropertyValue $types.encoder
             $data | Add-Member -NotePropertyName drive -NotePropertyValue $types.drive
             $data | Add-Member -NotePropertyName controller -NotePropertyValue $types.controller
             $sim = Test-TcNcSimulationEncoder -Encoder $types.encoder
             $data | Add-Member -NotePropertyName simulation -NotePropertyValue $sim
-            if (-not $sim) { $mism.Add([PSCustomObject]@{ field = 'Enc'; expected = 'Simulation encoder (EncType 0/1)'; actual = $(if ($null -eq $types.encoder) { '(no Enc child)' } else { "$($types.encoder.subType) $($types.encoder.subTypeName)" }) }) }
+            if ($null -ne $types.encoder -and $types.encoder.subType -eq -1) { $unread.Add('Enc ItemSubType') }
+            elseif (-not $sim) { $mism.Add([PSCustomObject]@{ field = 'Enc'; expected = 'Simulation encoder (EncType 0/1)'; actual = $(if ($null -eq $types.encoder) { '(no Enc child)' } else { "$($types.encoder.subType) $($types.encoder.subTypeName)" }) }) }
             $id = Get-TcTreeItemXmlValue -Item $item -XPath 'TreeItem/ItemId' -Path $axisPath
             $data | Add-Member -NotePropertyName axisId -NotePropertyValue $(if ($id -match '^\d+$') { [int]$id } else { $null })
         }
@@ -126,6 +131,10 @@ function Add-TcNcAxis {
             $res = New-TcResult -Success $false -ErrorCode 'NC_AXIS_VERIFY_FAILED' -Data $data `
                 -ErrorMessage "CreateChild returned, but the readback differs: $txt; $(if ($rb.removed) { 'the axis was deleted again' } else { "the axis could NOT be deleted ($($rb.message))" })." -Hint (Get-TcErrorHint -Code 'NC_AXIS_VERIFY_FAILED')
             return Register-TcCodeChange -Result $res -Change "$change [failed at verify]"
+        }
+        if ($unread.Count -gt 0) {
+            $res = New-TcCreatedUnreadableResult -Code 'NC_AXIS_VERIFY_FAILED' -Data $data -Fields $unread.ToArray() -What "The axis '$axisPath'"
+            return Register-TcCodeChange -Result $res -Change "$change [not verified]"
         }
         $data | Add-Member -NotePropertyName verified -NotePropertyValue $true
         return Register-TcCodeChange -Result (New-TcResult -Success $true -Data $data) -Change "Add-TcNcAxis $axisPath"

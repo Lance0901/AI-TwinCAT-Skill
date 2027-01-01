@@ -153,6 +153,13 @@ try {
     $d = Disconnect-TcIde
     Check 'C2c-restored-false' ($d.success -and $global:Settings233.Store -eq $false -and ($global:SilentWrites233 -join ',') -eq 'False') "store=$($global:Settings233.Store) writes=$($global:SilentWrites233 -join ',')"
 
+    # --- C2d (PR #366): the getter gives no value and no error (rejected by a busy IDE) -> unreadable, not "false" ---
+    $global:Settings233 = [PSCustomObject]@{ SilentMode = $null }
+    $mod = New-Instance $ide.Id
+    $r = Connect-TcIde -ProgId 'Fake.DTE.1' -ProcessId $ide.Id
+    Check 'C2d-no-value' ($r.success -and $r.data.silentModeOriginalUnknown -eq $true -and $r.data.silentModeOriginalSource -eq 'unreadable') "unknown=$($r.data.silentModeOriginalUnknown) source=$($r.data.silentModeOriginalSource)"
+    $null = Disconnect-TcIde
+
     # --- C3: SilentMode false, no record -> original false, not unknown ---
     $global:Settings233 = New-Settings $false
     $mod = New-Instance $ide.Id

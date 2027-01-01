@@ -114,6 +114,10 @@ function Add-TcComModule {
         $data | Add-Member -NotePropertyName createdName -NotePropertyValue ([string]$c.data.createdName)
         $item = Find-TcTreeItemNoThrow -SysManager $sm -Path $path
         $info = if ($null -ne $item) { Get-TcComModuleInfo -Item $item -Path $path } else { $null }
+        if ($null -ne $item -and $null -eq $info) {
+            $res = New-TcCreatedUnreadableResult -Code 'TCCOM_VERIFY_FAILED' -Data $data -Fields @('ProduceXml') -What "The instance '$path'"
+            return Register-TcCodeChange -Result $res -Change "Add-TcComModule $Name [not verified]"
+        }
         $mism = [System.Collections.Generic.List[object]]::new()
         if ($null -eq $info -or -not $info.isModule) { $mism.Add([PSCustomObject]@{ field = 'TcModuleInstance'; expected = 'Module in the ProduceXml'; actual = '(missing)' }) }
         else {

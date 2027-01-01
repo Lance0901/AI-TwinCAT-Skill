@@ -292,9 +292,11 @@ function Invoke-TcTreeItemBackup {
     }
     try {
         if ([string]::IsNullOrEmpty($Xml)) { $Xml = Get-TcTreeItemXmlText -Item $Item -Path $Path -Recursive ([bool]$Recursive) }
-        $name = try { [string]$Item.Name } catch { Get-TcTreePathLeaf -Path $Path }
-        $itemType = try { [int]$Item.ItemType } catch { -1 }
+        $name = [string](Read-TcComValueRetry -Object $Item -Name 'Name')
+        if ([string]::IsNullOrWhiteSpace($name)) { $name = Get-TcTreePathLeaf -Path $Path }
+        $itemType = Get-TcTreeItemTypeNumber -Item $Item
         $disk = Find-TcTreeItemDiskFile -SolutionDir $solutionDir -Path $Path -Name $name -ItemType $itemType
+        if ($itemType -eq -1) { $disk.Warnings = @(@($disk.Warnings) + @("ItemType of '$Path' could not be read: a disk file of it may be missing in the backup")) }
         $b = New-TcTreeItemBackup -SolutionDir $solutionDir -Path $Path -Xml $Xml -DiskFiles @($disk.Files) -Tag $Tag
         $b.warnings = @(@($disk.Warnings) + @($b.warnings))
         return @{ Backup = $b; Result = $null }

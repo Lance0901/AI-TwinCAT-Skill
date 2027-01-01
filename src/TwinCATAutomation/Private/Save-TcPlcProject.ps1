@@ -83,16 +83,15 @@ function Get-TcPlcProjectFile {
     $dte = $script:TcDte
     $projects = Invoke-TcComRetry -OperationName 'Solution.Projects (.tsproj)' -ScriptBlock {
         $__list = [System.Collections.Generic.List[object]]::new()
-        $__all = $dte.Solution.Projects
-        for ($__i = 1; $__i -le [int]$__all.Count; $__i++) {
+        # Read-TcComValue: '$__p.FullName' gives $null without an error when the IDE is busy (the project would be missed)
+        $__all = Read-TcComValue -Object (Read-TcComValue -Object $dte -Name 'Solution') -Name 'Projects'
+        $__n = Read-TcComValue -Object $__all -Name 'Count'
+        if ($null -eq $__n) { throw 'save: locate: Solution.Projects could not be read' }
+        for ($__i = 1; $__i -le [int]$__n; $__i++) {
             $__p = $__all.Item($__i)
-            $__full = $null
-            try { $__full = [string]$__p.FullName } catch {
-                if ($_.Exception.ToString() -match '0x80010001|0x8001010A|RPC_E_CALL_REJECTED|RPC_E_SERVERCALL_RETRYLATER') { throw }
-                $__full = $null
-            }
+            $__full = [string](Read-TcComValue -Object $__p -Name 'FullName')
             if (-not [string]::IsNullOrWhiteSpace($__full) -and $__full -match '(?i)\.tsproj$') {
-                $__uniq = $null; try { $__uniq = [string]$__p.UniqueName } catch { $__uniq = $null }
+                $__uniq = [string](Read-TcComValue -Object $__p -Name 'UniqueName')
                 $__list.Add(@{ Project = $__p; FullName = $__full; UniqueName = $__uniq })
             }
         }
@@ -297,7 +296,8 @@ while ($true) {
         for ($i = 1; $i -le [int]$all.Count; $i++) {
             $p = $all.Item($i)
             $full = $null
-            try { $full = [string]$p.FullName } catch { if ($_.Exception.ToString() -match '0x80010001|RPC_E_CALL_REJECTED') { throw } }
+            # InvokeMember throws for a rejected getter ('$p.FullName' gives $null); no module function exists in this runspace
+            try { $full = [string][System.__ComObject].InvokeMember('FullName', [System.Reflection.BindingFlags]::GetProperty, $null, $p, $null) } catch { if ($_.Exception.ToString() -match '0x80010001|RPC_E_CALL_REJECTED') { throw } }
             if (-not [string]::IsNullOrWhiteSpace($full) -and [string]::Equals((ConvertTo-TcPathKey $full), $want, [StringComparison]::OrdinalIgnoreCase)) { $proj = $p; break }
         }
         if ($null -eq $proj) { throw "no project of the solution has FullName '$TsProj'" }
@@ -645,20 +645,25 @@ function Get-TcUnsavedPlcObject {
             $__queue.Enqueue($sm.LookupTreeItem($projPath))
             while ($__queue.Count -gt 0 -and $null -eq $__over) {
                 $__node = $__queue.Dequeue()
-                $__cnt = 0
-                try { $__cnt = [int]$__node.ChildCount }
-                catch { if ($_.Exception.ToString() -match $retryPattern) { throw }; $__skipped++; continue }
+                # Read-TcComValue: a plain property read gives $null without an error when the IDE is busy (objects lost, still complete)
+                $__cnt = Read-TcComValue -Object $__node -Name 'ChildCount'
+                if ($null -eq $__cnt) { $__skipped++; continue }
+                $__cnt = [int]$__cnt
                 for ($__j = 1; $__j -le $__cnt; $__j++) {
                     $__visited++
                     if ($__visited -gt $MaxNodes) { $__over = "over the node limit ($MaxNodes)"; break }
                     if ($__wsw.Elapsed.TotalSeconds -gt $MaxSec) { $__over = "over the time limit ($MaxSec s)"; break }
                     try {
                         $__c = $__node.Child($__j)
-                        $__t = [int]$__c.ItemType
+                        $__t = Read-TcComValue -Object $__c -Name 'ItemType'
+                        if ($null -eq $__t) { $__skipped++; continue }
+                        $__t = [int]$__t
                         if ($__t -eq 601) { $__queue.Enqueue($__c); continue }
+                        $__nm = [string](Read-TcComValue -Object $__c -Name 'Name')
+                        if ([string]::IsNullOrWhiteSpace($__nm)) { $__skipped++; continue }
                         $__ext = Get-TcPlcObjectFileExtension -ItemType $__t
-                        if ($null -ne $__ext) { $__objs.Add(@{ Name = [string]$__c.Name; Path = [string]$__c.PathName; Ext = $__ext }) }
-                        else { $__other.Add([string]$__c.Name) }
+                        if ($null -ne $__ext) { $__objs.Add(@{ Name = $__nm; Path = [string](Read-TcComValue -Object $__c -Name 'PathName'); Ext = $__ext }) }
+                        else { $__other.Add($__nm) }
                     }
                     catch { if ($_.Exception.ToString() -match $retryPattern) { throw }; $__skipped++ }
                 }

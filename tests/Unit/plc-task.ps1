@@ -74,6 +74,12 @@ function Add-MockNode([string]$Path, [int]$ItemType = 0, [string]$Xml = '') {
             $linked = if ($global:T.Mode -eq 'badlink' -or $global:T.Mode -eq 'badlink-nodelete') { 'TIRT^PlcTask' } else { "TIRT^$cname" }
             if ($global:T.Mode -eq 'rename-plc') { $cp = "$cp (1)" }
             $c = Add-MockNode $cp 621 (New-PlcTaskXml $cp $linked)
+            if ($global:T.Mode -eq 'nolink') { $c.Xml = $c.Xml -replace '<LinkedTask>.*</LinkedTask>', '' }
+            if ($global:T.Mode -eq 'notype') { $c.ItemType = $null }
+            if ($global:T.Mode -eq 'busylink') {
+                # New-TcTreeItem reads this XML too: busy only for the readback of Add-TcPlcTask
+                $c | Add-Member -Force ScriptMethod ProduceXml { param($rec) if (@(Get-PSCallStack | Where-Object { $_.Command -eq 'New-TcTreeItem' }).Count -eq 0) { throw 'IDE_BUSY: mock' }; $this.Xml }
+            }
             if ($global:T.Mode -eq 'badlink-nodelete') { $this | Add-Member ScriptMethod DeleteChild { param($n) $global:T.Mods.Add("DeleteChild $($this.PathName)^$n (ignored)") | Out-Null } -Force }
             Write-Output -NoEnumerate $c
             return
@@ -168,6 +174,12 @@ $global:T.Sm = $sm
             $rt = Join-Path $root '_Config\RT'; $null = New-Item -ItemType Directory -Path $rt -Force
             foreach ($n in @($names | Where-Object { $_ -ne 'PlcTask' })) { [System.IO.File]::WriteAllText((Join-Path $rt "$n.xti"), "<TcSmItem><Task><Name>$n</Name></Task></TcSmItem>") }
         }
+        if ($global:T.SaveMode -eq 'bad-xml') { [System.IO.File]::WriteAllText($ts, '<TcSmProject><Project>') }
+        if ($global:T.SaveMode -eq 'locked') { $global:T.Lock = [System.IO.File]::Open($ts, 'Open', 'ReadWrite', 'None') }
+        if ($global:T.SaveMode -in 'separate-badxml', 'separate-noname') {
+            $rt = Join-Path $root '_Config\RT'; $null = New-Item -ItemType Directory -Path $rt -Force
+            [System.IO.File]::WriteAllText((Join-Path $rt 'FastTask.xti'), $(if ($global:T.SaveMode -eq 'separate-badxml') { '<TcSmItem>' } else { '<TcSmItem><Task><Name>Other</Name></Task></TcSmItem>' }))
+        }
         # the .plcproj lists a <Compile Include> for every PLC task in memory ('stale': a removed one stays)
         $tasks = @($global:T.Nodes.Values | Where-Object { $_.ItemType -eq 621 } | ForEach-Object { $_.Name })
         if ($global:T.SaveMode -eq 'no-tsproj-stale') { $tasks = @($tasks + @($global:T.StaleTasks)) + @($tasks); $global:T.StaleTasks = @($tasks | Select-Object -Unique) }
@@ -237,7 +249,18 @@ try {
     Check 'N2 task in its own file (<Task File=...>) -> read back from _Config, success, warning appended' ($r.success -and @($r.data.warnings | Where-Object { $_ -like '*own file*FastTask.xti*' }).Count -eq 1) "$(J $r.data.warnings)"
     Reset-Mock; Reset-BuildRequired; $global:T.SaveMode = 'separate-missing'
     $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
-    Check 'N2 <Task File=...> without that file -> TASK_VERIFY_FAILED save-verify' ((-not $r.success) -and $r.error.code -eq 'TASK_VERIFY_FAILED' -and $r.data.step -eq 'save-verify' -and $r.error.message -match 'no such file') "$(J $r.error)"
+    Check 'N2 <Task File=...> without that file -> TASK_VERIFY_FAILED save-verify, tasks kept (the .tsproj names the task)' ($r.data.rolledBack -eq $false -and $global:T.Nodes.ContainsKey('TIRT^FastTask') -and (-not $r.success) -and $r.error.code -eq 'TASK_VERIFY_FAILED' -and $r.data.step -eq 'save-verify' -and $r.error.message -match 'no such file') "$(J $r.error)"
+    # PR #366 review 2: saved, but the file cannot be read back -> unknown, not "no such task": nothing deleted, no second save
+    foreach ($m in 'locked', 'bad-xml', 'separate-badxml') {
+        Reset-Mock; Reset-BuildRequired; $global:T.SaveMode = $m
+        try { $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false }
+        finally { if ($null -ne $global:T.Lock) { $global:T.Lock.Dispose(); $global:T.Lock = $null } }
+        Check "save-verify file not readable ($m) -> TASK_VERIFY_FAILED, data.unreadable, both tasks kept, saved once" ($r.error.code -eq 'TASK_VERIFY_FAILED' -and $r.data.step -eq 'save-verify' -and (@($r.data.unreadable) -join ',') -eq '.tsproj TIRT task' -and $r.data.rolledBack -eq $false -and $r.data.verified -eq $false -and $null -ne $r.data.projectSaved -and @(Get-Writes | Where-Object { $_ -like 'DeleteChild*' }).Count -eq 0 -and @($global:T.Saves).Count -eq 1 -and $global:T.Nodes.ContainsKey('TIRT^FastTask') -and $global:T.Nodes.ContainsKey("$P^FastTask") -and $r.error.message -match 'NOT deleted' -and (Get-CodeChanged) -match 'not verified') "$(J $r.data) $($r.error.message)"
+    }
+    Reset-Mock; Reset-BuildRequired; $global:T.SaveMode = 'separate-noname'
+    $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
+    Check 'save-verify own file read, without the task -> still rolled back' ($r.error.code -eq 'TASK_VERIFY_FAILED' -and $r.data.step -eq 'save-verify' -and $r.data.rolledBack -and -not $global:T.Nodes.ContainsKey('TIRT^FastTask')) "$(J $r.data)"
+    Reset-Mock; $global:T.SaveMode = 'ok'; $null = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
     $h = & $mod { param($p) Test-TcTsProjHasTask -Path $p -Name 'fasttask' } (Join-Path $Root 'Task.tsproj')
     Check 'P4 Test-TcTsProjHasTask: case-sensitive name' (-not $h.Found) "$($h | ConvertTo-Json -Compress)"
 
@@ -256,6 +279,17 @@ try {
     $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
     Check 'AddPlcTask wrong LinkedTask -> TASK_VERIFY_FAILED, both objects rolled back' ($r.error.code -eq 'TASK_VERIFY_FAILED' -and $r.data.step -eq 'verify' -and -not $global:T.Nodes.ContainsKey('TIRT^FastTask') -and -not $global:T.Nodes.ContainsKey("$P^FastTask") -and $r.data.rolledBack -and @($r.data.rollback).Count -eq 2 -and $r.data.rollback[0].path -eq "$P^FastTask") (J $r.data)
     Check 'AddPlcTask wrong LinkedTask -> mismatches name the field' (@($r.data.mismatches | Where-Object { $_.field -eq 'PlcTaskDef/LinkedTask' -and $_.actual -eq 'TIRT^PlcTask' }).Count -eq 1) (J $r.data.mismatches)
+
+    # PR #366 review: a readback without a value is not a mismatch - nothing is deleted; a value that differs still is
+    foreach ($m in 'nolink', 'notype') {
+        Reset-Mock; Reset-BuildRequired; $global:T.Mode = $m
+        $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
+        $field = if ($m -eq 'nolink') { 'PlcTaskDef/LinkedTask' } else { 'PLC task ItemType' }
+        Check "AddPlcTask readback without a value ($m) -> TASK_VERIFY_FAILED, data.unreadable, both tasks kept" ($r.error.code -eq 'TASK_VERIFY_FAILED' -and (@($r.data.unreadable) -join ',') -eq $field -and $r.data.rolledBack -eq $false -and $r.data.verified -eq $false -and @(Get-Writes | Where-Object { $_ -like 'DeleteChild*' }).Count -eq 0 -and $global:T.Nodes.ContainsKey('TIRT^FastTask') -and $r.error.message -match 'NOT deleted' -and (Get-CodeChanged) -match 'not verified') "$(J $r.data) $($r.error.message)"
+    }
+    Reset-Mock; Reset-BuildRequired; $global:T.Mode = 'busylink'
+    $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
+    Check 'AddPlcTask IDE busy during the readback -> IDE_BUSY, both tasks kept' ($r.error.code -eq 'IDE_BUSY' -and $r.data.rolledBack -eq $false -and @(Get-Writes | Where-Object { $_ -like 'DeleteChild*' }).Count -eq 0 -and $r.error.message -match 'NOT deleted: TIRT\^FastTask') "$(J $r.error)"
 
     Reset-Mock; $global:T.Mode = 'consume-ignore'
     $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false

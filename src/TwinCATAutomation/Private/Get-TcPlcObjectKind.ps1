@@ -46,24 +46,24 @@ function Get-TcPlcObjectKind {
         [int]$ItemType = -1
     )
 
-    $ideErrorPattern = 'IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT'
+    $ideErrorPattern = 'IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT|CALL_DEADLINE_EXCEEDED'
     $typeName = $null
     $language = $null
     if ($null -ne $Item) {
         $it = $Item
-        try { $ItemType = [int](Invoke-TcComRetry -OperationName 'ItemType' -ScriptBlock { $it.ItemType }) }
+        try { $v = Read-TcComValueRetry -Object $it -Name 'ItemType'; $ItemType = if ($null -eq $v) { -1 } else { [int]$v } }
         catch {
             if ($_.Exception.Message -match $ideErrorPattern) { throw }
             $ItemType = -1
         }
-        try { $typeName = [string](Invoke-TcComRetry -OperationName 'ItemSubTypeName' -ScriptBlock { $it.ItemSubTypeName }) }
+        try { $typeName = [string](Read-TcComValueRetry -Object $it -Name 'ItemSubTypeName') }
         catch {
             if ($_.Exception.Message -match $ideErrorPattern) { throw }
             $typeName = $null
         }
         if ([string]::IsNullOrWhiteSpace($typeName)) { $typeName = $null }
         $langValue = $null
-        try { $langValue = Invoke-TcComRetry -OperationName 'Language' -ScriptBlock { $it.Language } }
+        try { $langValue = Read-TcComValueRetry -Object $it -Name 'Language' }
         catch {
             if ($_.Exception.Message -match $ideErrorPattern) { throw }
             $langValue = $null

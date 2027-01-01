@@ -20,6 +20,61 @@ function Read-TcComValue {
     catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; return $null }
 }
 
+function Read-TcComValueRetry {
+    <#
+    .SYNOPSIS
+        Read-TcComValue for code that is NOT inside an Invoke-TcComRetry script block: a busy IDE is retried (Invoke-TcComRetry), and
+        when it stays busy IDE_BUSY / IDE_CRASHED / IDE_MODAL_DIALOG / IDE_TIMEOUT is thrown. $null when the object is $null or the
+        member cannot be read for another reason.
+    .DESCRIPTION
+        '$item.Name' must not be used for a COM object: a getter the IDE rejects (0x80010001) gives $null without an error, and
+        [string]$null is '', [int]$null is 0. Every read, the first one too, runs in Invoke-TcComRetry: under its modal dialog
+        watchdog and the call deadline ($script:TcComCallDeadline). Measured 2027-01-01 (VS2022): about 33 ms per read, 1 ms without.
+    #>
+    param([AllowNull()][object]$Object, [Parameter(Mandatory)][string]$Name, [int]$MaxRetries = 5, [string]$OperationName)
+    if ($null -eq $Object) { return $null }
+    $__rvObject = $Object
+    $__rvName = $Name
+    if ([string]::IsNullOrWhiteSpace($OperationName)) { $OperationName = "Read $Name" }
+    return , (Invoke-TcComRetry -MaxRetries $MaxRetries -OperationName $OperationName -ScriptBlock { Write-Output -NoEnumerate (Read-TcComValue -Object $__rvObject -Name $__rvName) })
+}
+
+function Read-TcChildCount {
+    <#
+    .SYNOPSIS
+        ITcSmTreeItem.ChildCount as [int]; throws when it cannot be read (never 0). Call it inside an Invoke-TcComRetry script block.
+    #>
+    param([Parameter(Mandatory)][object]$Item)
+    $n = Read-TcComValue -Object $Item -Name 'ChildCount'
+    if ($null -eq $n -or [string]::IsNullOrWhiteSpace([string]$n)) { throw 'ChildCount of a tree item could not be read (no value); its children are unknown' }
+    return [int]$n
+}
+
+function Read-TcChildName {
+    <#
+    .SYNOPSIS
+        ITcSmTreeItem.Name of a child; throws when it cannot be read (never ''). Call it inside an Invoke-TcComRetry script block.
+    #>
+    param([Parameter(Mandatory)][object]$Item)
+    $n = [string](Read-TcComValue -Object $Item -Name 'Name')
+    if ([string]::IsNullOrWhiteSpace($n)) { throw 'Name of a tree item could not be read (no value); the list of children would be incomplete' }
+    return $n
+}
+
+function Get-TcChildItem {
+    <#
+    .SYNOPSIS
+        ITcSmTreeItem.Child(-Index); throws when it gives nothing (a skipped child would read as "no such child"). Call it inside an
+        Invoke-TcComRetry script block.
+    #>
+    param([Parameter(Mandatory)][object]$Item, [Parameter(Mandatory)][int]$Index)
+    $c = $null
+    $why = 'no value'
+    try { $c = $Item.Child($Index) } catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; $why = $_.Exception.Message }
+    if ($null -eq $c) { throw "Child $Index of a tree item could not be read ($why); the list of children would be incomplete" }
+    Write-Output -NoEnumerate $c
+}
+
 function Get-TcComItemList {
     <#
     .SYNOPSIS

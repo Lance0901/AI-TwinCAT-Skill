@@ -92,24 +92,25 @@ function Get-TcTreeItemChildList {
     <#
     .SYNOPSIS
         Direct children of a tree item as @{ name; itemType } (ItemType -1 when unreadable).
+    .DESCRIPTION
+        Busy COM errors are retried (Invoke-TcComRetry; IDE_* when the IDE stays busy). Throws when
+        ChildCount, a Child(i) or a Name cannot be read: a short list would read as "no such child".
     .PARAMETER Item
         ITcSmTreeItem.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][object]$Item)
-    $list = [System.Collections.Generic.List[object]]::new()
-    $count = 0
-    try { $count = [int]$Item.ChildCount } catch { $count = 0 }
-    for ($i = 1; $i -le $count -and $list.Count -lt $script:TcTreeItemMaxChildNames; $i++) {
-        try {
-            $c = $Item.Child($i)
-            if ($null -eq $c) { continue }
-            $t = try { [int]$c.ItemType } catch { -1 }
-            $list.Add([PSCustomObject]@{ name = [string]$c.Name; itemType = $t })
+    $rows = Invoke-TcComRetry -OperationName 'Children of a tree item' -ScriptBlock {
+        $__list = [System.Collections.Generic.List[object]]::new()
+        $__count = Read-TcChildCount -Item $Item
+        for ($__i = 1; $__i -le $__count -and $__list.Count -lt $script:TcTreeItemMaxChildNames; $__i++) {
+            $__c = Get-TcChildItem -Item $Item -Index $__i
+            $__t = Read-TcComValue -Object $__c -Name 'ItemType'
+            $__list.Add([PSCustomObject]@{ name = (Read-TcChildName -Item $__c); itemType = $(if ($null -eq $__t) { -1 } else { [int]$__t }) })
         }
-        catch { continue }
+        Write-Output -NoEnumerate $__list.ToArray()
     }
-    return $list.ToArray()
+    return $rows
 }
 
 function Resolve-TcPlcTaskNode {
@@ -140,7 +141,7 @@ function Resolve-TcPlcTaskNode {
     $reason = $null
     if ($null -eq $item) { $reason = 'not-found' }
     else {
-        $t = try { [int]$item.ItemType } catch { -1 }
+        $t = Get-TcTreeItemTypeNumber -Item $item
         if ($t -ne $script:TcPlcTaskItemType) { $reason = 'not-a-task'; $Data | Add-Member -NotePropertyName itemType -NotePropertyValue $t -Force }
     }
     if ($null -eq $reason) { return @{ Result = $null; Item = $item; Path = $path } }
@@ -200,7 +201,7 @@ function Test-TcTaskProgramTarget {
         # program itself is missing): there is no program, so not-found, not POU_AMBIGUOUS.
         $candTypes = @(@($res.Candidates) | ForEach-Object {
                 $ci = Find-TcTreeItemNoThrow -SysManager $SysManager -Path ([string]$_)
-                if ($null -eq $ci) { -1 } else { try { [int]$ci.ItemType } catch { -1 } }
+                if ($null -eq $ci) { -1 } else { Get-TcTreeItemTypeNumber -Item $ci }
             })
         if ($candTypes.Count -gt 0 -and @($candTypes | Where-Object { $_ -ne $script:TcPlcProgRefItemType }).Count -eq 0) {
             $Data | Add-Member -NotePropertyName tried -NotePropertyValue @($res.Tried) -Force
@@ -215,7 +216,7 @@ function Test-TcTaskProgramTarget {
         $Data | Add-Member -NotePropertyName tried -NotePropertyValue @($res.Tried) -Force
         return (& $fail 'not-found' "No PROGRAM '$ProgramName' in '$PlcProjectPath' (XAE would link the name anyway and only the build reports it); nothing was linked.")
     }
-    $actual = try { [string]$res.Item.Name } catch { Get-TcTreePathLeaf -Path ([string]$res.Path) }
+    $actual = [string](Read-TcComValueRetry -Object $res.Item -Name 'Name')
     if ([string]::IsNullOrWhiteSpace($actual)) { $actual = Get-TcTreePathLeaf -Path ([string]$res.Path) }
     $Data | Add-Member -NotePropertyName programPath -NotePropertyValue ([string]$res.Path) -Force
     $Data | Add-Member -NotePropertyName actualName -NotePropertyValue $actual -Force
@@ -308,7 +309,7 @@ function Format-TcPlcTaskRollback {
 function Test-TcTsProjHasTask {
     <#
     .SYNOPSIS
-        Does the .tsproj on disk list the real-time task -Name? @{ Found; Separate; File; Error }.
+        Does the .tsproj on disk list the real-time task -Name? @{ Found; Separate; File; Error; Unreadable }.
     .DESCRIPTION
         Add-TcPlcTask readback after the project save (phase2-3.8.md P4): the TIRT task lives in the project file
         (.tsproj) as <Task ...><Name>..</Name></Task> (measured 2026-10-31 4026 VS2022, registered
@@ -318,6 +319,9 @@ function Test-TcTsProjHasTask {
         the .tsproj, then by its file name below <tsproj folder>\_Config, read with Read-TcXmlFile and
         must contain a <Name> of -Name (Separate = $true, File = the file read). Not found / not
         readable -> Found = $false with Error.
+        Unreadable = $true: whether the task is there is unknown (a file is locked or no valid XML, or the .tsproj
+        names a file for the task that is not at the places looked at). Found = $false with Unreadable = $false:
+        everything was read and the task is not there.
         Read with Read-TcXmlFile (no DTD). Name comparison is case-sensitive (XAE keeps the name as given).
     .PARAMETER Path
         Path of the .tsproj.
@@ -334,16 +338,16 @@ function Test-TcTsProjHasTask {
         $false
     }
     try { $xml = Read-TcXmlFile -Path $Path }
-    catch { return @{ Found = $false; Separate = $false; File = $null; Error = $_.Exception.Message } }
+    catch { return @{ Found = $false; Separate = $false; File = $null; Error = $_.Exception.Message; Unreadable = $true } }
     $sepFile = $null
     foreach ($t in @($xml.SelectNodes("//*[local-name()='Task']"))) {
         foreach ($c in @($t.ChildNodes)) {
-            if ($c.get_LocalName() -eq 'Name' -and ([string]$c.get_InnerText()).Trim() -ceq $Name) { return @{ Found = $true; Separate = $false; File = $Path; Error = $null } }
+            if ($c.get_LocalName() -eq 'Name' -and ([string]$c.get_InnerText()).Trim() -ceq $Name) { return @{ Found = $true; Separate = $false; File = $Path; Error = $null; Unreadable = $false } }
         }
         $f = [string]$t.GetAttribute('File')
         if (-not [string]::IsNullOrWhiteSpace($f) -and [System.IO.Path]::GetFileNameWithoutExtension($f) -ceq $Name) { $sepFile = $f }
     }
-    if ($null -eq $sepFile) { return @{ Found = $false; Separate = $false; File = $null; Error = $null } }
+    if ($null -eq $sepFile) { return @{ Found = $false; Separate = $false; File = $null; Error = $null; Unreadable = $false } }
     # <Task File=...>: read that file (location rule not measured)
     $dir = Split-Path -Parent $Path
     $candidates = [System.Collections.Generic.List[string]]::new()
@@ -355,9 +359,9 @@ function Test-TcTsProjHasTask {
     foreach ($cand in $candidates) {
         if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { continue }
         try { $doc = Read-TcXmlFile -Path $cand }
-        catch { return @{ Found = $false; Separate = $true; File = $cand; Error = $_.Exception.Message } }
-        if (& $hasName $doc) { return @{ Found = $true; Separate = $true; File = $cand; Error = $null } }
-        return @{ Found = $false; Separate = $true; File = $cand; Error = "'$cand' has no <Name>$Name</Name>" }
+        catch { return @{ Found = $false; Separate = $true; File = $cand; Error = $_.Exception.Message; Unreadable = $true } }
+        if (& $hasName $doc) { return @{ Found = $true; Separate = $true; File = $cand; Error = $null; Unreadable = $false } }
+        return @{ Found = $false; Separate = $true; File = $cand; Error = "'$cand' has no <Name>$Name</Name>"; Unreadable = $false }
     }
-    @{ Found = $false; Separate = $true; File = $null; Error = "the .tsproj names '$sepFile' for task '$Name', but no such file was found (tried $($candidates -join ', '))" }
+    @{ Found = $false; Separate = $true; File = $null; Error = "the .tsproj names '$sepFile' for task '$Name', but no such file was found (tried $($candidates -join ', '))"; Unreadable = $true }
 }

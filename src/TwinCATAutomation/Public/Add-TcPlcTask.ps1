@@ -117,6 +117,7 @@ function Add-TcPlcTask {
 
     $change = "Add-TcPlcTask $Name"
     $called = $false
+    $verifying = $false   # all create steps done
     $created = [System.Collections.Generic.List[string]]::new()
     $steps = [System.Collections.Generic.List[object]]::new()
     # Rollback: delete what this call created, PLC task first (-AllowNoExport: the object was created
@@ -233,32 +234,44 @@ function Add-TcPlcTask {
 
         # 4. readback
         if ($null -eq $failure) {
+            $verifying = $true
             $mism = [System.Collections.Generic.List[object]]::new()
+            $unread = [System.Collections.Generic.List[string]]::new()   # no value: not a mismatch, never a reason to delete the tasks
             $tItem = Find-TcTreeItemNoThrow -SysManager $sm -Path $tirtPath
             if ($null -eq $tItem) { $mism.Add([PSCustomObject]@{ field = 'TIRT task'; expected = $tirtPath; actual = '(not found)' }) }
             else {
                 $ct = Get-TcTreeItemXmlValue -Item $tItem -XPath 'TreeItem/TaskDef/CycleTime' -Path $tirtPath
                 $data | Add-Member -NotePropertyName readCycleTime -NotePropertyValue $ct
-                if ([string]$ct -ne [string]$cycleTime) { $mism.Add([PSCustomObject]@{ field = 'TaskDef/CycleTime'; expected = [string]$cycleTime; actual = [string]$ct }) }
+                if ($null -eq $ct) { $unread.Add('TaskDef/CycleTime') }
+                elseif ([string]$ct -ne [string]$cycleTime) { $mism.Add([PSCustomObject]@{ field = 'TaskDef/CycleTime'; expected = [string]$cycleTime; actual = [string]$ct }) }
                 if ($hasPriority) {
                     $pr = Get-TcTreeItemXmlValue -Item $tItem -XPath 'TreeItem/TaskDef/Priority' -Path $tirtPath
                     $data | Add-Member -NotePropertyName readPriority -NotePropertyValue $pr
-                    if ([string]$pr -ne [string]$Priority) { $mism.Add([PSCustomObject]@{ field = 'TaskDef/Priority'; expected = [string]$Priority; actual = [string]$pr }) }
+                    if ($null -eq $pr) { $unread.Add('TaskDef/Priority') }
+                    elseif ([string]$pr -ne [string]$Priority) { $mism.Add([PSCustomObject]@{ field = 'TaskDef/Priority'; expected = [string]$Priority; actual = [string]$pr }) }
                 }
             }
             $pItem = Find-TcTreeItemNoThrow -SysManager $sm -Path $plcPath
             if ($null -eq $pItem) { $mism.Add([PSCustomObject]@{ field = 'PLC task'; expected = $plcPath; actual = '(not found)' }) }
             else {
-                $pt = try { [int]$pItem.ItemType } catch { -1 }
-                if ($pt -ne $script:TcPlcTaskItemType) { $mism.Add([PSCustomObject]@{ field = 'PLC task ItemType'; expected = '621'; actual = [string]$pt }) }
+                $pt = Get-TcTreeItemTypeNumber -Item $pItem
+                if ($pt -eq -1) { $unread.Add('PLC task ItemType') }
+                elseif ($pt -ne $script:TcPlcTaskItemType) { $mism.Add([PSCustomObject]@{ field = 'PLC task ItemType'; expected = '621'; actual = [string]$pt }) }
                 $lt = Get-TcTreeItemXmlValue -Item $pItem -XPath 'TreeItem/PlcTaskDef/LinkedTask' -Path $plcPath
-                if ([string]::IsNullOrEmpty($lt)) { $lt = try { [string]$pItem.LinkedTask } catch { $null } }
+                if ([string]::IsNullOrEmpty($lt)) { $ltRaw = Read-TcComValueRetry -Object $pItem -Name 'LinkedTask'; if ($null -ne $ltRaw) { $lt = [string]$ltRaw } }
                 $data | Add-Member -NotePropertyName linkedTask -NotePropertyValue $lt
-                if (-not [string]::Equals([string]$lt, $tirtPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+                if ($null -eq $lt) { $unread.Add('PlcTaskDef/LinkedTask') }
+                elseif (-not [string]::Equals([string]$lt, $tirtPath, [System.StringComparison]::OrdinalIgnoreCase)) {
                     $mism.Add([PSCustomObject]@{ field = 'PlcTaskDef/LinkedTask'; expected = $tirtPath; actual = [string]$lt })
                 }
             }
-            & $record 'verify' ([PSCustomObject]@{ success = ($mism.Count -eq 0); error = [PSCustomObject]@{ code = 'TASK_VERIFY_FAILED' } })
+            & $record 'verify' ([PSCustomObject]@{ success = ($mism.Count -eq 0 -and $unread.Count -eq 0); error = [PSCustomObject]@{ code = 'TASK_VERIFY_FAILED' } })
+            if ($mism.Count -eq 0 -and $unread.Count -gt 0) {
+                $data | Add-Member -NotePropertyName steps -NotePropertyValue $steps.ToArray()
+                $data | Add-Member -NotePropertyName step -NotePropertyValue 'verify'
+                $res = New-TcCreatedUnreadableResult -Code 'TASK_VERIFY_FAILED' -Data $data -Fields $unread.ToArray() -What "'$tirtPath' and '$plcPath' (not saved to the project files yet)"
+                return Register-TcCodeChange -Result $res -Change "$change [not verified]"
+            }
             if ($mism.Count -gt 0) {
                 $data | Add-Member -NotePropertyName mismatches -NotePropertyValue $mism.ToArray()
                 $failure = @{ Step = 'verify'; Code = 'TASK_VERIFY_FAILED'; Inner = $null
@@ -286,8 +299,16 @@ function Add-TcPlcTask {
                 $old = if ($null -ne $data.PSObject.Properties['warnings']) { @($data.warnings) } else { @() }
                 $data | Add-Member -NotePropertyName warnings -NotePropertyValue @($old + @("the .tsproj stores task '$Name' in its own file '$($ts.File)' (<Task File=...>, not measured); read back from there")) -Force
             }
+            elseif ($ts.Unreadable) {
+                # saved, but the file cannot be read back (locked, no valid XML): not "the task is missing", so nothing is deleted
+                & $record 'save-verify' ([PSCustomObject]@{ success = $false; error = [PSCustomObject]@{ code = 'TASK_VERIFY_FAILED' } })
+                $data | Add-Member -NotePropertyName steps -NotePropertyValue $steps.ToArray()
+                $data | Add-Member -NotePropertyName step -NotePropertyValue 'save-verify'
+                $res = New-TcCreatedUnreadableResult -Code 'TASK_VERIFY_FAILED' -Data $data -Fields @('.tsproj TIRT task') -What "'$tirtPath' and '$plcPath' (project saved; reading '$($save.Saved.tsproj)' back failed: $($ts.Error))"
+                return Register-TcCodeChange -Result $res -Change "$change [not verified]"
+            }
             elseif (-not $ts.Found) {
-                $why = if ($ts.Error) { "could not be read ($($ts.Error))" } else { 'has no <Task><Name>' + $Name + '</Name>' }
+                $why = if ($ts.Error) { "does not confirm it ($($ts.Error))" } else { 'has no <Task><Name>' + $Name + '</Name>' }
                 $data | Add-Member -NotePropertyName mismatches -NotePropertyValue @([PSCustomObject]@{ field = '.tsproj TIRT task'; expected = $Name; actual = "'$($save.Saved.tsproj)' $why" }) -Force
                 $failure = @{ Step = 'save-verify'; Code = 'TASK_VERIFY_FAILED'; Inner = $null
                     Message = "the project was saved, but '$($save.Saved.tsproj)' read back from disk $why" }
@@ -345,7 +366,12 @@ function Add-TcPlcTask {
     catch {
         $res = New-TcTreeItemErrorResult -ErrorRecord $_ -DefaultCode 'TASK_CREATE_FAILED' -Data $data -Operation 'Add-TcPlcTask'
         $res.data | Add-Member -NotePropertyName steps -NotePropertyValue $steps.ToArray() -Force
-        if ($created.Count -gt 0) {
+        if ($verifying) {
+            # every create step was done; only the readback / save failed (e.g. IDE_BUSY): nothing says the tasks are wrong
+            $res.data | Add-Member -NotePropertyName rolledBack -NotePropertyValue $false -Force
+            $res.error.message = "$($res.error.message); created and NOT deleted: $($created -join ', ')"
+        }
+        elseif ($created.Count -gt 0) {
             $rb = & $doRollback
             $res.data | Add-Member -NotePropertyName rollback -NotePropertyValue $rb -Force
             $res.data | Add-Member -NotePropertyName rolledBack -NotePropertyValue (@($rb | Where-Object { -not $_.removed }).Count -eq 0) -Force

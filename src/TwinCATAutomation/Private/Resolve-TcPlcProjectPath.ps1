@@ -41,7 +41,11 @@ function Resolve-TcPlcProjectPath {
         $tipc = $sm.LookupTreeItem('TIPC')
         Write-Output -NoEnumerate $tipc.Child(1)
     }
-    $plcName = Invoke-TcComRetry -OperationName 'PLC node name' -ScriptBlock { $plcNode.Name }
+    # Read-TcComValue, not $plcNode.Name: a busy IDE rejects the getter and the PowerShell COM adapter answers $null
+    # without an error, which gave "Tried: 'TIPC^^ Project'" (see Get-TcPlcProjectObjectIndex); now it is retried
+    $plcName = Invoke-TcComRetry -OperationName 'PLC node name' -ScriptBlock { Read-TcComValue -Object $plcNode -Name 'Name' }
+
+    if ([string]::IsNullOrWhiteSpace($plcName)) { throw 'Name of the PLC node (TIPC child 1) could not be read (no value); the PLC project is unknown' }
 
     # Strategy 1: direct LookupTreeItem with constructed path
     $candidatePath = "TIPC^${plcName}^${plcName} Project"
@@ -53,40 +57,33 @@ function Resolve-TcPlcProjectPath {
         }
     }
     catch {
-        if ($_.Exception.Message -match 'IDE_BUSY|IDE_CRASHED') { throw }
+        if ($_.Exception.Message -match 'IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT|CALL_DEADLINE_EXCEEDED') { throw }
         Write-Verbose "LookupTreeItem('$candidatePath') failed: $_"
     }
 
-    # Strategy 2: enumerate children for "Project"
+    # Strategy 2: enumerate children for "Project". PLC_PROJECT_NOT_FOUND only after every child was read: a ChildCount, Child(i),
+    # Name or PathName without a value throws "could not be read"
     $found = Invoke-TcComRetry -OperationName 'Enumerate PLC children' -ScriptBlock {
         $hit = $null
-        for ($i = 1; $i -le $plcNode.ChildCount; $i++) {
-            $child = $plcNode.Child($i)
-            if ($child.Name -match 'Project') {
-                $hit = $child.PathName
+        $names = @()
+        $n = Read-TcChildCount -Item $plcNode
+        for ($i = 1; $i -le $n; $i++) {
+            $child = Get-TcChildItem -Item $plcNode -Index $i
+            $names += (Read-TcChildName -Item $child)
+            if ($names[-1] -match 'Project') {
+                $hit = [string](Read-TcComValue -Object $child -Name 'PathName')
+                if ([string]::IsNullOrWhiteSpace($hit)) { throw "PathName of the PLC project node '$($names[-1])' could not be read (no value)" }
                 break
             }
         }
-        $hit
+        @{ Path = $hit; Names = $names }
     }
-    if (-not [string]::IsNullOrWhiteSpace($found)) {
-        Write-Verbose "PLC project found via enumeration: $found"
-        return $found
+    if ($null -ne $found.Path) {
+        Write-Verbose "PLC project found via enumeration: $($found.Path)"
+        return $found.Path
     }
 
-    $childNames = @()
-    $plcNodePath = ''
-    try {
-        $childInfo = Invoke-TcComRetry -OperationName 'List PLC children' -ScriptBlock {
-            $names = @()
-            for ($i = 1; $i -le $plcNode.ChildCount; $i++) { $names += $plcNode.Child($i).Name }
-            @{ Names = $names; Path = $plcNode.PathName }
-        }
-        $childNames = $childInfo.Names
-        $plcNodePath = $childInfo.Path
-    }
-    catch { }
-    throw "PLC_PROJECT_NOT_FOUND: Could not find PLC Project node. Tried: '$candidatePath'. Children of ${plcNodePath}: $($childNames -join ', ')"
+    throw "PLC_PROJECT_NOT_FOUND: Could not find PLC Project node. Tried: '$candidatePath'. Children of TIPC^${plcName}: $($found.Names -join ', ')"
 }
 
 function Resolve-TcPlcProjectSpec {

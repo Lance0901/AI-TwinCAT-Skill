@@ -110,7 +110,7 @@ function Write-TcPouCode {
         # (measured 2026-10-25 on 4024 and 4026).
         $hasImpl = $kind.HasImplementation
         if ($implGiven -and $null -eq $hasImpl) {
-            $probe = Invoke-TcComRetry -OperationName 'Get ImplementationText' -ScriptBlock { $pouItem.ImplementationText }
+            $probe = Invoke-TcComRetry -OperationName 'Get ImplementationText' -ScriptBlock { Read-TcComValue -Object $pouItem -Name 'ImplementationText' }
             $hasImpl = ($null -ne $probe)
         }
         if ($implGiven -and $hasImpl -eq $false) {
@@ -150,7 +150,7 @@ function Write-TcPouCode {
             $updated += 'implementation'
             if ($cleared) {
                 # read back: '' must read back empty (measured 2026-10-31, 4026 VS2022)
-                $back = Invoke-TcComRetry -OperationName 'Get ImplementationText' -ScriptBlock { $pouItem.ImplementationText }
+                $back = Invoke-TcComRetry -OperationName 'Get ImplementationText' -ScriptBlock { Read-TcComValue -Object $pouItem -Name 'ImplementationText' }
                 if ($null -eq $back -or -not [string]::IsNullOrWhiteSpace([string]$back)) {
                     $res = New-TcResult -Success $false -ErrorCode 'POU_WRITE_FAILED' `
                         -ErrorMessage "ImplementationText = '' was written to '$($r.Path)' but it does not read back empty$(if ($null -eq $back) { ' (null)' }). The body may be unchanged." `

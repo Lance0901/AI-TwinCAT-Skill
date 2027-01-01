@@ -37,8 +37,10 @@ function Get-TcIoTree {
         param($item, [int]$depth = 0)
         if ($depth -gt 8) { return $null }
 
-        $itemName = try { $item.Name } catch { 'unknown' }
-        $itemPath = try { [string]$item.PathName } catch { '' }
+        # Read-TcComValue: a plain property read gives $null without an error when the IDE is busy
+        $itemName = [string](Read-TcComValue -Object $item -Name 'Name')
+        if ([string]::IsNullOrWhiteSpace($itemName)) { $itemName = 'unknown' }
+        $itemPath = [string](Read-TcComValue -Object $item -Name 'PathName')
         $parentPath = if ($itemPath) { $itemPath } elseif ($depth -eq 0) { 'TIID' } else { '' }
         if ($itemPath -and -not $seenPaths.Add($itemPath)) { return $null }
 
@@ -53,7 +55,11 @@ function Get-TcIoTree {
         }
 
         try {
-            foreach ($k in (Get-TcTreeItemDirectChild -Item $item -ParentPath $parentPath)) {
+            $stats = @{}
+            $direct = @(Get-TcTreeItemDirectChild -Item $item -ParentPath $parentPath -Stats $stats)
+            # unknown children are marked, never shown as "no children"
+            if ($stats['ChildCountUnreadable']) { $node | Add-Member -NotePropertyName 'childrenUnreadable' -NotePropertyValue $true }
+            foreach ($k in $direct) {
                 $childNode = Read-IoItem -item $k.Item -depth ($depth + 1)
                 if ($null -ne $childNode) { $node.children += $childNode }
             }

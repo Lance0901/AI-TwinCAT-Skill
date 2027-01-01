@@ -105,6 +105,10 @@ $OnCreate = {
     $nm = if ($global:T.Mode -eq 'objn') { "$($Name)_Obj1" } else { $Name }
     $m = Add-MockModule "$Folder^$nm (TcNtpExternalTimeProvider)" '#x01010020'
     if ($global:T.Mode -eq 'objn-hr') { }
+    if ($global:T.Mode -eq 'no-xml') {
+        # New-TcTreeItem reads the new child too: unusable only for the readback of Add-TcComModule
+        $m | Add-Member -Force ScriptMethod ProduceXml { param($rec) if (@(Get-PSCallStack | Where-Object { $_.Command -eq 'New-TcTreeItem' }).Count -eq 0) { return 'not xml' }; $this.Xml }
+    }
     if ($global:T.Mode -eq 'wrong-guid') { $m.Xml = $m.Xml -replace '7E6D2FDA', '00000000' }
     return $m
 }
@@ -123,12 +127,15 @@ function Reset-Mock {
 }
 $sm = New-MockSysManager
 $sm | Add-Member ScriptMethod GetModuleManager {
+    if ($global:T.Mode -eq 'mm-null') { return $null }
+    if ($global:T.Mode -eq 'mm-throw') { throw (New-ComError 'Unspecified error' ([int]0x80004005)) }
     $mods = [PSCustomObject]@{}
-    $mods | Add-Member ScriptProperty Count { @($global:T.Nodes.Values | Where-Object { $_.ItemType -eq 48 }).Count }
+    $mods | Add-Member ScriptProperty Count { if ($global:T.Mode -eq 'mm-count') { return $null }; @($global:T.Nodes.Values | Where-Object { $_.ItemType -eq 48 }).Count }
     $mods | Add-Member ScriptMethod Item {
         param($i)
+        if ($global:T.Mode -eq 'mm-item' -and $i -eq 0) { throw (New-ComError 'Unspecified error' ([int]0x80004005)) }
         $n = @($global:T.Nodes.Values | Where-Object { $_.ItemType -eq 48 } | Sort-Object PathName)[$i]
-        [PSCustomObject]@{ ModuleInstanceName = ($n.Name -replace ' \(.*\)$', ''); ModuleTypeName = 'TcNtpExternalTimeProvider'; oid = $n.Props.Oid; ParentOID = 0; ClassID = ''; PathName = $n.PathName }
+        [PSCustomObject]@{ ModuleInstanceName = $(if ($global:T.Mode -ne 'mm-name') { $n.Name -replace ' \(.*\)$', '' }); ModuleTypeName = 'TcNtpExternalTimeProvider'; oid = $n.Props.Oid; ParentOID = 0; ClassID = ''; PathName = $(if ($global:T.Mode -ne 'mm-path') { $n.PathName }) }
     }
     $mm = [PSCustomObject]@{ Modules = $mods }
     $mm | Add-Member ScriptMethod GetOnlineModulePara {
@@ -198,6 +205,37 @@ try {
     Reset-Mock; Reset-BuildRequired; $global:T.Mode = 'wrong-guid'
     $r = Add-TcComModule -Name NtpW -ClassId $NtpGuid -DryRun $false
     Check 'AddTcComModule readback GUID differs -> TCCOM_VERIFY_FAILED, rolled back' ($r.error.code -eq 'TCCOM_VERIFY_FAILED' -and $r.data.rolledBack -and -not $global:T.Nodes.ContainsKey("$Folder^NtpW (TcNtpExternalTimeProvider)")) (J $r)
+    # PR #366 review: a readback without a value is not a mismatch, a module the manager does not give is not "no such module"
+    Reset-Mock; Reset-BuildRequired; $global:T.Mode = 'no-xml'
+    $r = Add-TcComModule -Name NtpU -ClassId $NtpGuid -DryRun $false
+    Check 'AddTcComModule readback without a usable ProduceXml -> TCCOM_VERIFY_FAILED, instance kept' ($r.error.code -eq 'TCCOM_VERIFY_FAILED' -and $r.data.rolledBack -eq $false -and (@($r.data.unreadable) -join ',') -eq 'ProduceXml' -and @(Get-Sets | Where-Object { $_ -like 'DeleteChild*' }).Count -eq 0 -and (Get-CodeChanged) -match 'not verified') "$(J $r) $((Get-Sets) -join ';')"
+    # one instance only: the COM collection is enumerable and must not be unrolled to that instance (it has no Count)
+    $one = & $mod {
+        $mi = [PSCustomObject]@{ ModuleInstanceName = 'Only'; ModuleTypeName = 'T'; oid = 1; PathName = 'X^Only' }
+        $c = [System.Collections.ArrayList]::new(); $null = $c.Add($mi)
+        $mm = New-Object PSObject; $mm | Add-Member NoteProperty Modules $c
+        $s = New-Object PSObject; $s | Add-Member NoteProperty Mm $mm; $s | Add-Member ScriptMethod GetModuleManager { $this.Mm }
+        @(Get-TcComModuleManagerList -SysManager $s)
+    }
+    Check 'module manager with one instance -> listed' (@($one).Count -eq 1 -and $one[0].instanceName -eq 'Only') (J $one)
+    foreach ($m in 'mm-count', 'mm-name', 'mm-path') {
+        Reset-Mock; $global:T.Mode = $m
+        $r = Get-TcComModuleParameter -Module NtpProbe
+        Check "module manager $m without a value -> error, the instance found elsewhere is not taken" ((-not $r.success) -and $r.error.message -match 'could not be read') (J $r)
+    }
+    # PR #366 review 2: a namesake only the manager lists (index 0). Whatever error hides it, the one in the folder is not written to
+    foreach ($m in 'ok', 'mm-item', 'mm-throw', 'mm-null') {
+        Reset-Mock; Reset-BuildRequired
+        $null = Add-MockNode 'TIPC' 0; $null = Add-MockNode 'TIPC^plc' 56
+        $null = Add-MockModule 'TIPC^plc^NtpProbe' '#x01010040' @(1)
+        $global:T.Mode = $m
+        $want = if ($m -eq 'ok') { 'matches several instances' } else { 'could not be read.*nothing was changed.*tree path' }
+        $r = Set-TcComModuleParameter -Module NtpProbe -Name PollInterval -Value 5000 -DryRun $false
+        $r2 = Set-TcComModuleContext -Module NtpProbe -ContextId 1 -Task 'TIRT^PlcTask' -DryRun $false
+        Check "namesake only in the module manager, $m -> parameter and context not written" ((-not $r.success) -and (-not $r2.success) -and $r.error.message -match $want -and $r2.error.message -match $want -and (Get-Sets).Count -eq 0) "$(J $r.error) $(J $r2.error) $((Get-Sets) -join ';')"
+        $r = Set-TcComModuleParameter -Module $Ntp -Name PollInterval -Value 5000 -DryRun $false
+        Check "namesake, $m -> the tree path still works" ($r.success -and (Get-Sets).Count -eq 1) (J $r)
+    }
     Reset-Mock; Reset-BuildRequired; $global:T.Dialog = New-MockDialog
     $r = Add-TcComModule -Name NtpD -ClassId $NtpGuid -DryRun $false
     Check 'AddTcComModule modal dialog -> IDE_MODAL_DIALOG, nothing created / recorded' ($r.error.code -eq 'IDE_MODAL_DIALOG' -and (Get-Sets).Count -eq 0 -and $null -eq (Get-CodeChanged)) (J $r.error)

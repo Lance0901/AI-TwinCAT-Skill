@@ -84,7 +84,7 @@ function New-MockDte {
         [PSCustomObject]@{ Value = "$($a.Name)|$($a.MockSol)" }
     }
     $solObj = [PSCustomObject]@{ FullName = $sln; SolutionBuild = $sb; Properties = $props }
-    if ($Unsaved) { $solObj | Add-Member -NotePropertyName Saved -NotePropertyValue $false }
+    $solObj | Add-Member -NotePropertyName Saved -NotePropertyValue (-not $Unsaved)   # never $null in a real IDE (VS2022, measured 2027-01-01)
     $dte = [PSCustomObject]@{ Solution = $solObj }
     & $mod { param($d) $script:TcDte = $d } $dte
 }
@@ -538,6 +538,26 @@ try {
     & $mod { $script:TcDte.Solution.FullName = 'C:\nonexistent-tcauto-unit\none.sln' }
     $list = @(& $mod { Get-TcSolutionConfigurations })
     Check 'sln-reason-unreadable' (@($list | Where-Object { $_.SlnUnusableReason -eq 'sln-unreadable' }).Count -eq 2) (($list | ForEach-Object { $_.SlnUnusableReason }) -join ',')
+
+    # PR #366 review: Saved rejected by a busy IDE -> read again; no value -> the .sln may be stale, it is not used
+    New-MockDte -Rows $rel -Active 1 -NoPlatformName
+    & $mod {
+        $script:UnitComMember = ${function:Get-TcComMember}; $script:UnitDelay = $script:TcComRetryDelayMs; $script:TcComRetryDelayMs = 1; $global:SavedBusy = 1
+        $script:TcDte.Solution.PSObject.Properties.Remove('Saved')
+        $script:TcDte.Solution | Add-Member ScriptProperty Saved { if ($global:SavedBusy -gt 0) { $null } else { $false } }
+        function script:Get-TcComMember { param($Object, [string]$Name, [object[]]$Arguments, [switch]$Method)
+            if ($Name -eq 'Saved' -and $global:SavedBusy -gt 0) { $global:SavedBusy--; throw [System.Runtime.InteropServices.COMException]::new('Call was rejected by callee. (0x80010001 (RPC_E_CALL_REJECTED))', [int]0x80010001) }
+            & $script:UnitComMember @PSBoundParameters }
+    }
+    $list = @(& $mod { Get-TcSolutionConfigurations })
+    Check 'saved-rejected-once-is-read-again' (@($list | Where-Object { $_.SlnUnusableReason -eq 'unsaved' -and $null -eq $_.SolutionPlatform }).Count -eq 2) (($list | ForEach-Object { "$($_.SolutionPlatform)/$($_.SlnUnusableReason)" }) -join ',')
+    & $mod { Set-Item function:script:Get-TcComMember $script:UnitComMember; $script:TcComRetryDelayMs = $script:UnitDelay }
+    New-MockDte -Rows $rel -Active 1 -NoPlatformName
+    & $mod { $script:TcDte.Solution.Saved = $null }
+    $list = @(& $mod { Get-TcSolutionConfigurations })
+    Check 'saved-without-value-sln-not-used' (@($list | Where-Object { $_.SlnUnusableReason -eq 'saved-unknown' -and $null -eq $_.SolutionPlatform }).Count -eq 2) (($list | ForEach-Object { "$($_.SolutionPlatform)/$($_.SlnUnusableReason)" }) -join ',')
+    $st = & $mod { param($c) Get-TcPlatformMapStatus -SameConfig $c } @($list | ForEach-Object { $_ | Add-Member -PassThru -Force NoteProperty MatchPlatform 'x' })
+    Check 'saved-without-value-reason-text' (-not $st.Reliable -and $st.Reason -match 'Solution\.Saved could not be read') "$($st.Code): $($st.Reason)"
 
     # --- Get-TcSlnConfigurationPlatforms: missing file, no section, section ---
     $none = & $mod { Get-TcSlnConfigurationPlatforms -Path 'C:\nonexistent-tcauto-unit\none.sln' }

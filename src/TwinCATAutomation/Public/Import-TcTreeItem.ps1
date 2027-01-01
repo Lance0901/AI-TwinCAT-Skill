@@ -158,8 +158,8 @@ function Import-TcTreeItem {
         $stage = 'verify'
         $candidates = [System.Collections.Generic.List[string]]::new()
         if ($null -ne $imported) {
-            $ip = try { [string]$imported.PathName } catch { '' }
-            $iname = try { [string]$imported.Name } catch { '' }
+            $ip = [string](Read-TcComValueRetry -Object $imported -Name 'PathName')
+            $iname = [string](Read-TcComValueRetry -Object $imported -Name 'Name')
             if (-not [string]::IsNullOrWhiteSpace($ip)) { $candidates.Add($ip) }
             if (-not [string]::IsNullOrWhiteSpace($iname)) { $candidates.Add("$Path^$iname") }
         }
@@ -177,7 +177,7 @@ function Import-TcTreeItem {
                 -ErrorMessage "ImportChild returned, but no imported item is found below '$Path' (looked for: $(@($candidates) -join ', '))." -Hint (Get-TcErrorHint -Code 'TREEITEM_VERIFY_FAILED')
         }
         else {
-            $s = Get-TcTreeItemSummary -Item $found
+            $s = Invoke-TcComRetry -OperationName 'Read imported item' -ScriptBlock { Get-TcTreeItemSummary -Item $found }
             $data | Add-Member -NotePropertyName importedName -NotePropertyValue $s.name
             $data | Add-Member -NotePropertyName itemType -NotePropertyValue $s.itemType
             $data | Add-Member -NotePropertyName verified -NotePropertyValue $true

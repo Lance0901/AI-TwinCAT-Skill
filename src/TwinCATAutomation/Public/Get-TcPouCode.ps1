@@ -84,7 +84,7 @@ function Get-TcPouCode {
         # objectKind / hasImplementation from ItemType (Get-TcPlcObjectKind): a DUT / GVL / ITF
         # has no implementation part, so implementation = $null means "none", not "read failed"
         $kind = Get-TcPlcObjectKind -Item $pouItem
-        $declText = Invoke-TcComRetry -OperationName 'Get DeclarationText' -ScriptBlock { $pouItem.DeclarationText }
+        $declText = Invoke-TcComRetry -OperationName 'Get DeclarationText' -ScriptBlock { Read-TcComValue -Object $pouItem -Name 'DeclarationText' }
         # a declaration that reads $null is a failed read for the measured types (POU, DUT, GVL,
         # ITF, method, ITF method, property all return one; an action has none: ItemType 608
         # reads $null, measured 2026-10-25 on 4024 and 4026). 612-616 are not measured: a
@@ -100,7 +100,7 @@ function Get-TcPouCode {
         $implText = $null
         $implReadable = $null
         if ($hasImpl -ne $false) {
-            $implText = Invoke-TcComRetry -OperationName 'Get ImplementationText' -ScriptBlock { $pouItem.ImplementationText }
+            $implText = Invoke-TcComRetry -OperationName 'Get ImplementationText' -ScriptBlock { Read-TcComValue -Object $pouItem -Name 'ImplementationText' }
             if ($null -eq $hasImpl) {
                 # unknown ItemType: an item without ImplementationText gives $null through late
                 # binding (as DUT / GVL / ITF do, measured 2026-10-25 on 4024 and 4026)

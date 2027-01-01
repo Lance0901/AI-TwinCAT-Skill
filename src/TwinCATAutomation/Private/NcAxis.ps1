@@ -49,7 +49,7 @@ function Get-TcNcTaskList {
         NC tasks below TINC: @{ Tinc = <item> | $null; Tasks = @(@{ name; path }) }.
     .DESCRIPTION
         A task is a TINC child with ItemType 1 (measured, phase3-probe.md question 1). TINC not
-        found -> Tinc $null, no task. IDE_* errors are thrown.
+        found -> Tinc $null, no task. IDE_* errors are thrown; so is a child of TINC that cannot be read.
     .PARAMETER SysManager
         ITcSysManager.
     #>
@@ -58,19 +58,23 @@ function Get-TcNcTaskList {
     $tinc = Find-TcTreeItemNoThrow -SysManager $SysManager -Path 'TINC'
     $tasks = [System.Collections.Generic.List[object]]::new()
     if ($null -ne $tinc) {
-        $count = 0
-        try { $count = [int]$tinc.ChildCount } catch { $count = 0 }
-        for ($i = 1; $i -le $count; $i++) {
-            $c = $null
-            try { $c = $tinc.Child($i) } catch { continue }
-            if ($null -eq $c) { continue }
-            $t = try { [int]$c.ItemType } catch { -1 }
-            if ($t -ne $script:TcNcTaskItemType) { continue }
-            $n = [string](Get-TcTreeItemPropertyNoThrow -Item $c -Name 'Name' -Default '')
-            $p = [string](Get-TcTreeItemPropertyNoThrow -Item $c -Name 'PathName' -Default '')
-            if ([string]::IsNullOrWhiteSpace($p)) { $p = "TINC^$n" }
-            $tasks.Add([PSCustomObject]@{ name = $n; path = $p })
+        $rows = Invoke-TcComRetry -OperationName 'NC tasks below TINC' -ScriptBlock {
+            $__rows = [System.Collections.Generic.List[object]]::new()
+            $__count = Read-TcChildCount -Item $tinc
+            for ($__i = 1; $__i -le $__count; $__i++) {
+                # a child left out could be a task: Resolve-TcNcTask would then take the remaining one as "the only NC task"
+                $__c = Get-TcChildItem -Item $tinc -Index $__i
+                $__t = Read-TcComValue -Object $__c -Name 'ItemType'
+                if ($null -eq $__t) { throw "ItemType of child $__i of TINC could not be read; the NC tasks are unknown" }
+                if ([int]$__t -ne $script:TcNcTaskItemType) { continue }
+                $__n = Read-TcChildName -Item $__c
+                $__p = [string](Read-TcComValue -Object $__c -Name 'PathName')
+                if ([string]::IsNullOrWhiteSpace($__p)) { $__p = "TINC^$__n" }
+                $__rows.Add([PSCustomObject]@{ name = $__n; path = $__p })
+            }
+            Write-Output -NoEnumerate $__rows.ToArray()
         }
+        foreach ($row in @($rows)) { $tasks.Add($row) }
     }
     return @{ Tinc = $tinc; Tasks = $tasks.ToArray() }
 }
@@ -129,6 +133,8 @@ function Get-TcNcAxisList {
         $axes = Find-TcTreeItemNoThrow -SysManager $SysManager -Path "$($t.path)^Axes"
         if ($null -eq $axes) { continue }
         foreach ($c in @(Get-TcTreeItemChildList -Item $axes)) {
+            # left out, a second axis of that name would stay unseen and the other one be changed
+            if ($c.itemType -eq -1) { throw "ItemType of '$($t.path)^Axes^$($c.name)' could not be read; the NC axes are unknown" }
             if ($c.itemType -ne $script:TcNcAxisItemType) { continue }
             $out.Add([PSCustomObject]@{ name = $c.name; path = "$($t.path)^Axes^$($c.name)"; task = $t.path })
         }
@@ -163,7 +169,7 @@ function Resolve-TcNcAxis {
     if ($Axis.Contains('^')) {
         $r = Resolve-TcTreeItem -SysManager $SysManager -Path $Axis -Data $Data -ParameterName 'Axis'
         if ($null -ne $r.Result) { return @{ Path = $null; Item = $null; Result = $r.Result } }
-        $t = try { [int]$r.Item.ItemType } catch { -1 }
+        $t = Get-TcTreeItemTypeNumber -Item $r.Item
         if ($t -ne $script:TcNcAxisItemType) {
             $Data | Add-Member -NotePropertyName itemType -NotePropertyValue $t -Force
             return (& $fail 'NC_AXIS_NOT_FOUND' "-Axis '$Axis' is not an NC axis (ItemType $t, expected 22); nothing was changed.")
@@ -205,7 +211,7 @@ function Get-TcNcAxisChildTypes {
         if ($null -eq $c) { $out[$pair[0]] = $null; continue }
         $out[$pair[0]] = [PSCustomObject]@{
             path        = "$AxisPath^$($pair[1])"
-            subType     = $(try { [int]$c.ItemSubType } catch { -1 })
+            subType     = [int](Get-TcTreeItemPropertyNoThrow -Item $c -Name 'ItemSubType' -Default -1)
             subTypeName = [string](Get-TcTreeItemPropertyNoThrow -Item $c -Name 'ItemSubTypeName' -Default '')
         }
     }
@@ -487,6 +493,31 @@ function Resolve-TcPlcInstancePath {
     }
     if ($cands.Count -eq 1) { return @{ Path = $cands[0]; Note = $null } }
     return @{ Path = $default; Note = "$($cands.Count) children of '$PlcNodePath' have process images; '$default' is assumed" }
+}
+
+function New-TcCreatedUnreadableResult {
+    <#
+    .SYNOPSIS
+        Failed result of a create whose readback gave no value (nothing read is wrong): the object is kept, not rolled back.
+    .DESCRIPTION
+        Adds data.unreadable (field names), verified = $false, rolledBack = $false. A value that was read and differs is a
+        mismatch: the cmdlets roll that back.
+    .PARAMETER Code
+        Error code (<X>_VERIFY_FAILED of the cmdlet).
+    .PARAMETER Data
+        Data of the cmdlet.
+    .PARAMETER Fields
+        What could not be read.
+    .PARAMETER What
+        The created object(s), for the message.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Code, [Parameter(Mandatory)][object]$Data, [Parameter(Mandatory)][string[]]$Fields, [Parameter(Mandatory)][string]$What)
+    $Data | Add-Member -NotePropertyName unreadable -NotePropertyValue $Fields -Force
+    $Data | Add-Member -NotePropertyName rolledBack -NotePropertyValue $false -Force
+    $Data | Add-Member -NotePropertyName verified -NotePropertyValue $false -Force
+    New-TcResult -Success $false -ErrorCode $Code -Data $Data -Hint (Get-TcErrorHint -Code 'CREATED_NOT_READABLE') `
+        -ErrorMessage "CreateChild returned, but the readback could not be done: no value for $($Fields -join ', '). $What was created and NOT deleted; whether it is right is unknown."
 }
 
 function Invoke-TcNcAxisRollback {

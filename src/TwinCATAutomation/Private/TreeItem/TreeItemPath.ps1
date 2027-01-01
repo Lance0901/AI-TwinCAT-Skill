@@ -109,8 +109,9 @@ function Get-TcTreeItemDirectChild {
         (Test-TcComMustRethrow): inside Invoke-TcComRetry the raw COM error is retried or classified,
         never turned into a missing child (#184 review). Any other failure of Child(i) (throws or
         returns $null) skips that child and is counted in -Stats.Unreadable. A ChildCount that cannot be
-        read gives no children and sets -Stats.ChildCountUnreadable; a property getter that throws reads
-        as $null in PowerShell, so a busy ChildCount ends up here, not in a retry.
+        read for another reason gives no children and sets -Stats.ChildCountUnreadable. ChildCount and
+        PathName are read with Read-TcComValue, because '$item.ChildCount' gives $null without an error
+        when the IDE rejects the getter. Call this function inside Invoke-TcComRetry.
     .PARAMETER Item
         ITcSmTreeItem.
     .PARAMETER ParentPath
@@ -129,10 +130,8 @@ function Get-TcTreeItemDirectChild {
     $count = 0
     $unreadable = 0
     $countUnreadable = $false
-    # PowerShell (no strict mode) returns $null for a property whose getter throws instead of raising
-    # (PS 5.1, measured 2026-11-08 with a .NET getter), so a $null ChildCount is the unreadable case.
     try {
-        $raw = $Item.ChildCount
+        $raw = Read-TcComValue -Object $Item -Name 'ChildCount'
         if ($null -eq $raw) { $countUnreadable = $true } else { $count = [int]$raw }
     }
     catch {
@@ -145,12 +144,7 @@ function Get-TcTreeItemDirectChild {
         try {
             $c = $Item.Child($i)
             if ($null -eq $c) { $unreadable++; continue }
-            $p = ''
-            try { $p = [string]$c.PathName }
-            catch {
-                if (Test-TcComMustRethrow -ErrorRecord $_) { throw }
-                $p = ''
-            }
+            $p = [string](Read-TcComValue -Object $c -Name 'PathName')
             $all.Add([PSCustomObject]@{ Item = $c; Path = $p })
         }
         catch {
@@ -206,25 +200,29 @@ function Get-TcTreeItemDirectChildInfo {
     [CmdletBinding()]
     param([Parameter(Mandatory)][object]$Item, [Parameter()][AllowNull()][AllowEmptyString()][string]$Path, [int]$Max = 0)
     if ($Max -le 0) { $Max = $script:TcTreeItemMaxChildNames }
-    $own = try { [string]$Item.PathName } catch { '' }
-    if ([string]::IsNullOrWhiteSpace($own)) { $own = $Path }
-    $stats = @{}
-    $direct = @(Get-TcTreeItemDirectChild -Item $Item -ParentPath $own -Stats $stats)
-    $unreadable = [int]$stats['Unreadable']
-    $names = [System.Collections.Generic.List[string]]::new()
-    foreach ($k in $direct) {
-        if ($names.Count -ge $Max) { break }
-        try { $names.Add([string]$k.Item.Name) } catch { continue }
-    }
-    $raw = -1
-    if (-not $stats['ChildCountUnreadable']) { try { $raw = [int]$Item.ChildCount } catch { $raw = -1 } }
-    $count = $direct.Count + $unreadable
-    [PSCustomObject]@{
-        Names         = $names.ToArray()
-        Count         = $count
-        Unreadable    = $(if ($stats['ChildCountUnreadable']) { -1 } else { $unreadable })
-        Truncated     = (($count -gt $names.Count) -or ($unreadable -ne 0) -or [bool]$stats['ChildCountUnreadable'])
-        RawChildCount = $raw
+    Invoke-TcComRetry -OperationName "Direct children of $Path" -ScriptBlock {
+        $own = [string](Read-TcComValue -Object $Item -Name 'PathName')
+        if ([string]::IsNullOrWhiteSpace($own)) { $own = $Path }
+        $stats = @{}
+        $direct = @(Get-TcTreeItemDirectChild -Item $Item -ParentPath $own -Stats $stats)
+        $unreadable = [int]$stats['Unreadable']
+        $names = [System.Collections.Generic.List[string]]::new()
+        foreach ($k in $direct) {
+            if ($names.Count -ge $Max) { break }
+            # a Name without a value is left out of Names: Count stays higher, so Truncated says so
+            $n = [string](Read-TcComValue -Object $k.Item -Name 'Name')
+            if (-not [string]::IsNullOrWhiteSpace($n)) { $names.Add($n) }
+        }
+        $raw = -1
+        if (-not $stats['ChildCountUnreadable']) { $v = Read-TcComValue -Object $Item -Name 'ChildCount'; if ($null -ne $v) { $raw = [int]$v } }
+        $count = $direct.Count + $unreadable
+        [PSCustomObject]@{
+            Names         = $names.ToArray()
+            Count         = $count
+            Unreadable    = $(if ($stats['ChildCountUnreadable']) { -1 } else { $unreadable })
+            Truncated     = (($count -gt $names.Count) -or ($unreadable -ne 0) -or [bool]$stats['ChildCountUnreadable'])
+            RawChildCount = $raw
+        }
     }
 }
 
@@ -233,8 +231,9 @@ function Get-TcTreeItemChildNames {
     .SYNOPSIS
         Names of the children of a tree item (ITcSmTreeItem.ChildCount / Child(i), 1-based).
     .DESCRIPTION
-        At most -Max names, in Child(i) order. A child that cannot be read is skipped. Returns a string
-        array. Without -DirectOnly every Child(i) is listed as XAE returns it (the CreateChild /
+        At most -Max names, in Child(i) order. Busy COM errors are retried (Invoke-TcComRetry; IDE_* when
+        the IDE stays busy). A ChildCount, Child(i) or Name without a value throws (not with -DirectOnly,
+        which only feeds hints: skipped there). Returns a string array. Without -DirectOnly every Child(i) is listed as XAE returns it (the CreateChild /
         ImportChild / task program checks compare the same raw list before and after, and the task
         program tools rely on their own parent-mismatch check). -DirectOnly lists only the direct
         children (Get-TcTreeItemDirectChild, #182): used for nearestChildren of TREEITEM_NOT_FOUND.
@@ -252,27 +251,27 @@ function Get-TcTreeItemChildNames {
     [CmdletBinding()]
     param([Parameter(Mandatory)][object]$Item, [int]$Max = 0, [switch]$DirectOnly, [Parameter()][AllowNull()][AllowEmptyString()][string]$ParentPath)
     if ($Max -le 0) { $Max = $script:TcTreeItemMaxChildNames }
-    $names = [System.Collections.Generic.List[string]]::new()
-    if ($DirectOnly) {
-        # PowerShell variable names are case-insensitive: $own must not be named $parentPath.
-        $own = try { [string]$Item.PathName } catch { '' }
-        if ([string]::IsNullOrWhiteSpace($own)) { $own = $ParentPath }
-        foreach ($k in (Get-TcTreeItemDirectChild -Item $Item -ParentPath $own)) {
-            if ($names.Count -ge $Max) { break }
-            try { $names.Add([string]$k.Item.Name) } catch { continue }
+    $list = Invoke-TcComRetry -OperationName 'Child names of a tree item' -ScriptBlock {
+        $names = [System.Collections.Generic.List[string]]::new()
+        if ($DirectOnly) {
+            # PowerShell variable names are case-insensitive: $own must not be named $parentPath.
+            $own = [string](Read-TcComValue -Object $Item -Name 'PathName')
+            if ([string]::IsNullOrWhiteSpace($own)) { $own = $ParentPath }
+            foreach ($k in (Get-TcTreeItemDirectChild -Item $Item -ParentPath $own)) {
+                if ($names.Count -ge $Max) { break }
+                $n = [string](Read-TcComValue -Object $k.Item -Name 'Name')
+                if (-not [string]::IsNullOrWhiteSpace($n)) { $names.Add($n) }
+            }
         }
-        return $names.ToArray()
-    }
-    $count = 0
-    try { $count = [int]$Item.ChildCount } catch { $count = 0 }
-    for ($i = 1; $i -le $count -and $names.Count -lt $Max; $i++) {
-        try {
-            $c = $Item.Child($i)
-            if ($null -ne $c) { $names.Add([string]$c.Name) }
+        else {
+            $count = Read-TcChildCount -Item $Item
+            for ($i = 1; $i -le $count -and $names.Count -lt $Max; $i++) {
+                $names.Add((Read-TcChildName -Item (Get-TcChildItem -Item $Item -Index $i)))
+            }
         }
-        catch { continue }
+        Write-Output -NoEnumerate $names.ToArray()
     }
-    return $names.ToArray()
+    return $list
 }
 
 # DISABLED_STATE value -> name (InfoSys link in the header).
@@ -286,14 +285,16 @@ function Get-TcTreeItemDisabledState {
         disabledState: the DISABLED_STATE name (SMDS_NOT_DISABLED / SMDS_DISABLED /
         SMDS_PARENT_DISABLED); disabled: $true for SMDS_DISABLED and SMDS_PARENT_DISABLED (the item is
         not active either way), $false for SMDS_NOT_DISABLED. Both $null when Disabled cannot be read
-        or holds a value that is not one of the three: never guessed.
+        or holds a value that is not one of the three: never guessed. A busy COM error is thrown: call it
+        inside Invoke-TcComRetry.
     .PARAMETER Item
         ITcSmTreeItem.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][object]$Item)
     $v = $null
-    try { $raw = $Item.Disabled; if ($null -ne $raw) { $v = [int]$raw } } catch { $v = $null }
+    $raw = Read-TcComValue -Object $Item -Name 'Disabled'
+    if ($null -ne $raw) { try { $v = [int]$raw } catch { $v = $null } }
     if ($null -eq $v -or -not $script:TcDisabledStateNames.ContainsKey($v)) {
         return [PSCustomObject]@{ disabled = $null; disabledState = $null }
     }
@@ -307,18 +308,19 @@ function Get-TcTreeItemSummary {
     .DESCRIPTION
         type: name from $script:TcPlcItemTypeNames (Get-TcProjectTree) when the ItemType is known,
         else the number as text. disabled / disabledState: Get-TcTreeItemDisabledState.
-        Unreadable properties are -1 / $null.
+        Unreadable properties are -1 / $null. A busy COM error is thrown: call it inside Invoke-TcComRetry.
     .PARAMETER Item
         ITcSmTreeItem.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][object]$Item)
-    $name = try { [string]$Item.Name } catch { $null }
-    $path = try { [string]$Item.PathName } catch { $null }
-    $itemType = try { [int]$Item.ItemType } catch { -1 }
-    $subType = try { [int]$Item.ItemSubType } catch { -1 }
-    $subTypeName = try { [string]$Item.ItemSubTypeName } catch { $null }
-    $childCount = try { [int]$Item.ChildCount } catch { 0 }
+    $num = { param($n) $v = Read-TcComValue -Object $Item -Name $n; if ($null -eq $v) { -1 } else { [int]$v } }
+    $name = Read-TcComValue -Object $Item -Name 'Name'
+    $path = Read-TcComValue -Object $Item -Name 'PathName'
+    $itemType = & $num 'ItemType'
+    $subType = & $num 'ItemSubType'
+    $subTypeName = Read-TcComValue -Object $Item -Name 'ItemSubTypeName'
+    $childCount = & $num 'ChildCount'
     $type = [string]$itemType
     if ($null -ne $script:TcPlcItemTypeNames -and $script:TcPlcItemTypeNames.ContainsKey($itemType)) { $type = $script:TcPlcItemTypeNames[$itemType] }
     $dis = Get-TcTreeItemDisabledState -Item $Item

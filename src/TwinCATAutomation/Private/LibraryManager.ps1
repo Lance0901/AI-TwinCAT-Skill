@@ -54,13 +54,7 @@ function Get-TcComValue {
     #>
     [CmdletBinding()]
     param([Parameter()][AllowNull()]$Object, [Parameter(Mandatory)][string]$Name)
-    if ($null -eq $Object) { return $null }
-    try { $v = $Object.$Name }
-    catch {
-        if ($_.Exception.ToString() -match $script:TcComRethrowPattern) { throw }
-        return $null
-    }
-    Write-Output -NoEnumerate $v
+    Write-Output -NoEnumerate (Read-TcComValue -Object $Object -Name $Name)
 }
 
 function ConvertTo-TcLibraryInfo {
@@ -160,8 +154,12 @@ function Get-TcLibraryReferenceList {
     $namesOnly = [bool]$NamesOnly
     $list = Invoke-TcComRetry -OperationName 'References' -ScriptBlock {
         $__out = [System.Collections.Generic.List[object]]::new()
-        foreach ($__ref in $r.References) {
-            if ($namesOnly) { $__out.Add([string]$__ref.Name) }
+        # an unreadable list or entry is an error, never "no reference"
+        $__refs = Get-TcComValue -Object $r -Name 'References'
+        if ($null -eq $__refs) { throw 'ITcPlcLibraryManager.References could not be read' }
+        foreach ($__ref in $__refs) {
+            if ($null -eq $__ref) { throw 'an entry of ITcPlcLibraryManager.References could not be read' }
+            if ($namesOnly) { $__out.Add([string](Get-TcComValue -Object $__ref -Name 'Name')) }
             else { $__out.Add((ConvertTo-TcLibraryReference -Reference $__ref)) }
         }
         Write-Output -NoEnumerate $__out.ToArray()

@@ -201,6 +201,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **為什麼**:XAE 正在顯示 modal dialog(license、「專案已修改」、build 確認)或在跑長操作,COM 回 `RPC_E_CALL_REJECTED`(0x80010001)或 `RPC_E_SERVERCALL_RETRYLATER`(0x8001010A)。模組已退避重試 1/2/4/8/16 秒(共約 31 秒)仍被拒。
 - **下一步**:先 `Get-TcIdeModalDialog -ProcessId <data.ideProcessId>`(MCP `GetIdeModalDialog ProcessId=...`)看是哪個視窗(`reload-prompt` → `Reset-TcSolution`),切到 XAE 關掉 dialog,重跑同一個 cmdlet。IDE COM 參考仍有效,不用 `Connect-TcIde`。常見 dialog 來源:license 試用到期提示、Activate 時的「Restart TwinCAT System」(用 `-Force` 走 ADS 就不會出現)。
 - **`Connect-TcIde -SolutionPath` 回 `IDE_BUSY`(#29)**:開著這個 sln 的 IDE 被認出來(證據見「IDE_MODAL_DIALOG」的 #29 條目),但它拒絕 DTE 呼叫而且 UI Automation 找不到 dialog。強證據(`module-state` / `session-record` / `dialog-path`)時,沒有 dialog 也會回 `IDE_BUSY` 並 attach(`data.attached = true`);只有標題、證據矛盾、或兩個 IDE 都符合時不 attach(hint `IDE_BLOCKED_SAME_NAME`,見該節)。兩種情況都**不另開 IDE**(有沒有 `-NoLaunch` 都一樣),`data.ideProcessId` / `rotDisplayName` / `windowTitle` / `matchedBy` / `probe` / `notAttachedReason` 說明判斷依據。等它忙完(或關掉 dialog)再重跑同一個 `Connect-TcIde`;確定那不是你的 IDE 就加 `-LaunchIfBlocked` 另開。
+- **忙碌不再被讀成空值(PR #366)**:IDE 拒絕讀屬性時,PowerShell 的 `$item.Name` 得到 `$null`、不丟例外,轉型後變成空字串或 0。以前會因此漏掉同名衝突、少列子節點、回「找不到」,或把 `LastBuildInfo` 讀成「0 個專案失敗」。現在會重試,一直忙就回 `IDE_BUSY`。不是忙碌但仍讀不到值時:`Get-TcProjectTree` / `Get-TcIoTree` 在該節點加 `childrenUnreadable = true`,名稱搜尋與子節點清單回錯誤(訊息含 `could not be read` 或 `incomplete`),都不會當成「沒有」。建立類指令讀回時沒有值:物件保留不刪,見「CREATED_NOT_READABLE」。`Connect-TcIde -SolutionPath` 忙碌時一樣重試,不是忙碌但讀不到目前開著的 solution 時回 `PROJECT_OPEN_FAILED`,不會呼叫 `Solution.Open`(重開會丟掉未存的修改)。
 
 ### IDE_BLOCKED_SAME_NAME
 
@@ -977,6 +978,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **現象**:`Enter-TcPlcOnline` / `Exit-TcPlcOnline` / `Get-TcPouCode` / `Write-TcPouCode` / `Enable-TcConfig` 回 `PLC_PROJECT_NOT_FOUND`。
 - **為什麼**:`TIPC` 下找不到 `<Plc> Project` 節點(solution 沒有 PLC 專案、`-PlcProjectPath` 名稱打錯,或剛 Activate / 重啟後樹還沒就緒)。
 - **下一步**:`Get-TcProjectTree -PlcOnly` 確認 PLC 名稱(`data.plcProjects` 列出候選),`-PlcProjectPath` 給 PLC 名稱(`FrameworkUnitTest`)或樹路徑(`TIPC^FrameworkUnitTest^FrameworkUnitTest Project`);剛重啟可重試一次。
+- **訊息是 `Tried: 'TIPC^^ Project'`**:PLC 節點的名稱讀成空的,原因和 `PROJECT_SAVE_FAILED` 的 `.TcPOU` 誤報相同(IDE 忙碌時拒絕讀屬性);現在會重試。
 
 ### PLC_PROJECT_AMBIGUOUS
 
@@ -1526,7 +1528,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### TASK_VERIFY_FAILED / TASK_VERIFY_FAILED_DISK
 
 - **save-verify 之後的回滾**(`TASK_VERIFY_FAILED_DISK` 是這種情況用的 hint key,錯誤碼仍是 `TASK_VERIFY_FAILED`):失敗前專案已存檔，磁碟上的 `.plcproj` 已列出 `<Name>.TcTTO`。回滾刪掉物件後模組再存一次檔，從磁碟讀回 `.plcproj` 確認已沒有 `<Name>.TcTTO`(`data.diskState`:plcproj、tcttoListed、saved、saveError)。存檔失敗或還列著 → `data.rolledBack = false`,hint 改成：先 `Get-TcProjectTree -PlcOnly` 確認 task 已不在，再 `Reset-TcSolution -SaveProjectChanges` 存回磁碟並確認 `.plcproj`。只有單元測試，未實測。`.tsproj` 用 `<Task File=...>` 把 task 存在獨立檔案時，模組從 `.tsproj` 資料夾或 `_Config` 底下找那個檔案讀回(位置規則未實測)。
-- **現象**:`Add-TcPlcTask` 每一步都返回了，但讀回不符(`data.mismatches`:`TaskDef/CycleTime`、`TaskDef/Priority`、`PLC task ItemType`、`PlcTaskDef/LinkedTask`,或物件找不到;`data.step = save-verify`:專案已存檔，但磁碟上的 `.tsproj` 沒有 `<Task><Name><Name></Name>`,field `.tsproj TIRT task`)。已建的物件已回滾，同 `TASK_CREATE_FAILED`。
+- **現象**:`Add-TcPlcTask` 每一步都返回了，但讀回不符(`data.mismatches`:`TaskDef/CycleTime`、`TaskDef/Priority`、`PLC task ItemType`、`PlcTaskDef/LinkedTask`,或物件找不到;`data.step = save-verify`:專案已存檔，但磁碟上的 `.tsproj` 沒有 `<Task><Name><Name></Name>`,field `.tsproj TIRT task`)。已建的物件已回滾，同 `TASK_CREATE_FAILED`。有 `data.unreadable` 時是讀不到、不是不符,物件保留,見「CREATED_NOT_READABLE」。
 - **下一步**:先看 `data.mismatches`(field / expected / actual);要看完整 XML 用 `Get-TcTreeItemXml -Path <data.tirtTaskPath>` / `<data.plcTaskPath>`。`rolledBack = false` 時照 `TASK_CREATE_FAILED` 的順序(先 PLC task 再 TIRT task)刪掉留下的 path,再重跑 `Add-TcPlcTask`。
 
 ### PLCopen XML(task 3.3):做法與共同規則
@@ -1638,6 +1640,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **現象**:`Add-TcPou` / `Add-TcDut` / `Add-TcGvl` / `Add-TcLibrary` 建好物件後存專案檔失敗,或存完從磁碟讀回的 .plcproj 沒有新的 `<Compile Include>`(含相對路徑,如 `POUs\FB_X.TcPOU`)/ library reference;`data.objectPath`、`createdInMemory = true`、`savedToDisk = false`。找不到該 PLC 的 .plcproj(例如獨立專案檔 .xti,未驗證)時也回此碼,hint 改成請使用者手動存檔。`Reset-TcSolution -SaveProjectChanges` 步驟 (1b) 比對或存檔失敗時也回此碼,solution 沒有關。
 - **為什麼(#76)**:`CreateChild` 只改 XAE 記憶體裡的 .plcproj,不存就關 solution(`Reset-TcSolution -DiscardProjectChanges`、`Disconnect-TcIde -Quit`)物件會消失,所以讀回不到不能回 success。存檔用 DTE `Project.Save()`(見「磁碟改檔的正確做法」的比較表)。
 - **下一步**:不要 `-DiscardProjectChanges`。(1) `Get-TcIdeModalDialog` 看有沒有 dialog,確認 .plcproj / .tsproj 不是唯讀 / 被鎖,再 `Reset-TcSolution -SaveProjectChanges`(只存專案檔並讀回;磁碟也被改過時會拒絕)。(2) 仍失敗:請使用者在 XAE 手動存該 PLC 專案;或 `Build-TcProject`,但它會一併存 editor buffer(可能蓋掉磁碟上的 .TcPOU 改動)。Build 會存 .plcproj 是實測 2026-10-28 的觀察(4026 VisualStudio.DTE.17.0:該副本 .plcproj 的最後寫入時間 = 第一次 Build,見 [#76](https://github.com/Lance0901/AI-TwinCAT-Skill/issues/76)),不是官方說明。最後 `Get-TcProjectTree -PlcOnly` 確認物件還在。
+- **訊息是 `no <Compile Include> for .TcPOU`(只有副檔名、沒有名稱)**:舊版 `Import-TcPlcOpen` 的誤報,專案其實存好了。IDE 忙碌時會用 `RPC_E_CALL_REJECTED`(0x80010001)拒絕讀屬性,PowerShell COM adapter 把它變成 `$null`、不丟例外(實測 2027-01-01,VS2022 + TwinCAT 3.1.4026.22),原本就在的 FB 因此讀成空名稱,被當成這次新增的物件。現在屬性改用 `Read-TcComValue` 讀,忙碌會重試;讀不到值的節點算進 `indexComplete = false` / `data.warnings`,不會變成沒有名稱的物件。舊版遇到時:不要重匯,`Get-TcProjectTree -PlcOnly` 和磁碟上的 .plcproj 對一次即可。
 
 ### PROJECT_SAVE_TIMEOUT
 
@@ -2038,7 +2041,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 ### platformMap 不可靠(platformMapReliable = false)
 
 - **現象**:`Set-TcTarget` / `Enable-TcConfig` 的 `data.platformMapReliable = false`,`data.platformMapReason` 說實際原因(依 `SlnUnusableReason`,例 `Solution.Saved read back False, ...; SolutionConfiguration2.PlatformName read back empty`);`data.platformMap` 有 `<unknown #N>` key(N = 該項在 SolutionConfigurations 的 index),項目的 `solutionPlatform = null`、`solutionPlatformSource = 'unknown'`,`projectPlatform` 是第一個 context 的 project platform(只供參考,**不是** solution platform 名稱);`data.availablePlatforms` 只列讀得到的 solution platform(可能是空的);`data.platformMatchedBy = 'projectPlatform'`。同一個 configuration 名稱有兩項回報同一個 solution platform 時(實際 solution 沒見過),第二項 key 為 `<duplicate #N>`,`platformMapReliable = false`(reason 對應 `duplicate-platform`)。全部讀得到且不重複時 `platformMapReliable = true`、`platformMapReason = null`。
-- **為什麼**:VS2022 經 PowerShell 讀不到 `SolutionConfiguration2.PlatformName`(實測 2026-10-22,VisualStudio.DTE.17.0),模組改依 index 對應磁碟上 .sln 的 `SolutionConfigurationPlatforms`。對應不上就不採用(原因與 `Get-TcSolutionConfigurations` 的 `SlnUnusableReason` 一致):solution 未存檔(`unsaved`,磁碟上的 .sln 可能不是 IDE 載入的那份)、.sln 或該 section 讀不到(`sln-unreadable`)、行數或 configuration 名稱不符(`sln-mismatch`)、active 那行不等於 ActiveConfig(`anchor-mismatch`)。實例(#110,實測 2026-11-03,VS2022 zh-TW + TwinCAT 4026):`ConsumeXml TIPC^<PLC> <Disabled>false</Disabled>` 後呼叫 `SetTarget`,9 個 solution platform 全部變 unknown。原因是 `Solution.Saved = False`:實測 2026-11-04(VS2022 VisualStudio.DTE.17.0 + TwinCAT 4026,registered tcauto,[紀錄](../openspec/changes/complete-automation-interface/verification/issue110-realmachine.md))`ConsumeXml <Disabled>false</Disabled>` 後不存檔呼叫 `SetTarget`,`platformMapReason` 讀回 unsaved(不是 anchor-mismatch / sln-mismatch),key `<unknown #9>`~`<unknown #17>`、`availablePlatforms = []`,切換本身成功(projectCheck ok);接著 `BuildProject` 寫回 .sln(mtime = Build 開始時刻),再 `SetTarget` 回到 reliable = true、9 個平台。不是每種修改都會讓 Saved 變 False(未存的 `CreateChild` 之後 `Solution.Saved` 仍是 True,見「磁碟改檔的正確做法」的表),所以 `platformMapReason` 照實際的 `SlnUnusableReason` 給,不預設是 unsaved。舊版把這些項目用 project platform 名稱當 key(撞名加 `(#N)`),`availablePlatforms` 也混進 project platform 名稱;現在改成 `<unknown #N>` 並標示不可靠。TcXaeShell 15.0 讀得到 `PlatformName`(實測 2026-10-22);64-bit XAE Shell(`TcXaeShell.DTE.17.0`)已存檔時 9 項的 source 都是 `sln`(實測 2026-11-04,同上紀錄),也就是同樣依 .sln 對應，未存檔時的行為沒測。
+- **為什麼**:VS2022 經 PowerShell 讀不到 `SolutionConfiguration2.PlatformName`(實測 2026-10-22,VisualStudio.DTE.17.0),模組改依 index 對應磁碟上 .sln 的 `SolutionConfigurationPlatforms`。對應不上就不採用(原因與 `Get-TcSolutionConfigurations` 的 `SlnUnusableReason` 一致):solution 未存檔(`unsaved`,磁碟上的 .sln 可能不是 IDE 載入的那份)、`Solution.Saved` 讀不到(`saved-unknown`,可能未存檔)、.sln 或該 section 讀不到(`sln-unreadable`)、行數或 configuration 名稱不符(`sln-mismatch`)、active 那行不等於 ActiveConfig(`anchor-mismatch`)。實例(#110,實測 2026-11-03,VS2022 zh-TW + TwinCAT 4026):`ConsumeXml TIPC^<PLC> <Disabled>false</Disabled>` 後呼叫 `SetTarget`,9 個 solution platform 全部變 unknown。原因是 `Solution.Saved = False`:實測 2026-11-04(VS2022 VisualStudio.DTE.17.0 + TwinCAT 4026,registered tcauto,[紀錄](../openspec/changes/complete-automation-interface/verification/issue110-realmachine.md))`ConsumeXml <Disabled>false</Disabled>` 後不存檔呼叫 `SetTarget`,`platformMapReason` 讀回 unsaved(不是 anchor-mismatch / sln-mismatch),key `<unknown #9>`~`<unknown #17>`、`availablePlatforms = []`,切換本身成功(projectCheck ok);接著 `BuildProject` 寫回 .sln(mtime = Build 開始時刻),再 `SetTarget` 回到 reliable = true、9 個平台。不是每種修改都會讓 Saved 變 False(未存的 `CreateChild` 之後 `Solution.Saved` 仍是 True,見「磁碟改檔的正確做法」的表),所以 `platformMapReason` 照實際的 `SlnUnusableReason` 給,不預設是 unsaved。舊版把這些項目用 project platform 名稱當 key(撞名加 `(#N)`),`availablePlatforms` 也混進 project platform 名稱;現在改成 `<unknown #N>` 並標示不可靠。TcXaeShell 15.0 讀得到 `PlatformName`(實測 2026-10-22);64-bit XAE Shell(`TcXaeShell.DTE.17.0`)已存檔時 9 項的 source 都是 `sln`(實測 2026-11-04,同上紀錄),也就是同樣依 .sln 對應，未存檔時的行為沒測。
 - **切換行為不變**:候選仍依 project platform 比對(`platformMatchedBy = 'projectPlatform'`),每個候選切換後讀回 solution platform 與 .tsproj project platform 驗證,讀回不符就換下一個 / 還原(`PLATFORM_SET_FAILED`)。所以切換結果仍可信,只有 `platformMap` / `availablePlatforms` 這份「清單」不完整。
 - **下一步**:要完整的 map 時先存檔再重跑 `Set-TcTarget`:XAE File > Save All,或 `Build-TcProject`(實測 2026-11-04,VS2022 VisualStudio.DTE.17.0 + TwinCAT 4026,registered tcauto:Build 寫回 .sln,之後 `Set-TcTarget` 回到 reliable = true;XAE Shell 沒測這一步)。模組不會自己存檔。`PLATFORM_NOT_FOUND` / `PLATFORM_PROJECT_MISMATCH` / `PLATFORM_MISMATCH`(`Enable-TcConfig -NoPlatformFix`)的 hint 在不可靠時會附上原因與這個建議。
 
@@ -2115,6 +2118,12 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 - **現象**:CreateChild 有返回，但讀回找不到 task、ItemType 不是 1,或沒有 `<task>^Axes`。模組會把它刪掉(`data.rollback`、`data.rolledBack`)。
 - **下一步**:`rolledBack = false` 時用 `Remove-TcTreeItem -Path <data.taskPath> -ConfirmName <名稱> -DryRun $false` 刪掉，再用 `Get-TcTreeItem -Path TINC` 確認。
+
+### CREATED_NOT_READABLE
+
+- **現象**:hint key,錯誤碼仍是 `NC_TASK_VERIFY_FAILED` / `NC_AXIS_VERIFY_FAILED` / `TASK_VERIFY_FAILED` / `TCCOM_VERIFY_FAILED`。物件已經建立,但讀回時 IDE 沒給值(`data.unreadable` 列出欄位,沒有 `data.mismatches`)。`data.rolledBack = false`:物件**保留**,沒有刪除。
+- **為什麼**:讀不到不代表建錯。以前把它當成「不符」,會刪掉剛建好、其實正確的物件(PR #366)。讀到的值真的不符時,仍然照原本的規則刪掉。
+- **下一步**:不要直接重跑(物件已經在了)。用 `Get-TcTreeItem` 讀 `data` 裡的路徑,ItemType / subType 正確就繼續。`Add-TcPlcTask` 的兩個 task 在 `data.step = verify` 時只在 XAE 記憶體裡,還沒存進專案檔,確認後要存檔(Build 或 Save All);`data.step = save-verify` 時專案已存檔,只是磁碟上的 `.tsproj`(或 task 自己的檔案)讀不回來(被鎖住、不是完整的 XML、找不到),`error.message` 有檔案與原因,排除後打開檔案確認有這個 task。確定不要才用 `Remove-TcTreeItem` 刪掉,先問使用者。
 
 ### NC_AXIS_ALREADY_EXISTS
 
@@ -2194,6 +2203,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 - **現象**:`-Module` 的名稱 / path 找不到，或那個節點不是 TcCOM 實例(ProduceXml 沒有 `TcModuleInstance/Module`)。`data.modules` 是 ModuleManager 的實例名稱。
 - **下一步**:用 `data.modules` 的名稱，或 `Get-TcTreeItem -Path 'TIRC^TcCOM Objects'` 查到的完整 path。
+- **用名稱找時清單讀不到(PR #366)**:ModuleManager 的清單有任何一項讀不到(包含一般的 E_FAIL),指令就回錯誤(訊息含 `could not be read`),什麼都不寫。同名的另一個模組可能只出現在這份清單裡,不能只憑資料夾裡的那一個就寫入。改用完整 path 當 `-Module` 不需要這份清單。
 
 ### TCCOM_PARAM_NOT_FOUND
 

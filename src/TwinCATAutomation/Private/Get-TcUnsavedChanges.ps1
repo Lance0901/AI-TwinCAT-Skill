@@ -45,32 +45,35 @@ function Get-TcUnsavedChanges {
             $docsOut = [System.Collections.Generic.List[string]]::new()
             $projOut = [System.Collections.Generic.List[object]]::new()
             $unchecked = [System.Collections.Generic.List[object]]::new()
-            $docs = $Dte.Documents
+            # Read-TcComValue: a plain property read gives $null (0 documents) without an error when the IDE is busy
+            $docs = Read-TcComValue -Object $Dte -Name 'Documents'
             if ($null -eq $docs) { throw 'DTE.Documents answered $null' }
-            $n = [int]$docs.Count
-            for ($i = 1; $i -le $n; $i++) {
+            $n = Read-TcComValue -Object $docs -Name 'Count'
+            if ($null -eq $n) { throw 'DTE.Documents.Count could not be read' }
+            for ($i = 1; $i -le [int]$n; $i++) {
                 $d = $docs.Item($i)
-                $saved = $d.Saved
+                $saved = Read-TcComValue -Object $d -Name 'Saved'
                 if ($null -eq $saved) { throw "Document.Saved of document $i could not be read" }
-                if (-not [bool]$saved) { $docsOut.Add([string]$d.FullName) }
+                if (-not [bool]$saved) { $docsOut.Add([string](Read-TcComValue -Object $d -Name 'FullName')) }
             }
-            $sol = $Dte.Solution
+            $sol = Read-TcComValue -Object $Dte -Name 'Solution'
             if ($null -eq $sol) { throw 'DTE.Solution answered $null' }
             $solFile = $null
-            $solSaved = $sol.Saved
+            $solSaved = Read-TcComValue -Object $sol -Name 'Saved'
             if ($null -eq $solSaved) { throw 'Solution.Saved could not be read' }   # PR #256 review S4: fail closed
-            if (-not [bool]$solSaved) { $solFile = [string]$sol.FullName }
-            $projects = $sol.Projects
+            if (-not [bool]$solSaved) { $solFile = [string](Read-TcComValue -Object $sol -Name 'FullName') }
+            $projects = Read-TcComValue -Object $sol -Name 'Projects'
             if ($null -eq $projects) { throw 'Solution.Projects answered $null' }
-            $pc = [int]$projects.Count
-            for ($i = 1; $i -le $pc; $i++) {
+            $pc = Read-TcComValue -Object $projects -Name 'Count'
+            if ($null -eq $pc) { throw 'Solution.Projects.Count could not be read' }
+            for ($i = 1; $i -le [int]$pc; $i++) {
                 $p = $projects.Item($i)
                 if ($null -eq $p) { throw "Solution.Projects.Item($i) answered `$null" }
-                $kind = [string]$p.Kind
-                $unique = [string]$p.UniqueName
+                $kind = [string](Read-TcComValue -Object $p -Name 'Kind')
+                $unique = [string](Read-TcComValue -Object $p -Name 'UniqueName')
                 if ($kind -eq '{66A2671D-8FB5-11D2-AA7E-00C04F688DDE}' -or $unique -eq '<MiscFiles>') { continue }   # Miscellaneous Files
-                $file = [string]$p.FullName
-                $saved = $p.Saved
+                $file = [string](Read-TcComValue -Object $p -Name 'FullName')
+                $saved = Read-TcComValue -Object $p -Name 'Saved'
                 if ($null -eq $saved) {
                     if ([string]::IsNullOrWhiteSpace($kind) -and [string]::IsNullOrWhiteSpace($file)) {
                         $unchecked.Add([PSCustomObject]@{ what = "project $i"; reason = 'not an EnvDTE project: Kind, FullName and Saved answered $null (e.g. a TwinCAT Scope project)' })
@@ -78,7 +81,7 @@ function Get-TcUnsavedChanges {
                     }
                     throw "Project.Saved of project $i ($file) could not be read"
                 }
-                if (-not [bool]$saved) { $projOut.Add([PSCustomObject]@{ name = [string]$p.Name; file = $file }) }
+                if (-not [bool]$saved) { $projOut.Add([PSCustomObject]@{ name = [string](Read-TcComValue -Object $p -Name 'Name'); file = $file }) }
             }
             @{ Documents = $docsOut.ToArray(); Projects = $projOut.ToArray(); Solution = $solFile; Unchecked = $unchecked.ToArray() }
         }

@@ -261,15 +261,15 @@ function Get-TcTreeItemTypeNumber {
     [CmdletBinding()]
     param([Parameter(Mandatory)][object]$Item)
     $it = $Item
-    # a getter that fails can come back as $null instead of an exception (PowerShell swallows
-    # exceptions of property getters, measured 2026-10-25 PS 5.1 on a .NET property): $null is -1 too
+    # Read-TcComValue: '$it.ItemType' gives $null without an error when the getter fails (PowerShell swallows it), so a
+    # busy IDE was never retried. $null now means unreadable for another reason: -1
     try {
-        $v = Invoke-TcComRetry -OperationName 'ItemType' -ScriptBlock { $it.ItemType }
+        $v = Read-TcComValueRetry -Object $it -Name 'ItemType'
         if ($null -eq $v -or [string]::IsNullOrWhiteSpace([string]$v)) { return -1 }
         return [int]$v
     }
     catch {
-        if ($_.Exception.Message -match 'IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT') { throw }
+        if ($_.Exception.Message -match 'IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT|CALL_DEADLINE_EXCEEDED') { throw }
         return -1
     }
 }

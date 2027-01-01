@@ -112,7 +112,7 @@ function Remove-TcTreeItem {
         $r = Resolve-TcTreeItem -SysManager $sm -Path $Path -Data $data
         if ($null -ne $r.Result) { return $r.Result }
         $item = $r.Item
-        $s = Get-TcTreeItemSummary -Item $item
+        $s = Invoke-TcComRetry -OperationName "Read tree item $Path" -ScriptBlock { Get-TcTreeItemSummary -Item $item }
         $nodeName = if ([string]::IsNullOrEmpty($s.name)) { Get-TcTreePathLeaf -Path $Path } else { $s.name }
         $data | Add-Member -NotePropertyName nodeName -NotePropertyValue $nodeName
         $data | Add-Member -NotePropertyName itemType -NotePropertyValue $s.itemType

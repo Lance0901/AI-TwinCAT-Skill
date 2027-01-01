@@ -578,15 +578,12 @@
         $seenNotDone = $false
         $nextModalCheckSec = 5.0
         while ($true) {
-            $state = $null
-            try { $state = [int]$solutionBuild.BuildState }
-            catch {
-                # IDE busy / RPC failure: read again through the retry wrapper (busy retry,
-                # IDE_CRASHED detection); its exceptions end in the outer catch.
-                $state = [int](Invoke-TcComRetry -MaxRetries 3 -OperationName 'SolutionBuild.BuildState' -ScriptBlock { $solutionBuild.BuildState })
-            }
+            # IDE busy / RPC failure: read again through the retry wrapper (busy retry, IDE_CRASHED detection); its
+            # exceptions end in the outer catch. A value that cannot be read counts as "not Done", but not as seen.
+            $state = Read-TcComValueRetry -Object $solutionBuild -Name 'BuildState' -MaxRetries 3 -OperationName 'SolutionBuild.BuildState'
             $buildState = $state
-            if ($state -ne 3) { $seenNotDone = $true }
+            if ($null -eq $state) { Write-Verbose 'Build-TcProject: BuildState has no value, reading again' }
+            elseif ([int]$state -ne 3) { $seenNotDone = $true }
             elseif ($seenNotDone -or $buildWatch.Elapsed.TotalSeconds -ge 2) { break }
 
             if ($buildWatch.Elapsed.TotalSeconds -ge $nextModalCheckSec) {
@@ -615,7 +612,7 @@
                 if ($scanIncomplete) { $toData | Add-Member -NotePropertyName 'modalScan' -NotePropertyValue (ConvertTo-TcModalScanInfo -Scan $dialog) }
                 & $recordUnverified 'BUILD_TIMEOUT' $toData
                 return New-TcResult -Success $false `
-                    -ErrorMessage "Build did not finish within $TimeoutSec s (SolutionBuild.BuildState = $buildState; 1 NotStarted, 2 InProgress, 3 Done)." `
+                    -ErrorMessage "Build did not finish within $TimeoutSec s (SolutionBuild.BuildState = $(if ($null -eq $buildState) { 'not readable' } else { $buildState }); 1 NotStarted, 2 InProgress, 3 Done)." `
                     -ErrorCode 'BUILD_TIMEOUT' -Hint (Get-TcErrorHint -Code 'BUILD_TIMEOUT') `
                     -Data $toData
             }
@@ -627,7 +624,11 @@
         # LastBuildInfo = number of projects that failed to build (NOT the error count).
         # $null when it cannot be read: a failed read must never count as "0 failed".
         $failedProjects = $null
-        try { $failedProjects = [int](Invoke-TcComRetry -OperationName 'LastBuildInfo' -ScriptBlock { $solutionBuild.LastBuildInfo }) }
+        try {
+            # '[int]$solutionBuild.LastBuildInfo' reads a rejected getter as 0 = "no project failed"
+            $raw = Invoke-TcComRetry -OperationName 'LastBuildInfo' -ScriptBlock { Read-TcComValue -Object $solutionBuild -Name 'LastBuildInfo' }
+            if ($null -ne $raw) { $failedProjects = [int]$raw }
+        }
         catch {
             Write-Verbose "Build-TcProject: LastBuildInfo not readable ($($_.Exception.Message)); success will be decided from the Error List."
             $failedProjects = $null
