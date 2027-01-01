@@ -67,7 +67,7 @@ function Set-Dte {
     $sb = [PSCustomObject]@{ Polls = 0 }
     $sb | Add-Member -MemberType ScriptMethod -Name Build -Value { param($wait) $this.Polls = 0 }
     $sb | Add-Member -MemberType ScriptProperty -Name BuildState -Value { $this.Polls++; if ($this.Polls -le 1) { 2 } else { 3 } }
-    $sb | Add-Member -MemberType ScriptProperty -Name LastBuildInfo -Value { 0 }
+    $sb | Add-Member -MemberType ScriptProperty -Name LastBuildInfo -Value { if ($global:LbiNull) { $null } else { 0 } }
     $dte = [PSCustomObject]@{ Version = '17.0'; Solution = [PSCustomObject]@{ SolutionBuild = $sb } }
     $dte | Add-Member -MemberType ScriptMethod -Name ExecuteCommand -Value { param($c) }
     & $mod { param($d) $script:TcDte = $d; $script:TcBuildRequiredLocal = @{}; $script:TcErrorListScanBusy = $false; $script:TcUiaCleanupMayBeRunning = $false } $dte
@@ -112,6 +112,12 @@ try {
     Check 'S1 the result is BUILD_STATUS_UNKNOWN, buildSucceeded $null, not "built"' ($r.error.code -eq 'BUILD_STATUS_UNKNOWN' -and $null -eq $r.data.buildSucceeded -and $r.data.completeBuild -ne $true) (J $r.data)
     Check 'S1 COM was not even read (no summary, so no Show* flag was touched); no UIA scan either (UIA fallback off by default, PR #332 round 3)' ($global:ReadCalls -eq 0 -and $global:UiaCalls -eq 0 -and $r.data.errorListError -eq 'ERRORLIST_UNVERIFIED') "reads=$global:ReadCalls uia=$global:UiaCalls el=$($r.data.errorListError)"
     Check 'S1 the reason is kept: errorListFallbackReason build-summary-missing' ([string]$r.data.errorListFallbackReason -match '^build-summary-missing') (J $r.data.errorListFallbackReason)
+
+    # PR #366: a rejected getter gives $null without an error; '[int]$null' was 0 = "no project failed"
+    $global:LbiThrows = $false; $global:LbiNull = $true
+    $r = Run-Build
+    Check 'S1b LastBuildInfo has no value (no error thrown): the same BUILD_STATUS_UNKNOWN' (-not $r.success -and $r.error.code -eq 'BUILD_STATUS_UNKNOWN' -and $null -eq $r.data.buildSucceeded) (J $r.data)
+    $global:LbiThrows = $true; $global:LbiNull = $false
 
     # --- S2: pane readable but without a summary line (unknown UI language / aborted build): same
     $global:PaneRead = [PSCustomObject]@{ status = 'read'; name = 'Build'; guid = '{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}'; index = 1; matchedBy = 'guid'; text = "Generate code...`r`nsomething"; panes = @(); error = $null }

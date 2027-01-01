@@ -74,9 +74,9 @@ function Set-TcIndependentFile {
         if ($null -ne $r.Result) { return $r.Result }
         $item = $r.Item
         $name = [string](Get-TcTreeItemPropertyNoThrow -Item $item -Name 'Name' -Default (Get-TcTreePathLeaf -Path $Path))
-        $itemType = try { [int]$item.ItemType } catch { -1 }
+        $itemType = Get-TcTreeItemTypeNumber -Item $item
         $cur = $null
-        try { $cur = Invoke-TcComRetry -OperationName "SaveInOwnFile $Path" -ScriptBlock { $item.SaveInOwnFile } }
+        try { $cur = Invoke-TcComRetry -OperationName "SaveInOwnFile $Path" -ScriptBlock { Read-TcComValue -Object $item -Name 'SaveInOwnFile' } }
         catch { if ($null -ne (Get-TcTreeItemPassThroughError -ErrorRecord $_)) { throw }; $cur = $null }
         if ($null -eq $cur) {
             return New-TcResult -Success $false -ErrorCode 'INDEPENDENT_FILE_UNSUPPORTED' -Data $data `
@@ -128,7 +128,7 @@ function Set-TcIndependentFile {
             return Register-TcCodeChange -Result $res -Change "$change [failed]"
         }
         $now = $null
-        try { $now = Invoke-TcComRetry -OperationName "SaveInOwnFile $Path" -ScriptBlock { $item.SaveInOwnFile } } catch { if ($null -ne (Get-TcTreeItemPassThroughError -ErrorRecord $_)) { throw }; $now = $null }
+        try { $now = Invoke-TcComRetry -OperationName "SaveInOwnFile $Path" -ScriptBlock { Read-TcComValue -Object $item -Name 'SaveInOwnFile' } } catch { if ($null -ne (Get-TcTreeItemPassThroughError -ErrorRecord $_)) { throw }; $now = $null }
         $data | Add-Member -NotePropertyName readback -NotePropertyValue $now
         if ($null -eq $now -or [bool]$now -ne $Enabled) {
             $res = New-TcResult -Success $false -ErrorCode 'INDEPENDENT_FILE_UNSUPPORTED' -Data $data `

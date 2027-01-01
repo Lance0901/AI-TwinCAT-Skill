@@ -249,10 +249,10 @@ function Add-TcPlcTask {
             $pItem = Find-TcTreeItemNoThrow -SysManager $sm -Path $plcPath
             if ($null -eq $pItem) { $mism.Add([PSCustomObject]@{ field = 'PLC task'; expected = $plcPath; actual = '(not found)' }) }
             else {
-                $pt = try { [int]$pItem.ItemType } catch { -1 }
+                $pt = Get-TcTreeItemTypeNumber -Item $pItem
                 if ($pt -ne $script:TcPlcTaskItemType) { $mism.Add([PSCustomObject]@{ field = 'PLC task ItemType'; expected = '621'; actual = [string]$pt }) }
                 $lt = Get-TcTreeItemXmlValue -Item $pItem -XPath 'TreeItem/PlcTaskDef/LinkedTask' -Path $plcPath
-                if ([string]::IsNullOrEmpty($lt)) { $lt = try { [string]$pItem.LinkedTask } catch { $null } }
+                if ([string]::IsNullOrEmpty($lt)) { $lt = [string](Read-TcComValueRetry -Object $pItem -Name 'LinkedTask') }
                 $data | Add-Member -NotePropertyName linkedTask -NotePropertyValue $lt
                 if (-not [string]::Equals([string]$lt, $tirtPath, [System.StringComparison]::OrdinalIgnoreCase)) {
                     $mism.Add([PSCustomObject]@{ field = 'PlcTaskDef/LinkedTask'; expected = $tirtPath; actual = [string]$lt })

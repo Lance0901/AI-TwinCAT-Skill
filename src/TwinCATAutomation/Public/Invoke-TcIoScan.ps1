@@ -82,7 +82,19 @@
     # -Apply: TE1000 6.6.2 PowerShell sample (p.248)
     $warnings = @()
     $existing = @{}
-    try { for ($i = 1; $i -le $ioDevicesItem.ChildCount; $i++) { $existing[$ioDevicesItem.Child($i).Name] = $true } } catch { }
+    # the names in use must be known before a name is chosen: unreadable = nothing is created
+    try {
+        $names = Invoke-TcComRetry -OperationName 'Existing I/O devices' -ScriptBlock {
+            $__n = Read-TcChildCount -Item $ioDevicesItem
+            $__names = [System.Collections.Generic.List[string]]::new()
+            for ($__i = 1; $__i -le $__n; $__i++) { $__names.Add((Read-TcChildName -Item $ioDevicesItem.Child($__i))) }
+            Write-Output -NoEnumerate $__names.ToArray()
+        }
+        foreach ($en in @($names)) { $existing[$en] = $true }
+    }
+    catch {
+        return New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'IO_SCAN_FAILED' -MessagePrefix 'I/O scan -Apply: the existing devices could not be read, nothing was created' -Data $data
+    }
     foreach ($d in $devices) {
         $n = $d.index
         $name = "Device_$n"
@@ -91,7 +103,8 @@
         try {
             $dev = $ioDevicesItem.CreateChild($name, [int]$d.itemSubType, '', $null)
             $d.created = $true
-            $d.path = [string]$dev.PathName
+            $d.path = [string](Read-TcComValueRetry -Object $dev -Name 'PathName')
+            if ([string]::IsNullOrWhiteSpace($d.path)) { $d.path = "TIID^$name" }
             if (-not [string]::IsNullOrEmpty($d.addressInfo)) {
                 $dev.ConsumeXml("<TreeItem><DeviceDef>$($d.addressInfo)</DeviceDef></TreeItem>")
             }
@@ -111,7 +124,7 @@
         $err = Test-TcTreeItemExists -SysManager $sm -Path $d.path
         if ($null -ne $err) { $missing += $d.path; continue }
         $item = $sm.LookupTreeItem($d.path)
-        $d | Add-Member -NotePropertyName boxCount -NotePropertyValue ([int]$item.ChildCount) -Force
+        $d | Add-Member -NotePropertyName boxCount -NotePropertyValue (Read-TcComValueRetry -Object $item -Name 'ChildCount') -Force
     }
     $data.applied = $true
     if ($warnings.Count -gt 0) { $data | Add-Member -NotePropertyName warnings -NotePropertyValue $warnings }

@@ -500,7 +500,14 @@ function Enable-TcConfig {
 
     # SolutionBuild.LastBuildInfo (number of failed projects), $null when unreadable.
     function Read-TcLastBuildInfo {
-        try { return [int](Invoke-TcComRetry -MaxRetries 2 -OperationName 'LastBuildInfo' -ScriptBlock { $script:TcDte.Solution.SolutionBuild.LastBuildInfo }) }
+        try {
+            # [int]$null would read a rejected getter as 0 = "no project failed"
+            $raw = Invoke-TcComRetry -MaxRetries 2 -OperationName 'LastBuildInfo' -ScriptBlock {
+                Read-TcComValue -Object (Read-TcComValue -Object (Read-TcComValue -Object $script:TcDte -Name 'Solution') -Name 'SolutionBuild') -Name 'LastBuildInfo'
+            }
+            if ($null -eq $raw) { Write-Verbose 'Enable-TcConfig: LastBuildInfo has no value'; return $null }
+            return [int]$raw
+        }
         catch {
             Write-Verbose "Enable-TcConfig: LastBuildInfo not readable ($($_.Exception.Message))"
             return $null

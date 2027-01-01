@@ -310,7 +310,7 @@ function Disconnect-TcIde {
         try {
             Invoke-TcComRetry -OperationName 'SilentMode restore' -ScriptBlock { $settingsRestore.SilentMode = $silentRestore } | Out-Null
             $silentRestored = $silentRestore
-            try { $silentReadBack = [bool](Invoke-TcComRetry -OperationName 'SilentMode read back' -ScriptBlock { $settingsRestore.SilentMode }) }
+            try { $silentReadBack = [bool](Invoke-TcComRetry -OperationName 'SilentMode read back' -ScriptBlock { Read-TcComValue -Object $settingsRestore -Name 'SilentMode' }) }
             catch { $silentReadBack = $null; Write-Verbose "Disconnect-TcIde: SilentMode readback failed ($($_.Exception.Message))" }
             # Restored: the next connect reads the (now original) value again.
             if ($null -ne $script:TcIdeProcessId) { $null = Set-TcIdeSilentOriginal -ProcessId ([int]$script:TcIdeProcessId) -Value $null }   # #233: also from silent-originals.json

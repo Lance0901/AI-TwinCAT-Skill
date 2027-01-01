@@ -59,7 +59,7 @@
         $node = Invoke-TcComRetry -OperationName "LookupTreeItem $nodePath" -ScriptBlock { Write-Output -NoEnumerate $sm.LookupTreeItem($nodePath) }
         if ($null -eq $node) { $errors += "IsLoggedIn: tree item '$nodePath' not found" }
         else {
-            $v = Invoke-TcComRetry -OperationName "IsLoggedIn $nodePath" -ScriptBlock { $node.IsLoggedIn }
+            $v = Invoke-TcComRetry -OperationName "IsLoggedIn $nodePath" -ScriptBlock { Read-TcComValue -Object $node -Name 'IsLoggedIn' }
             if ($v -is [bool]) {
                 return [PSCustomObject]@{ plc = $name; loggedIn = [bool]$v; source = 'IsLoggedIn'; error = $null }
             }

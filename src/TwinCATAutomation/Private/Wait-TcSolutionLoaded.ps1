@@ -31,10 +31,10 @@ function Read-TcTipcPlcName {
         if ($null -eq $tipc) { return $r }
         $r.Tipc = $true
         $names = [System.Collections.Generic.List[string]]::new()
-        $cnt = [int]$tipc.ChildCount
+        $cnt = Read-TcChildCount -Item $tipc
         for ($i = 1; $i -le $cnt; $i++) {
             $child = $tipc.Child($i)
-            $names.Add([string]$child.Name)
+            $names.Add((Read-TcChildName -Item $child))
             try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($child) | Out-Null } catch { }
         }
         try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($tipc) | Out-Null } catch { }

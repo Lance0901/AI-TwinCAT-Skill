@@ -92,24 +92,27 @@ function Get-TcTreeItemChildList {
     <#
     .SYNOPSIS
         Direct children of a tree item as @{ name; itemType } (ItemType -1 when unreadable).
+    .DESCRIPTION
+        Busy COM errors are retried (Invoke-TcComRetry; IDE_* when the IDE stays busy). Throws when
+        ChildCount or a Name cannot be read: a short list would read as "no such child".
     .PARAMETER Item
         ITcSmTreeItem.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][object]$Item)
-    $list = [System.Collections.Generic.List[object]]::new()
-    $count = 0
-    try { $count = [int]$Item.ChildCount } catch { $count = 0 }
-    for ($i = 1; $i -le $count -and $list.Count -lt $script:TcTreeItemMaxChildNames; $i++) {
-        try {
-            $c = $Item.Child($i)
-            if ($null -eq $c) { continue }
-            $t = try { [int]$c.ItemType } catch { -1 }
-            $list.Add([PSCustomObject]@{ name = [string]$c.Name; itemType = $t })
+    $rows = Invoke-TcComRetry -OperationName 'Children of a tree item' -ScriptBlock {
+        $__list = [System.Collections.Generic.List[object]]::new()
+        $__count = Read-TcChildCount -Item $Item
+        for ($__i = 1; $__i -le $__count -and $__list.Count -lt $script:TcTreeItemMaxChildNames; $__i++) {
+            $__c = $null
+            try { $__c = $Item.Child($__i) } catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; continue }
+            if ($null -eq $__c) { continue }
+            $__t = Read-TcComValue -Object $__c -Name 'ItemType'
+            $__list.Add([PSCustomObject]@{ name = (Read-TcChildName -Item $__c); itemType = $(if ($null -eq $__t) { -1 } else { [int]$__t }) })
         }
-        catch { continue }
+        Write-Output -NoEnumerate $__list.ToArray()
     }
-    return $list.ToArray()
+    return $rows
 }
 
 function Resolve-TcPlcTaskNode {
@@ -140,7 +143,7 @@ function Resolve-TcPlcTaskNode {
     $reason = $null
     if ($null -eq $item) { $reason = 'not-found' }
     else {
-        $t = try { [int]$item.ItemType } catch { -1 }
+        $t = Get-TcTreeItemTypeNumber -Item $item
         if ($t -ne $script:TcPlcTaskItemType) { $reason = 'not-a-task'; $Data | Add-Member -NotePropertyName itemType -NotePropertyValue $t -Force }
     }
     if ($null -eq $reason) { return @{ Result = $null; Item = $item; Path = $path } }
@@ -200,7 +203,7 @@ function Test-TcTaskProgramTarget {
         # program itself is missing): there is no program, so not-found, not POU_AMBIGUOUS.
         $candTypes = @(@($res.Candidates) | ForEach-Object {
                 $ci = Find-TcTreeItemNoThrow -SysManager $SysManager -Path ([string]$_)
-                if ($null -eq $ci) { -1 } else { try { [int]$ci.ItemType } catch { -1 } }
+                if ($null -eq $ci) { -1 } else { Get-TcTreeItemTypeNumber -Item $ci }
             })
         if ($candTypes.Count -gt 0 -and @($candTypes | Where-Object { $_ -ne $script:TcPlcProgRefItemType }).Count -eq 0) {
             $Data | Add-Member -NotePropertyName tried -NotePropertyValue @($res.Tried) -Force
@@ -215,7 +218,7 @@ function Test-TcTaskProgramTarget {
         $Data | Add-Member -NotePropertyName tried -NotePropertyValue @($res.Tried) -Force
         return (& $fail 'not-found' "No PROGRAM '$ProgramName' in '$PlcProjectPath' (XAE would link the name anyway and only the build reports it); nothing was linked.")
     }
-    $actual = try { [string]$res.Item.Name } catch { Get-TcTreePathLeaf -Path ([string]$res.Path) }
+    $actual = [string](Read-TcComValueRetry -Object $res.Item -Name 'Name')
     if ([string]::IsNullOrWhiteSpace($actual)) { $actual = Get-TcTreePathLeaf -Path ([string]$res.Path) }
     $Data | Add-Member -NotePropertyName programPath -NotePropertyValue ([string]$res.Path) -Force
     $Data | Add-Member -NotePropertyName actualName -NotePropertyValue $actual -Force

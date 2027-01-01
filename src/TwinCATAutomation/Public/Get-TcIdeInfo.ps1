@@ -20,7 +20,7 @@ function Get-TcIdeInfo {
 
     $ideVersion = try { $script:TcDte.Version } catch { 'unknown' }
     $ideEdition = try { $script:TcDte.Edition } catch { 'unknown' }
-    $ideSolution = try { $script:TcDte.Solution.FullName } catch { '' }
+    $ideSolution = try { Read-TcComValueRetry -Object (Read-TcComValueRetry -Object $script:TcDte -Name 'Solution') -Name 'FullName' } catch { $null }   # $null = not readable, '' = no solution open
     # Active solution platform / configuration ($null when unreadable) and the project platform
     # of the .tsproj under it. Both must match the target platform ('TwinCAT OS (x64)' for a
     # local UmRT), see Set-TcTarget -Platform.

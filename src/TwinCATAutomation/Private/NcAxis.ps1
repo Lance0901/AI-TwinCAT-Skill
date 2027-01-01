@@ -58,19 +58,24 @@ function Get-TcNcTaskList {
     $tinc = Find-TcTreeItemNoThrow -SysManager $SysManager -Path 'TINC'
     $tasks = [System.Collections.Generic.List[object]]::new()
     if ($null -ne $tinc) {
-        $count = 0
-        try { $count = [int]$tinc.ChildCount } catch { $count = 0 }
-        for ($i = 1; $i -le $count; $i++) {
-            $c = $null
-            try { $c = $tinc.Child($i) } catch { continue }
-            if ($null -eq $c) { continue }
-            $t = try { [int]$c.ItemType } catch { -1 }
-            if ($t -ne $script:TcNcTaskItemType) { continue }
-            $n = [string](Get-TcTreeItemPropertyNoThrow -Item $c -Name 'Name' -Default '')
-            $p = [string](Get-TcTreeItemPropertyNoThrow -Item $c -Name 'PathName' -Default '')
-            if ([string]::IsNullOrWhiteSpace($p)) { $p = "TINC^$n" }
-            $tasks.Add([PSCustomObject]@{ name = $n; path = $p })
+        $rows = Invoke-TcComRetry -OperationName 'NC tasks below TINC' -ScriptBlock {
+            $__rows = [System.Collections.Generic.List[object]]::new()
+            $__count = Read-TcChildCount -Item $tinc
+            for ($__i = 1; $__i -le $__count; $__i++) {
+                $__c = $null
+                try { $__c = $tinc.Child($__i) } catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; continue }
+                if ($null -eq $__c) { continue }
+                $__t = Read-TcComValue -Object $__c -Name 'ItemType'
+                if ($null -eq $__t) { throw "ItemType of child $__i of TINC could not be read; the NC tasks are unknown" }
+                if ([int]$__t -ne $script:TcNcTaskItemType) { continue }
+                $__n = Read-TcChildName -Item $__c
+                $__p = [string](Read-TcComValue -Object $__c -Name 'PathName')
+                if ([string]::IsNullOrWhiteSpace($__p)) { $__p = "TINC^$__n" }
+                $__rows.Add([PSCustomObject]@{ name = $__n; path = $__p })
+            }
+            Write-Output -NoEnumerate $__rows.ToArray()
         }
+        foreach ($row in @($rows)) { $tasks.Add($row) }
     }
     return @{ Tinc = $tinc; Tasks = $tasks.ToArray() }
 }
@@ -163,7 +168,7 @@ function Resolve-TcNcAxis {
     if ($Axis.Contains('^')) {
         $r = Resolve-TcTreeItem -SysManager $SysManager -Path $Axis -Data $Data -ParameterName 'Axis'
         if ($null -ne $r.Result) { return @{ Path = $null; Item = $null; Result = $r.Result } }
-        $t = try { [int]$r.Item.ItemType } catch { -1 }
+        $t = Get-TcTreeItemTypeNumber -Item $r.Item
         if ($t -ne $script:TcNcAxisItemType) {
             $Data | Add-Member -NotePropertyName itemType -NotePropertyValue $t -Force
             return (& $fail 'NC_AXIS_NOT_FOUND' "-Axis '$Axis' is not an NC axis (ItemType $t, expected 22); nothing was changed.")
@@ -205,7 +210,7 @@ function Get-TcNcAxisChildTypes {
         if ($null -eq $c) { $out[$pair[0]] = $null; continue }
         $out[$pair[0]] = [PSCustomObject]@{
             path        = "$AxisPath^$($pair[1])"
-            subType     = $(try { [int]$c.ItemSubType } catch { -1 })
+            subType     = [int](Get-TcTreeItemPropertyNoThrow -Item $c -Name 'ItemSubType' -Default -1)
             subTypeName = [string](Get-TcTreeItemPropertyNoThrow -Item $c -Name 'ItemSubTypeName' -Default '')
         }
     }

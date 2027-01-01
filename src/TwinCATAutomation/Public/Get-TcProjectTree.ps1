@@ -87,10 +87,15 @@ function Get-TcProjectTree {
 
         if ($depth -gt $maxDepth) { return $null }
 
-        $itemName = try { [string]$item.Name } catch { 'unknown' }
-        $itemPath = try { [string]$item.PathName } catch { '' }
-        $itemTypeNum = try { [int]$item.ItemType } catch { -1 }
-        $subTypeNum = try { [int]$item.ItemSubType } catch { -1 }
+        # Read-TcComValue: a plain property read gives $null without an error when the IDE is busy, and the tree
+        # would be returned as complete with nodes missing; here the busy error reaches Invoke-TcComRetry.
+        $itemName = [string](Read-TcComValue -Object $item -Name 'Name')
+        if ([string]::IsNullOrWhiteSpace($itemName)) { $itemName = 'unknown' }
+        $itemPath = [string](Read-TcComValue -Object $item -Name 'PathName')
+        $v = Read-TcComValue -Object $item -Name 'ItemType'
+        $itemTypeNum = if ($null -eq $v) { -1 } else { [int]$v }
+        $v = Read-TcComValue -Object $item -Name 'ItemSubType'
+        $subTypeNum = if ($null -eq $v) { -1 } else { [int]$v }
         if ($script:TcPlcItemTypeNames.ContainsKey($itemTypeNum)) { $typeName = $script:TcPlcItemTypeNames[$itemTypeNum] }
         elseif ($subTypeNum -gt 0) { $typeName = "$itemTypeNum/$subTypeNum" }
         else { $typeName = [string]$itemTypeNum }
@@ -104,8 +109,10 @@ function Get-TcProjectTree {
             children = @()
         }
 
-        $childCount = 0
-        try { $childCount = [int]$item.ChildCount } catch { $childCount = 0 }
+        $v = Read-TcComValue -Object $item -Name 'ChildCount'
+        $childCount = [int]$v
+        # unknown children are marked, never shown as "no children"
+        if ($null -eq $v) { $node | Add-Member -NotePropertyName 'childrenUnreadable' -NotePropertyValue $true }
 
         if ($depth -ge $maxDepth) {
             if ($childCount -gt 0) {
@@ -126,7 +133,7 @@ function Get-TcProjectTree {
                 foreach ($k in (Get-TcTreeItemDirectChild -Item $item -ParentPath $own)) {
                     $childWalk = [string]$k.Path
                     if (-not $childWalk -and $own) {
-                        $childName = try { [string]$k.Item.Name } catch { '' }
+                        $childName = [string](Read-TcComValue -Object $k.Item -Name 'Name')
                         if ($childName) { $childWalk = "$own^$childName" }
                     }
                     $childNode = Read-TreeItem -item $k.Item -depth ($depth + 1) -walkPath $childWalk -directOnly $true

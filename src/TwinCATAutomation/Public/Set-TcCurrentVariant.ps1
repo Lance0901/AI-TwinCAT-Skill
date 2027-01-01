@@ -90,7 +90,7 @@ function Set-TcCurrentVariant {
             $res = New-TcResult -Success $false -ErrorCode 'VARIANT_NOT_FOUND' -Data $data -ErrorMessage "XAE refused CurrentProjectVariant = '$Name': $($_.Exception.Message)" -Hint (Get-TcErrorHint -Code 'VARIANT_NOT_FOUND')
             return Register-TcCodeChange -Result $res -Change "Set-TcCurrentVariant $Name [failed]"
         }
-        $after = [string](Invoke-TcComRetry -OperationName 'CurrentProjectVariant' -ScriptBlock { $sm.CurrentProjectVariant })
+        $after = [string](Invoke-TcComRetry -OperationName 'CurrentProjectVariant' -ScriptBlock { Read-TcComValue -Object $sm -Name 'CurrentProjectVariant' })
         $data | Add-Member -NotePropertyName current -NotePropertyValue $after
         if ($after -cne $Name) {
             $data | Add-Member -NotePropertyName verified -NotePropertyValue $false

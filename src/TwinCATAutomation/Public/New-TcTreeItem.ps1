@@ -152,8 +152,8 @@ function New-TcTreeItem {
         $createdName = $Name
         $createdPath = $plannedPath
         if ($null -ne $created) {
-            $cn = try { [string]$created.Name } catch { '' }
-            $cp = try { [string]$created.PathName } catch { '' }
+            $cn = [string](Read-TcComValueRetry -Object $created -Name 'Name')
+            $cp = [string](Read-TcComValueRetry -Object $created -Name 'PathName')
             if (-not [string]::IsNullOrWhiteSpace($cn)) { $createdName = $cn }
             if (-not [string]::IsNullOrWhiteSpace($cp)) { $createdPath = $cp } else { $createdPath = "$Path^$createdName" }
         }
@@ -166,7 +166,7 @@ function New-TcTreeItem {
                 -ErrorMessage "CreateChild returned, but '$createdPath' is not found when looked up again." -Hint (Get-TcErrorHint -Code 'TREEITEM_VERIFY_FAILED')
         }
         else {
-            $s = Get-TcTreeItemSummary -Item $check
+            $s = Invoke-TcComRetry -OperationName "Read tree item $createdPath" -ScriptBlock { Get-TcTreeItemSummary -Item $check }
             $data | Add-Member -NotePropertyName itemType -NotePropertyValue $s.itemType
             $data | Add-Member -NotePropertyName itemSubType -NotePropertyValue $s.subType
             $data | Add-Member -NotePropertyName verified -NotePropertyValue $true
@@ -182,6 +182,9 @@ function New-TcTreeItem {
     }
     catch {
         $code = if ($stage -eq 'create') { 'TREEITEM_CREATE_FAILED' } elseif ($stage -eq 'verify') { 'TREEITEM_VERIFY_FAILED' } else { 'TREEITEM_READ_FAILED' }
-        New-TcTreeItemErrorResult -ErrorRecord $_ -DefaultCode $code -Data $data -Operation "CreateChild '$plannedPath' ($stage)"
+        $res = New-TcTreeItemErrorResult -ErrorRecord $_ -DefaultCode $code -Data $data -Operation "CreateChild '$plannedPath' ($stage)"
+        # CreateChild returned and only the readback failed: the child exists
+        if ($stage -eq 'verify' -and $isPlc) { $res = Register-TcCodeChange -Result $res -Change "New-TcTreeItem $plannedPath [not verified]" }
+        return $res
     }
 }

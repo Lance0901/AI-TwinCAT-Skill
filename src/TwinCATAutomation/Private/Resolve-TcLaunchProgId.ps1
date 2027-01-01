@@ -616,10 +616,16 @@ function Wait-TcSessionLaunchedIde {
                     $obj = $entry['Object']
                     try {
                         $sol = Invoke-TcComRetry -MaxRetries 1 -OperationName 'Read DTE.Version / Solution.FullName (session-launched IDE)' -ScriptBlock {
-                            $ver = [string]$obj.Version
+                            $ver = [string](Read-TcComValue -Object $obj -Name 'Version')
                             if ([string]::IsNullOrWhiteSpace($ver)) { throw 'DTE.Version is empty' }
-                            $s = $obj.Solution
-                            if ($null -ne $s) { [string]$s.FullName } else { '' }
+                            # '$s.FullName' gives $null without an error when the IDE is busy, which read as "no solution open"
+                            $s = Read-TcComValue -Object $obj -Name 'Solution'
+                            if ($null -eq $s) { '' }
+                            else {
+                                $full = Read-TcComValue -Object $s -Name 'FullName'
+                                if ($null -eq $full) { throw 'Solution.FullName could not be read' }
+                                [string]$full
+                            }
                         }
                         $norm = if ([string]::IsNullOrWhiteSpace($sol)) { '' } else { try { Get-TcLongPath $sol } catch { $sol } }
                         $state = if ($norm -eq '' -or [string]::Equals($norm, $Record.solution, [StringComparison]::OrdinalIgnoreCase)) { 'ready' } else { 'other-solution' }

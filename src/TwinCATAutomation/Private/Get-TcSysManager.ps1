@@ -43,17 +43,20 @@ function Get-TcSysManager {
         # All DTE/COM access wrapped in Invoke-TcComRetry (IDE busy -> backoff retry)
         $sysManager = Invoke-TcComRetry -OperationName 'Scan solution projects' -MaxRetries $MaxRetries -ScriptBlock {
             $found = $null
-            $solution = $script:TcDte.Solution
-            if ($null -eq $solution -or $solution.Projects.Count -eq 0) {
+            # Read-TcComValue: a plain property read gives $null without an error when the IDE is busy ("no TwinCAT project")
+            $solution = Read-TcComValue -Object $script:TcDte -Name 'Solution'
+            $projects = Read-TcComValue -Object $solution -Name 'Projects'
+            $count = [int](Read-TcComValue -Object $projects -Name 'Count')
+            if ($count -eq 0) {
                 Write-Verbose 'Get-TcSysManager: No solution or no projects loaded.'
                 return $null
             }
 
             # Find the TwinCAT project (iterate to find one with ITcSysManager)
-            for ($i = 1; $i -le $solution.Projects.Count; $i++) {
-                $project = $solution.Projects.Item($i)
+            for ($i = 1; $i -le $count; $i++) {
+                $project = $projects.Item($i)
                 try {
-                    $candidate = $project.Object
+                    $candidate = Read-TcComValue -Object $project -Name 'Object'
                     if ($null -ne $candidate) {
                         $found = $candidate
                         Write-Verbose "Get-TcSysManager: Found ITcSysManager in project '$($project.Name)'."
@@ -69,7 +72,7 @@ function Get-TcSysManager {
             }
 
             if ($null -eq $found) {
-                Write-Verbose "Get-TcSysManager: Scanned $($solution.Projects.Count) project(s), none have ITcSysManager."
+                Write-Verbose "Get-TcSysManager: Scanned $count project(s), none have ITcSysManager."
             }
             Write-Output -NoEnumerate $found
         }

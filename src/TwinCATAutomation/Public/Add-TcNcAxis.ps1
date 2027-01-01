@@ -102,8 +102,8 @@ function Add-TcNcAxis {
         $mism = [System.Collections.Generic.List[object]]::new()
         if ($null -eq $item) { $mism.Add([PSCustomObject]@{ field = 'axis'; expected = $axisPath; actual = '(not found)' }) }
         else {
-            $it = try { [int]$item.ItemType } catch { -1 }
-            $st = try { [int]$item.ItemSubType } catch { -1 }
+            $it = Get-TcTreeItemTypeNumber -Item $item
+            $st = [int](Get-TcTreeItemPropertyNoThrow -Item $item -Name 'ItemSubType' -Default -1)
             if ($it -ne $script:TcNcAxisItemType) { $mism.Add([PSCustomObject]@{ field = 'ItemType'; expected = '22'; actual = [string]$it }) }
             if ($st -ne $subType) { $mism.Add([PSCustomObject]@{ field = 'ItemSubType'; expected = [string]$subType; actual = [string]$st }) }
             $types = Get-TcNcAxisChildTypes -SysManager $sm -AxisPath $axisPath

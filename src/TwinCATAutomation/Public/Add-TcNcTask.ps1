@@ -82,7 +82,7 @@ function Add-TcNcTask {
         $axesPath = "$taskPath^Axes"
         $task = Find-TcTreeItemNoThrow -SysManager $sm -Path $taskPath
         $axes = Find-TcTreeItemNoThrow -SysManager $sm -Path $axesPath
-        $t = if ($null -ne $task) { try { [int]$task.ItemType } catch { -1 } } else { -1 }
+        $t = if ($null -ne $task) { Get-TcTreeItemTypeNumber -Item $task } else { -1 }
         if ($null -eq $task -or $t -ne $script:TcNcTaskItemType -or $null -eq $axes) {
             $why = if ($null -eq $task) { "'$taskPath' is not found" } elseif ($t -ne $script:TcNcTaskItemType) { "'$taskPath' has ItemType $t, not 1" } else { "'$axesPath' is not found" }
             $rb = Invoke-TcNcAxisRollback -Path $taskPath

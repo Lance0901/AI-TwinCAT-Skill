@@ -134,21 +134,16 @@
     # 2026-10-31 4026 VS2022, self-built client; see Private/PouMember.ps1)
     $isItfAccessor = {
         param($__i)
-        $__t = -1
-        try { $__v = Invoke-TcComRetry -OperationName 'ItemType' -ScriptBlock { $__i.ItemType }; if ($null -ne $__v -and -not [string]::IsNullOrWhiteSpace([string]$__v)) { $__t = [int]$__v } }
-        catch {
-            if ($_.Exception.Message -match $ideErrorPattern) { throw }
-            $__t = -1
-        }
-        $script:TcItfAccessorItemTypes -contains $__t
+        # an unreadable ItemType (-1) counts as an accessor: it may be one
+        $__t = Get-TcTreeItemTypeNumber -Item $__i
+        $__t -eq -1 -or $script:TcItfAccessorItemTypes -contains $__t
     }
     # canonical casing from the item itself (the candidate uses -Name as typed); the built path
     # for an ITF property accessor
     $pathOf = {
         param($__i, [string]$__built)
         if (& $isItfAccessor $__i) { return $__built }
-        $__c = $null
-        try { $__c = [string]$__i.PathName } catch { $__c = $null }
+        $__c = [string](Read-TcComValueRetry -Object $__i -Name 'PathName')
         if ([string]::IsNullOrWhiteSpace($__c)) { $__built } else { $__c }
     }
 
@@ -186,16 +181,20 @@
         $__names = [System.Collections.Generic.List[string]]::new()
         $__hits = [System.Collections.Generic.List[object]]::new()
 
-        $__rootCount = 0
-        try { $__rootCount = [int]$__root.ChildCount } catch { $__rootCount = 0 }
+        # Read-TcComValue: a plain property read gives $null without an error when the IDE is busy, and the
+        # object would be reported as not found. Nodes without a value are counted in Unread.
+        $__unread = 0
+        $__rootCount = Read-TcComValue -Object $__root -Name 'ChildCount'
+        if ($null -eq $__rootCount) { $__unread++; $__rootCount = 0 }
         $__level1 = [System.Collections.Generic.List[object]]::new()
         for ($__i = 1; $__i -le $__rootCount; $__i++) {
             try {
                 $__c = $__root.Child($__i)
-                $__names.Add([string]$__c.Name)
+                $__cn = [string](Read-TcComValue -Object $__c -Name 'Name')
+                if (-not [string]::IsNullOrWhiteSpace($__cn)) { $__names.Add($__cn) }
                 $__level1.Add($__c)
             }
-            catch { continue }
+            catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; $__unread++; continue }
         }
 
         # iterative DFS, children pushed in reverse so the first child is visited first
@@ -206,32 +205,38 @@
         while ($__stack.Count -gt 0) {
             $__e = $__stack.Pop()
             $__it = $__e.Item
-            $__nm = $null
-            try { $__nm = [string]$__it.Name } catch { $__nm = $null }
+            $__nm = Read-TcComValue -Object $__it -Name 'Name'
+            if ([string]::IsNullOrWhiteSpace([string]$__nm)) { $__unread++; continue }
+            $__nm = [string]$__nm
             $__built = "$($__e.Parent)^$__nm"
-            if ($null -ne $__nm -and $__nm -eq $Name) {
+            if ($__nm -eq $Name) {
                 $__ht = -1
-                try { $__hv = $__it.ItemType; if ($null -ne $__hv -and -not [string]::IsNullOrWhiteSpace([string]$__hv)) { $__ht = [int]$__hv } } catch { $__ht = -1 }
+                try { $__hv = Read-TcComValue -Object $__it -Name 'ItemType'; if ($null -ne $__hv -and -not [string]::IsNullOrWhiteSpace([string]$__hv)) { $__ht = [int]$__hv } } catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; $__ht = -1 }
                 $__hp = $__built
-                if ($itfAcc -notcontains $__ht) {
-                    try { $__p = [string]$__it.PathName; if (-not [string]::IsNullOrWhiteSpace($__p)) { $__hp = $__p } } catch { $__hp = $__built }
+                if ($__ht -ne -1 -and $itfAcc -notcontains $__ht) {
+                    $__p = [string](Read-TcComValue -Object $__it -Name 'PathName')
+                    if (-not [string]::IsNullOrWhiteSpace($__p)) { $__hp = $__p }
                 }
                 $__hits.Add([PSCustomObject]@{ Item = $__it; Path = $__hp; ItemType = $__ht })
                 continue
             }
-            if ($null -eq $__nm -or $__e.Depth -ge $MaxDepth) { continue }
-            $__cnt = 0
-            try { $__cnt = [int]$__it.ChildCount } catch { $__cnt = 0 }
-            for ($__j = $__cnt; $__j -ge 1; $__j--) {
+            if ($__e.Depth -ge $MaxDepth) { continue }
+            $__cnt = Read-TcComValue -Object $__it -Name 'ChildCount'
+            if ($null -eq $__cnt) { $__unread++; continue }
+            for ($__j = [int]$__cnt; $__j -ge 1; $__j--) {
                 try { $__stack.Push([PSCustomObject]@{ Item = $__it.Child($__j); Depth = ($__e.Depth + 1); Parent = $__built }) }
-                catch { continue }
+                catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; $__unread++; continue }
             }
         }
-        @{ Hits = $__hits.ToArray(); Names = [string[]]$__names.ToArray() }
+        @{ Hits = $__hits.ToArray(); Names = [string[]]$__names.ToArray(); Unread = $__unread }
     }
 
     $result.ProjectChildren = [string[]]@($search.Names)
     $hits = @($search.Hits)
+    # 0 hits is no proof of "not found", and 1 hit no proof of "only one", when a part of the tree was not read
+    if ([int]$search.Unread -gt 0 -and $hits.Count -le 1) {
+        throw "The search for '$Name' below '$projPath' is incomplete: $($search.Unread) tree node(s) could not be read$(if ($hits.Count -eq 1) { " (one hit so far: '$($hits[0].Path)')" }). Nothing is known about objects below them; retry, or pass the full tree path."
+    }
     if ($hits.Count -gt 1) {
         # a task reference (650) or folder with the POU's name is not a second candidate; a hit
         # whose ItemType could not be read (-1) stays a candidate (it may be code)

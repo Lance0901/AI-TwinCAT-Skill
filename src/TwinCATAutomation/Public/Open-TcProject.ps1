@@ -47,7 +47,7 @@ function Open-TcProject {
         if ($null -eq $sm) { $sm = Get-TcSysManager }
 
         $data = [PSCustomObject]@{
-            solution            = $script:TcDte.Solution.FullName
+            solution            = $script:TcSolutionPath
             sysManagerAvailable = ($null -ne $sm)
         }
         $data | Add-Member -NotePropertyName 'solutionContextsComplete' -NotePropertyValue $load.ContextsComplete

@@ -75,7 +75,7 @@ function Find-TcPlcOpenSelectionItem {
         $item = $res.Item
         $path = [string]$res.Path
     }
-    $t = try { [int]$item.ItemType } catch { -1 }
+    $t = Get-TcTreeItemTypeNumber -Item $item
     return @{ Path = $path; ItemType = $t; Item = $item }
 }
 
@@ -97,7 +97,7 @@ function Get-TcPlcOpenParentSelection {
     $p = Get-TcTreePathParent -Path $Path
     while ($null -ne $p -and $p.Length -gt $ProjectPath.Length) {
         $it = Find-TcTreeItemNoThrow -SysManager $SysManager -Path $p
-        $t = if ($null -eq $it) { -1 } else { try { [int]$it.ItemType } catch { -1 } }
+        $t = if ($null -eq $it) { -1 } else { Get-TcTreeItemTypeNumber -Item $it }
         if ($script:TcPlcOpenMemberItemTypes -notcontains $t) {
             if (-not $p.StartsWith("$ProjectPath^", [System.StringComparison]::OrdinalIgnoreCase)) { return $null }
             return ($p.Substring($ProjectPath.Length + 1) -replace '\^', '.')
@@ -305,7 +305,7 @@ function Invoke-TcPlcObjectExportZip {
     $parentPath = Get-TcTreePathParent -Path $Path
     $parent = Find-TcTreeItemNoThrow -SysManager $SysManager -Path $parentPath
     if ($null -eq $parent) { return @{ ExportPath = $null; Error = "the parent '$parentPath' is not found" } }
-    $name = try { [string]$item.Name } catch { Get-TcTreePathLeaf -Path $Path }
+    $name = [string](Read-TcComValueRetry -Object $item -Name 'Name')
     if ([string]::IsNullOrEmpty($name)) { $name = Get-TcTreePathLeaf -Path $Path }
     $dlg = Get-TcTreeItemDialogResult -Operation "ExportChild '$Path' (backup)" -Data ([PSCustomObject]@{})
     if ($null -ne $dlg) { return @{ ExportPath = $null; Error = [string]$dlg.error.message } }
@@ -434,7 +434,7 @@ function Invoke-TcPlcOpenReplaceBackup {
         $xo = @($xmlObjects | Where-Object { $_.name -ieq $leaf })[0]
         $xmlMembers = @($xo.members | ForEach-Object { $_.name })
         $gap = @($kids | Where-Object { $k = $_; @($xmlMembers | Where-Object { $_ -ieq $k }).Count -eq 0 })
-        $itemType = if ($null -ne $item) { try { [int]$item.ItemType } catch { -1 } } else { -1 }
+        $itemType = if ($null -ne $item) { Get-TcTreeItemTypeNumber -Item $item } else { -1 }
         $disk = Find-TcTreeItemDiskFile -SolutionDir $solutionDir -Path $p -Name $leaf -ItemType $itemType
         $original = @($disk.Files)[0]
         $bk = $null

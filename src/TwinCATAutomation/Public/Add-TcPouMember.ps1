@@ -148,10 +148,10 @@ function Add-TcPouMember {
         # corresponding namespace", measured 2026-10-31)
         $existing = Invoke-TcComRetry -OperationName "Children of $parentPathFull" -ScriptBlock {
             $__hits = [System.Collections.Generic.List[string]]::new()
-            $__cnt = [int]$parent.ChildCount
+            $__cnt = Read-TcChildCount -Item $parent
             for ($__i = 1; $__i -le $__cnt; $__i++) {
                 $__c = $parent.Child($__i)
-                if ([string]$__c.Name -ieq $memberName) { $__hits.Add([string]$__c.PathName) }
+                if ((Read-TcChildName -Item $__c) -ieq $memberName) { $__hits.Add([string](Read-TcComValue -Object $__c -Name 'PathName')) }
             }
             , $__hits.ToArray()
         }
@@ -179,7 +179,7 @@ function Add-TcPouMember {
         $kindInfo = Get-TcPlcObjectKind -ItemType $created.ItemType
         $itemTypeName = $null
         $ci = $created.Item
-        try { $itemTypeName = [string](Invoke-TcComRetry -OperationName 'ItemSubTypeName' -ScriptBlock { $ci.ItemSubTypeName }) }
+        try { $itemTypeName = [string](Invoke-TcComRetry -OperationName 'ItemSubTypeName' -ScriptBlock { Read-TcComValue -Object $ci -Name 'ItemSubTypeName' }) }
         catch {
             if ($_.Exception.Message -match 'IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT') { throw }
             $itemTypeName = $null

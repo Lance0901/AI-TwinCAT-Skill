@@ -340,10 +340,16 @@ function Connect-TcIde {
         $isBusy = $false
         try {
             $solution = Invoke-TcComRetry -MaxRetries 3 -OperationName 'Read DTE.Version / Solution.FullName' -ScriptBlock {
-                $ver = [string]$obj.Version
+                $ver = [string](Read-TcComValue -Object $obj -Name 'Version')
                 if ([string]::IsNullOrWhiteSpace($ver)) { throw 'DTE.Version is empty (stale ROT entry)' }
-                $sol = $obj.Solution
-                if ($null -ne $sol) { [string]$sol.FullName } else { '' }
+                # '$sol.FullName' gives $null without an error when the IDE is busy, which read as "no solution open"
+                $sol = Read-TcComValue -Object $obj -Name 'Solution'
+                if ($null -eq $sol) { '' }
+                else {
+                    $full = Read-TcComValue -Object $sol -Name 'FullName'
+                    if ($null -eq $full) { throw 'Solution.FullName could not be read' }
+                    [string]$full
+                }
             }
         }
         catch {
@@ -1271,7 +1277,7 @@ function Connect-TcIde {
             }
             else {
                 $current = $null
-                try { $current = [bool](Invoke-TcComRetry -OperationName 'SilentMode read (original)' -ScriptBlock { $settings.SilentMode }) }
+                try { $raw = Invoke-TcComRetry -OperationName 'SilentMode read (original)' -ScriptBlock { Read-TcComValue -Object $settings -Name 'SilentMode' }; if ($null -ne $raw) { $current = [bool]$raw } }
                 catch { $current = $null; Write-Verbose "SilentMode original value unreadable ($($_.Exception.Message))" }
                 if ($null -eq $current -or $current) {
                     # PR #266 review 1: unreadable, or true without a record: unknown. This call sets
@@ -1299,7 +1305,7 @@ function Connect-TcIde {
             $script:TcSilentModeOriginal = $silentOriginal
             $script:TcSilentOriginalUnknown = $silentOriginalUnknown
             $script:TcAutomationSettings = $settings
-            $silentMode = [bool](Invoke-TcComRetry -OperationName 'SilentMode read' -ScriptBlock { $settings.SilentMode })
+            $silentMode = [bool](Invoke-TcComRetry -OperationName 'SilentMode read' -ScriptBlock { Read-TcComValue -Object $settings -Name 'SilentMode' })
         }
     }
     catch {
@@ -1310,7 +1316,12 @@ function Connect-TcIde {
     # --- Auto-open solution if -SolutionPath specified and not already open ---
     $openedByThisCall = $false
     if (-not [string]::IsNullOrWhiteSpace($SolutionPath)) {
-        $currentSln = try { [string]$dte.Solution.FullName } catch { '' }
+        # A busy IDE must not read as "no solution open": Solution.Open would then reload the open one without its unsaved changes
+        try { $currentSln = [string](Read-TcComValueRetry -Object (Read-TcComValueRetry -Object $dte -Name 'Solution') -Name 'FullName') }
+        catch {
+            if ($null -ne $orphan) { Reset-TcOrphanTakeoverAttach }   # #196 review: nothing stays attached
+            return New-TcAdsErrorResult -ErrorRecord $_ -DefaultCode 'PROJECT_OPEN_FAILED' -MessagePrefix 'The open solution could not be read; nothing was opened' -Data (& $orphanFailData $null)
+        }
         $currentNormalized = if ([string]::IsNullOrWhiteSpace($currentSln)) { '' } else { try { Get-TcLongPath $currentSln } catch { $currentSln } }
         if (-not [string]::Equals($currentNormalized, $normalizedSolutionPath, [StringComparison]::OrdinalIgnoreCase)) {
             try {

@@ -162,13 +162,12 @@ function Get-TcDteTsProjFiles {
     try {
         $names = Invoke-TcComRetry -OperationName 'Solution.Projects (.tsproj FullName)' -ScriptBlock {
             $__list = [System.Collections.Generic.List[string]]::new()
-            $__all = $dte.Solution.Projects
-            for ($__i = 1; $__i -le [int]$__all.Count; $__i++) {
-                $__full = $null
-                try { $__full = [string]$__all.Item($__i).FullName } catch {
-                    if ($_.Exception.ToString() -match '0x80010001|0x8001010A|RPC_E_CALL_REJECTED|RPC_E_SERVERCALL_RETRYLATER') { throw }
-                    $__full = $null
-                }
+            # Read-TcComValue: '$project.FullName' gives $null without an error when the IDE is busy (the .tsproj would be missed)
+            $__all = Read-TcComValue -Object (Read-TcComValue -Object $dte -Name 'Solution') -Name 'Projects'
+            $__n = Read-TcComValue -Object $__all -Name 'Count'
+            if ($null -eq $__n) { throw 'Solution.Projects could not be read' }
+            for ($__i = 1; $__i -le [int]$__n; $__i++) {
+                $__full = [string](Read-TcComValue -Object $__all.Item($__i) -Name 'FullName')
                 if (-not [string]::IsNullOrWhiteSpace($__full)) { $__list.Add($__full) }
             }
             Write-Output -NoEnumerate $__list.ToArray()
@@ -360,13 +359,17 @@ function Read-TcComPropertyValue {
     catch {
         if ([string]$_.FullyQualifiedErrorId -notlike 'MethodNotFound*') { throw }
     }
-    return $Object.$Name
+    # a COM object has no get_<Name>(): Read-TcComValue throws a busy / dead-RPC error ('$Object.$Name' would give $null)
+    return , (Read-TcComValue -Object $Object -Name $Name)
 }
 
 function Get-TcTreeItemPropertyNoThrow {
     <#
     .SYNOPSIS
         A property of a COM object, or -Default when it cannot be read.
+    .DESCRIPTION
+        A busy IDE is retried (Read-TcComValueRetry); IDE_BUSY / IDE_CRASHED / IDE_MODAL_DIALOG / IDE_TIMEOUT are
+        thrown, never turned into -Default.
     .PARAMETER Item
         COM object.
     .PARAMETER Name
@@ -377,12 +380,9 @@ function Get-TcTreeItemPropertyNoThrow {
     [CmdletBinding()]
     param([Parameter()][AllowNull()][object]$Item, [Parameter(Mandatory)][string]$Name, [Parameter()][AllowNull()][object]$Default = $null)
     if ($null -eq $Item) { return $Default }
-    try {
-        $v = $Item.$Name
-        if ($null -eq $v) { return $Default }
-        return $v
-    }
-    catch { return $Default }
+    $v = Read-TcComValueRetry -Object $Item -Name $Name
+    if ($null -eq $v) { return $Default }
+    return $v
 }
 
 function ConvertFrom-TcHexId {

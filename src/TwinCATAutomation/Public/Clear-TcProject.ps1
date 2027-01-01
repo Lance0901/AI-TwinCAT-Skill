@@ -93,7 +93,7 @@
         while ($true) {
             $sol = Invoke-TcComRetry -MaxRetries 3 -OperationName 'DTE.Solution' -ScriptBlock { Write-Output -NoEnumerate $script:TcDte.Solution }
             if ($null -ne $sol) {
-                $isOpen = [bool](Invoke-TcComRetry -MaxRetries 3 -OperationName 'Solution.IsOpen' -ScriptBlock { $sol.IsOpen })
+                $isOpen = [bool](Invoke-TcComRetry -MaxRetries 3 -OperationName 'Solution.IsOpen' -ScriptBlock { Read-TcComValue -Object $sol -Name 'IsOpen' })
                 if (-not $isOpen) {
                     return New-TcResult -Success $false -ErrorMessage 'No solution is open; nothing to clean.' `
                         -ErrorCode 'NO_SOLUTION' -Hint (Get-TcErrorHint -Code 'NO_SOLUTION')
@@ -133,7 +133,7 @@
     $lastScanIncomplete = $null
     try {
         while ($true) {
-            $state = [int](Invoke-TcComRetry -MaxRetries 3 -OperationName 'SolutionBuild.BuildState' -ScriptBlock { $sb.BuildState })
+            $state = [int](Invoke-TcComRetry -MaxRetries 3 -OperationName 'SolutionBuild.BuildState' -ScriptBlock { Read-TcComValue -Object $sb -Name 'BuildState' })
             if ($state -ne 3) { $seenNotDone = $true }
             # Done is only taken once a not-Done state was seen or after 1 s: right after
             # Clean($false) BuildState may still be the Done of the previous build / clean
@@ -178,7 +178,7 @@
     # --- 5. readback ---
     $failed = $null
     try {
-        $raw = Invoke-TcComRetry -MaxRetries 2 -OperationName 'SolutionBuild.LastBuildInfo' -ScriptBlock { $sb.LastBuildInfo }
+        $raw = Invoke-TcComRetry -MaxRetries 2 -OperationName 'SolutionBuild.LastBuildInfo' -ScriptBlock { Read-TcComValue -Object $sb -Name 'LastBuildInfo' }
         if ($null -ne $raw) { $failed = [int]$raw }   # [int]$null would read as 0 = verified
     }
     catch { $failed = $null; Write-Verbose "Clear-TcProject: LastBuildInfo unreadable ($($_.Exception.Message))" }

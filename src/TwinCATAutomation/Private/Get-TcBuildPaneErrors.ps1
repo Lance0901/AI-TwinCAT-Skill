@@ -117,11 +117,12 @@ function Test-TcBuildPaneFresh {
     if ($null -eq $state) {
         try {
             $info = Invoke-TcComRetry -MaxRetries 2 -OperationName 'SolutionBuild state' -ScriptBlock {
-                $sb = $script:TcDte.Solution.SolutionBuild
-                $s = [int]$sb.BuildState
+                $sb = Read-TcComValue -Object (Read-TcComValue -Object $script:TcDte -Name 'Solution') -Name 'SolutionBuild'
+                $s = Read-TcComValue -Object $sb -Name 'BuildState'
+                if ($null -eq $s) { throw 'SolutionBuild.BuildState could not be read' }
                 $f = $null
-                try { $f = [int]$sb.LastBuildInfo } catch { $f = $null }
-                [PSCustomObject]@{ state = $s; failed = $f }
+                $f = Read-TcComValue -Object $sb -Name 'LastBuildInfo'   # $null = unreadable, never 0
+                [PSCustomObject]@{ state = [int]$s; failed = $(if ($null -ne $f) { [int]$f } else { $null }) }
             }
             $state = $info.state
             $failed = $info.failed

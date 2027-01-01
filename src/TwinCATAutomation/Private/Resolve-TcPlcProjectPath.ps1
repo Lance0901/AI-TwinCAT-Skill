@@ -82,8 +82,9 @@ function Resolve-TcPlcProjectPath {
     try {
         $childInfo = Invoke-TcComRetry -OperationName 'List PLC children' -ScriptBlock {
             $names = @()
-            for ($i = 1; $i -le $plcNode.ChildCount; $i++) { $names += $plcNode.Child($i).Name }
-            @{ Names = $names; Path = $plcNode.PathName }
+            $n = [int](Read-TcComValue -Object $plcNode -Name 'ChildCount')
+            for ($i = 1; $i -le $n; $i++) { $names += [string](Read-TcComValue -Object $plcNode.Child($i) -Name 'Name') }
+            @{ Names = $names; Path = (Read-TcComValue -Object $plcNode -Name 'PathName') }
         }
         $childNames = $childInfo.Names
         $plcNodePath = $childInfo.Path

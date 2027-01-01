@@ -194,6 +194,25 @@ try {
     $q = Disconnect-TcIde -Quit
     Check 'Q4 own IDE -> -Quit still quits it' ($q.success -and $q.data.quit -eq $true -and @($global:Quits210) -contains 9002) (J $q)
 
+    # PR #366: the FullName of the open solution is rejected (busy) -> IDE_BUSY; Solution.Open would reload it without its unsaved changes
+    Set-Desktop; $global:Opens210.Clear()
+    & $mod {
+        $script:UnitComMember = ${function:Get-TcComMember}; $script:UnitDelay = $script:TcComRetryDelayMs; $script:TcComRetryDelayMs = 1
+        function script:Get-TcComMember { param($Object, [string]$Name, [object[]]$Arguments, [switch]$Method)
+            if ($Name -eq 'FullName') { throw [System.Runtime.InteropServices.COMException]::new('Call was rejected by callee. (0x80010001 (RPC_E_CALL_REJECTED))', [int]0x80010001) }
+            & $script:UnitComMember @PSBoundParameters }
+    }
+    $r = Connect-TcIde -ProcessId 9001 -SolutionPath $slnA
+    Check 'P15 open solution not readable (busy) -> IDE_BUSY, Solution.Open not called' ((-not $r.success) -and $r.error.code -eq 'IDE_BUSY' -and $global:Opens210.Count -eq 0) (J $r)
+    & $mod { Set-Item function:script:Get-TcComMember $script:UnitComMember; $script:TcComRetryDelayMs = $script:UnitDelay }
+
+    # PR #366: FullName gives no value (rejected, swallowed by the COM adapter) -> not "this IDE has no solution open"
+    Set-Desktop
+    (@($global:Rot210 | Where-Object { $_.ProcessId -eq 9001 })[0]).Object.Solution.FullName = $null
+    $global:Opens210.Clear()
+    $r = Connect-TcIde -ProcessId 9001 -SolutionPath $slnB
+    Check 'P16 FullName without a value -> not attached, Solution.Open not called' ((-not $r.success) -and $r.data.attached -eq $false -and $global:Opens210.Count -eq 0) (J $r)
+
     # #227 without -ProcessId: solution-match on the user's IDE (#281 C: only after the user's
     # consent, i.e. an earlier -ProcessId bind that was not released)
     Set-Desktop

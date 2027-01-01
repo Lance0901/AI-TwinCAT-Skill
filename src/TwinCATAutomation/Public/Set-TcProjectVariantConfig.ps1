@@ -178,7 +178,7 @@
             $res = New-TcResult -Success $false -ErrorCode 'VARIANT_CONFIG_INVALID' -Data $data -ErrorMessage "XAE refused the new ProjectVariantConfig: $($_.Exception.Message)" -Hint (Get-TcErrorHint -Code 'VARIANT_CONFIG_INVALID')
             return Register-TcCodeChange -Result $res -Change 'Set-TcProjectVariantConfig [failed]'
         }
-        $backXml = [string](Invoke-TcComRetry -OperationName 'ProjectVariantConfig' -ScriptBlock { $sm.ProjectVariantConfig })
+        $backXml = [string](Invoke-TcComRetry -OperationName 'ProjectVariantConfig' -ScriptBlock { Read-TcComValue -Object $sm -Name 'ProjectVariantConfig' })
         $back = ConvertFrom-TcVariantConfig -Xml $backXml
         # compared by meaning (variants, groups) plus the rest of the document (review S6); 4.6 N6:
         # XAE reads back '' after an empty <ProjectVariants> was written (實測 2026-11-01 4026 VS2022,
