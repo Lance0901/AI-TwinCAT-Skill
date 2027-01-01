@@ -18,7 +18,7 @@ function Check([string]$Name, [bool]$Ok, [string]$Detail) {
 }
 
 # ---- mock objects: '<id>|<member>' busy n times (number) or never a value ('blank')
-$global:B = @{}; $global:BHits = 0; $global:V = @{}; $global:Nodes = @{}; $global:Mods = [System.Collections.ArrayList]::new()
+$global:B = @{}; $global:BHits = 0; $global:V = @{}; $global:Nodes = @{}; $global:Mods = [System.Collections.ArrayList]::new(); $global:Dels = [System.Collections.ArrayList]::new()
 function global:Test-Rejected([string]$Key) {
     if ($global:B[$Key] -isnot [int] -or $global:B[$Key] -le 0) { return $false }
     $global:B[$Key]--; $global:BHits++
@@ -40,6 +40,7 @@ function global:Add-Node([string]$Path, [int]$Type = 0, [hashtable]$More = @{}) 
     $n | Add-Member ScriptMethod Child { param($i) Write-Output -NoEnumerate $global:Nodes[$this.Kids[$i - 1]] }
     $n | Add-Member ScriptMethod ProduceXml { param($r) "<TreeItem><ItemName>x</ItemName><PathName>$($this.Id)</PathName></TreeItem>" }
     $n | Add-Member ScriptMethod ConsumeXml { param($x) }
+    $n | Add-Member ScriptMethod DeleteChild { param($c) $null = $global:Dels.Add("$($this.Id)^$c"); $global:Nodes.Remove("$($this.Id)^$c"); $this.Kids.Remove("$($this.Id)^$c"); $global:V["$($this.Id)|ChildCount"] = $this.Kids.Count }
     $n | Add-Member ScriptMethod CreateChild {
         param($name, $sub, $before, $info)
         $null = $global:Mods.Add("$($this.Id)^$name")
@@ -62,7 +63,7 @@ $Ts = Join-Path $Work 'a.tsproj'
 [System.IO.File]::WriteAllText((Join-Path $Work 'a.sln'), '')
 
 function Reset-Mock {
-    $global:B = @{}; $global:BHits = 0; $global:V = @{}; $global:Nodes = @{}; $global:Mods.Clear(); $global:AfterCreate = $null
+    $global:B = @{}; $global:BHits = 0; $global:V = @{}; $global:Nodes = @{}; $global:Mods.Clear(); $global:Dels.Clear(); $global:AfterCreate = $null
     $null = Add-Node 'TIPC'; $null = Add-Node 'TIPC^plc' 56; $null = Add-Node $P 600; $null = Add-Node "$P^POUs" 601; $null = Add-Node "$P^POUs^Sub" 601
     $null = Add-Node "$P^POUs^Sub^FB_A" 604 @{ Language = 1; DeclarationText = 'FUNCTION_BLOCK FB_A'; ImplementationText = 'a := 1;' }
     $null = Add-Node "$P^POUs^Sub^FB_A^M_Run" 609
@@ -189,6 +190,52 @@ try {
         $r = Add-TcNcAxis -Name 'Y' -DryRun $false
         Check "Add-TcNcAxis, $k rejected once -> read again, no rollback" ($r.success -and $r.data.simulation -eq $true -and $r.data.encoder.subType -eq 1 -and $global:BHits -eq 1) "$($r.error.code) $($r.error.message) enc=$($r.data.encoder.subType)"
     }
+    # no value in the readback: unknown, not wrong -> reported, nothing deleted
+    Reset-Mock; $null = $global:Nodes['TINC'].Kids.Remove('TINC^NC'); $global:V['TINC|ChildCount'] = 0
+    $global:AfterCreate = { $null = Add-Node 'TINC^NC2^Axes' 20; $global:B['TINC^NC2|ItemType'] = 'blank' }
+    $r = Add-TcNcTask -Name 'NC2' -DryRun $false
+    Check 'Add-TcNcTask, ItemType of the new task without a value -> NC_TASK_VERIFY_FAILED, task kept' ($r.error.code -eq 'NC_TASK_VERIFY_FAILED' -and $r.data.rolledBack -eq $false -and (@($r.data.unreadable) -join ',') -eq 'ItemType' -and $global:Dels.Count -eq 0) "$($r.error.message) deleted=$($global:Dels -join ',')"
+    foreach ($k in 'TINC^NC^Axes^Y|ItemType', 'TINC^NC^Axes^Y|ItemSubType', 'TINC^NC^Axes^Y^Enc|ItemSubType') {
+        Reset-Mock; $global:UtKey = $k
+        $global:AfterCreate = { $global:V['TINC^NC^Axes^Y|ItemType'] = 22; $global:V['TINC^NC^Axes^Y|ItemSubType'] = 1; $null = Add-Node 'TINC^NC^Axes^Y^Enc' 23 @{ ItemSubType = 1 }; $global:B[$global:UtKey] = 'blank' }
+        $r = Add-TcNcAxis -Name 'Y' -DryRun $false
+        Check "Add-TcNcAxis, $k without a value -> NC_AXIS_VERIFY_FAILED, axis kept" ($r.error.code -eq 'NC_AXIS_VERIFY_FAILED' -and $r.data.rolledBack -eq $false -and @($r.data.unreadable).Count -eq 1 -and $global:Dels.Count -eq 0 -and $r.error.hint -match 'data.unreadable') "$($r.error.message) deleted=$($global:Dels -join ',')"
+    }
+    Reset-Mock
+    $global:AfterCreate = { $global:V['TINC^NC^Axes^Y|ItemType'] = 22; $global:V['TINC^NC^Axes^Y|ItemSubType'] = 1; $null = Add-Node 'TINC^NC^Axes^Y^Enc' 23 @{ ItemSubType = 5 } }
+    $r = Add-TcNcAxis -Name 'Y' -DryRun $false
+    Check 'Add-TcNcAxis, a value that differs (Enc 5) is still rolled back' ($r.error.code -eq 'NC_AXIS_VERIFY_FAILED' -and $r.data.rolledBack -eq $true -and ($global:Dels -join ',') -eq 'TINC^NC^Axes^Y') "$($r.error.message) deleted=$($global:Dels -join ',')"
+    # a child that gives nothing: with it left out the other task / axis would be taken as the only one
+    Reset-Mock; $null = Add-Node 'TINC^NC2' 1; $global:Nodes.Remove('TINC^NC2')
+    $r = Invoke-Case { param($sm) (Resolve-TcNcTask -SysManager $sm -Task '' -Data ([PSCustomObject]@{})).Path }
+    Check 'Resolve-TcNcTask, a child of TINC without a value -> error, the other task is not picked' ($r -match '^THROW: Child 2 .*could not be read') $r
+    Reset-Mock; $null = Add-Node 'TINC^NC2' 1; $null = Add-Node 'TINC^NC2^Axes' 20; $null = Add-Node 'TINC^NC2^Axes^X' 22; $global:B['TINC^NC2^Axes^X|ItemType'] = 'blank'
+    $r = Invoke-Case { param($sm) $x = Resolve-TcNcAxis -SysManager $sm -Axis 'X' -Data ([PSCustomObject]@{}); "$($x.Path) $($x.Result.error.code)" }
+    Check 'Resolve-TcNcAxis, a second axis X with an unreadable ItemType -> error, the first X is not picked' ($r -match '^THROW: .*could not be read') $r
+    foreach ($fn in 'Get-TcTreeItemChildList', 'Get-TcTreeItemChildNames') {
+        Reset-Mock; $null = Add-Node 'TIRT^T2' 1; $global:Nodes.Remove('TIRT^T2'); $global:UtFn = $fn
+        $r = Invoke-Case { @(& $global:UtFn -Item $global:Nodes['TIRT']).Count }
+        Check "$fn, a child without a value -> error, not a short list" ($r -match '^THROW: Child 2 .*could not be read') $r
+    }
+
+    # ---- Resolve-TcPlcProjectPath: fallback search (the project node is not named '<Plc> Project')
+    $alt = { $null = $global:Nodes['TIPC^plc'].Kids.Remove($global:UtP); $global:Nodes.Remove($global:UtP); $null = Add-Node 'TIPC^plc^Other Project' 600 }
+    $global:UtAlt = $alt
+    Test-Site 'Resolve-TcPlcProjectPath fallback' @('TIPC^plc|ChildCount', 'TIPC^plc^Other Project|Name', 'TIPC^plc^Other Project|PathName', 'TIPC^plc|Name') { param($sm) & $global:UtAlt; Resolve-TcPlcProjectPath -SysManager $sm } 'TIPC^plc^Other Project' '^THROW: (?!PLC_PROJECT_NOT_FOUND).*could not be read'
+    Reset-Mock; $null = $global:Nodes['TIPC^plc'].Kids.Clear(); $global:Nodes.Remove($P); $null = Add-Node 'TIPC^plc^Instance'
+    $r = Invoke-Case { param($sm) Resolve-TcPlcProjectPath -SysManager $sm }
+    Check 'Resolve-TcPlcProjectPath, everything read and no project node -> PLC_PROJECT_NOT_FOUND with the children' ($r -match "^THROW: PLC_PROJECT_NOT_FOUND: .*Children of TIPC\^plc: Instance$") $r
+
+    # ---- Read-TcComValueRetry: the first read is under the call deadline and the watchdog as well
+    Reset-Mock; $global:B["$F|Name"] = 9999
+    $r = Invoke-Case { $script:TcComCallDeadline = (Get-TcComClockUtc).AddSeconds(-1); try { Read-TcComValueRetry -Object $global:Nodes['TIPC^plc^plc Project^POUs^Sub^FB_A'] -Name 'Name' } finally { $script:TcComCallDeadline = $null } }
+    Check 'Read-TcComValueRetry, call deadline passed -> CALL_DEADLINE_EXCEEDED, nothing read' ($r -match '^THROW: CALL_DEADLINE_EXCEEDED' -and $global:BHits -eq 0) "$r reads=$($global:BHits)"
+    Reset-Mock
+    $r = Invoke-Case { $script:TcComCallDeadline = (Get-TcComClockUtc).AddSeconds(-1); try { Get-TcTreeItemTypeNumber -Item $global:Nodes['TIPC^plc^plc Project^POUs^Sub^FB_A'] } finally { $script:TcComCallDeadline = $null } }
+    Check 'Get-TcTreeItemTypeNumber, call deadline passed -> thrown, not -1' ($r -match '^THROW: CALL_DEADLINE_EXCEEDED') $r
+    Reset-Mock; $global:B["$F|Name"] = 9999
+    $r = Invoke-Case { Read-TcComValueRetry -Object $global:Nodes['TIPC^plc^plc Project^POUs^Sub^FB_A'] -Name 'Name' -MaxRetries 2 }
+    Check 'Read-TcComValueRetry -MaxRetries 2, busy for good -> IDE_BUSY after 2 reads' ($r -match '^THROW: IDE_BUSY' -and $global:BHits -eq 2) "$r reads=$($global:BHits)"
     $folder = { $r = Export-TcTreeItem -Path 'TIPC^plc^plc Project^POUs^Sub' -FilePath (Join-Path $global:UtWork 'x.xml'); "$($r.error.code) $($r.data.reason)" }
     Test-Site 'Export-TcTreeItem of a PLC folder' @("$S|ItemType") $folder 'TREEITEM_EXPORT_FAILED plc-requires-zip' ''
     Test-Site 'Set-TcIndependentFile' @('TIID^Device_1|SaveInOwnFile') { $global:Nodes['TIID^Device_1'] | Add-Member -Force ScriptProperty SaveInOwnFile { if ($global:B['TIID^Device_1|SaveInOwnFile'] -eq 'blank' -or (Test-Rejected 'TIID^Device_1|SaveInOwnFile')) { $null } else { $true } }; $r = Set-TcIndependentFile -Path 'TIID^Device_1' -Enabled $true -DryRun $true; "$($r.success) $($r.error.code) $($r.data.previous)" } 'True  True' '^False INDEPENDENT_FILE_UNSUPPORTED '

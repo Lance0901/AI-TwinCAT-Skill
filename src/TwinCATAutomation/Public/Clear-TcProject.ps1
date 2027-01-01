@@ -91,19 +91,20 @@
     $readDeadline = [DateTime]::Now.AddSeconds(15)
     try {
         while ($true) {
-            $sol = Invoke-TcComRetry -MaxRetries 3 -OperationName 'DTE.Solution' -ScriptBlock { Write-Output -NoEnumerate $script:TcDte.Solution }
+            $sol = Invoke-TcComRetry -MaxRetries 3 -OperationName 'DTE.Solution' -ScriptBlock { Write-Output -NoEnumerate (Read-TcComValue -Object $script:TcDte -Name 'Solution') }
             if ($null -ne $sol) {
-                $isOpen = [bool](Invoke-TcComRetry -MaxRetries 3 -OperationName 'Solution.IsOpen' -ScriptBlock { Read-TcComValue -Object $sol -Name 'IsOpen' })
-                if (-not $isOpen) {
+                # $null = not readable, not "no solution open": read again until the 15 s are over
+                $isOpen = Invoke-TcComRetry -MaxRetries 3 -OperationName 'Solution.IsOpen' -ScriptBlock { Read-TcComValue -Object $sol -Name 'IsOpen' }
+                if ($null -ne $isOpen -and -not [bool]$isOpen) {
                     return New-TcResult -Success $false -ErrorMessage 'No solution is open; nothing to clean.' `
                         -ErrorCode 'NO_SOLUTION' -Hint (Get-TcErrorHint -Code 'NO_SOLUTION')
                 }
-                $sb = Invoke-TcComRetry -MaxRetries 3 -OperationName 'Solution.SolutionBuild' -ScriptBlock { Write-Output -NoEnumerate $sol.SolutionBuild }
+                if ($null -ne $isOpen) { $sb = Invoke-TcComRetry -MaxRetries 3 -OperationName 'Solution.SolutionBuild' -ScriptBlock { Write-Output -NoEnumerate (Read-TcComValue -Object $sol -Name 'SolutionBuild') } }
             }
             if ($null -ne $sb) { break }
             $nullReads++
             if ([DateTime]::Now -ge $readDeadline) {
-                $what = if ($null -eq $sol) { 'DTE.Solution' } else { 'Solution.SolutionBuild' }
+                $what = if ($null -eq $sol) { 'DTE.Solution' } elseif ($null -eq $isOpen) { 'Solution.IsOpen' } else { 'Solution.SolutionBuild' }
                 return New-TcResult -Success $false `
                     -ErrorMessage "Clean not started: $what stayed `$null for 15 s ($nullReads read(s))." `
                     -ErrorCode 'CLEAN_FAILED' -Hint (Get-TcErrorHint -Code 'CLEAN_FAILED') `
@@ -133,8 +134,10 @@
     $lastScanIncomplete = $null
     try {
         while ($true) {
-            $state = [int](Invoke-TcComRetry -MaxRetries 3 -OperationName 'SolutionBuild.BuildState' -ScriptBlock { Read-TcComValue -Object $sb -Name 'BuildState' })
-            if ($state -ne 3) { $seenNotDone = $true }
+            # No value counts as "not Done", but not as seen: [int]$null = 0 would let the Done of the previous operation pass
+            $state = Invoke-TcComRetry -MaxRetries 3 -OperationName 'SolutionBuild.BuildState' -ScriptBlock { Read-TcComValue -Object $sb -Name 'BuildState' }
+            if ($null -eq $state) { Write-Verbose 'Clear-TcProject: BuildState has no value, reading again' }
+            elseif ([int]$state -ne 3) { $seenNotDone = $true }
             # Done is only taken once a not-Done state was seen or after 1 s: right after
             # Clean($false) BuildState may still be the Done of the previous build / clean
             # (inferred, same guard as Build-TcProject; not measured for Clean).
@@ -155,7 +158,7 @@
                 $toData = [PSCustomObject]@{ buildState = $state; cleanSec = [math]::Round($watch.Elapsed.TotalSeconds, 1); nullReads = $nullReads }
                 if ($null -ne $lastScanIncomplete) { $toData | Add-Member -NotePropertyName 'modalScan' -NotePropertyValue (ConvertTo-TcModalScanInfo -Scan $lastScanIncomplete) }
                 return New-TcResult -Success $false `
-                    -ErrorMessage "Clean did not finish within $TimeoutSec s (SolutionBuild.BuildState = $state; 1 NotStarted, 2 InProgress, 3 Done)." `
+                    -ErrorMessage "Clean did not finish within $TimeoutSec s (SolutionBuild.BuildState = $(if ($null -eq $state) { 'not readable' } else { $state }); 1 NotStarted, 2 InProgress, 3 Done)." `
                     -ErrorCode 'CLEAN_TIMEOUT' -Hint (Get-TcErrorHint -Code 'CLEAN_TIMEOUT') `
                     -Data $toData
             }

@@ -74,6 +74,12 @@ function Add-MockNode([string]$Path, [int]$ItemType = 0, [string]$Xml = '') {
             $linked = if ($global:T.Mode -eq 'badlink' -or $global:T.Mode -eq 'badlink-nodelete') { 'TIRT^PlcTask' } else { "TIRT^$cname" }
             if ($global:T.Mode -eq 'rename-plc') { $cp = "$cp (1)" }
             $c = Add-MockNode $cp 621 (New-PlcTaskXml $cp $linked)
+            if ($global:T.Mode -eq 'nolink') { $c.Xml = $c.Xml -replace '<LinkedTask>.*</LinkedTask>', '' }
+            if ($global:T.Mode -eq 'notype') { $c.ItemType = $null }
+            if ($global:T.Mode -eq 'busylink') {
+                # New-TcTreeItem reads this XML too: busy only for the readback of Add-TcPlcTask
+                $c | Add-Member -Force ScriptMethod ProduceXml { param($rec) if (@(Get-PSCallStack | Where-Object { $_.Command -eq 'New-TcTreeItem' }).Count -eq 0) { throw 'IDE_BUSY: mock' }; $this.Xml }
+            }
             if ($global:T.Mode -eq 'badlink-nodelete') { $this | Add-Member ScriptMethod DeleteChild { param($n) $global:T.Mods.Add("DeleteChild $($this.PathName)^$n (ignored)") | Out-Null } -Force }
             Write-Output -NoEnumerate $c
             return
@@ -256,6 +262,17 @@ try {
     $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
     Check 'AddPlcTask wrong LinkedTask -> TASK_VERIFY_FAILED, both objects rolled back' ($r.error.code -eq 'TASK_VERIFY_FAILED' -and $r.data.step -eq 'verify' -and -not $global:T.Nodes.ContainsKey('TIRT^FastTask') -and -not $global:T.Nodes.ContainsKey("$P^FastTask") -and $r.data.rolledBack -and @($r.data.rollback).Count -eq 2 -and $r.data.rollback[0].path -eq "$P^FastTask") (J $r.data)
     Check 'AddPlcTask wrong LinkedTask -> mismatches name the field' (@($r.data.mismatches | Where-Object { $_.field -eq 'PlcTaskDef/LinkedTask' -and $_.actual -eq 'TIRT^PlcTask' }).Count -eq 1) (J $r.data.mismatches)
+
+    # PR #366 review: a readback without a value is not a mismatch - nothing is deleted; a value that differs still is
+    foreach ($m in 'nolink', 'notype') {
+        Reset-Mock; Reset-BuildRequired; $global:T.Mode = $m
+        $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
+        $field = if ($m -eq 'nolink') { 'PlcTaskDef/LinkedTask' } else { 'PLC task ItemType' }
+        Check "AddPlcTask readback without a value ($m) -> TASK_VERIFY_FAILED, data.unreadable, both tasks kept" ($r.error.code -eq 'TASK_VERIFY_FAILED' -and (@($r.data.unreadable) -join ',') -eq $field -and $r.data.rolledBack -eq $false -and $r.data.verified -eq $false -and @(Get-Writes | Where-Object { $_ -like 'DeleteChild*' }).Count -eq 0 -and $global:T.Nodes.ContainsKey('TIRT^FastTask') -and $r.error.message -match 'NOT deleted' -and (Get-CodeChanged) -match 'not verified') "$(J $r.data) $($r.error.message)"
+    }
+    Reset-Mock; Reset-BuildRequired; $global:T.Mode = 'busylink'
+    $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
+    Check 'AddPlcTask IDE busy during the readback -> IDE_BUSY, both tasks kept' ($r.error.code -eq 'IDE_BUSY' -and $r.data.rolledBack -eq $false -and @(Get-Writes | Where-Object { $_ -like 'DeleteChild*' }).Count -eq 0 -and $r.error.message -match 'NOT deleted: TIRT\^FastTask') "$(J $r.error)"
 
     Reset-Mock; $global:T.Mode = 'consume-ignore'
     $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false

@@ -49,7 +49,7 @@ function Get-TcNcTaskList {
         NC tasks below TINC: @{ Tinc = <item> | $null; Tasks = @(@{ name; path }) }.
     .DESCRIPTION
         A task is a TINC child with ItemType 1 (measured, phase3-probe.md question 1). TINC not
-        found -> Tinc $null, no task. IDE_* errors are thrown.
+        found -> Tinc $null, no task. IDE_* errors are thrown; so is a child of TINC that cannot be read.
     .PARAMETER SysManager
         ITcSysManager.
     #>
@@ -62,9 +62,8 @@ function Get-TcNcTaskList {
             $__rows = [System.Collections.Generic.List[object]]::new()
             $__count = Read-TcChildCount -Item $tinc
             for ($__i = 1; $__i -le $__count; $__i++) {
-                $__c = $null
-                try { $__c = $tinc.Child($__i) } catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; continue }
-                if ($null -eq $__c) { continue }
+                # a child left out could be a task: Resolve-TcNcTask would then take the remaining one as "the only NC task"
+                $__c = Get-TcChildItem -Item $tinc -Index $__i
                 $__t = Read-TcComValue -Object $__c -Name 'ItemType'
                 if ($null -eq $__t) { throw "ItemType of child $__i of TINC could not be read; the NC tasks are unknown" }
                 if ([int]$__t -ne $script:TcNcTaskItemType) { continue }
@@ -134,6 +133,8 @@ function Get-TcNcAxisList {
         $axes = Find-TcTreeItemNoThrow -SysManager $SysManager -Path "$($t.path)^Axes"
         if ($null -eq $axes) { continue }
         foreach ($c in @(Get-TcTreeItemChildList -Item $axes)) {
+            # left out, a second axis of that name would stay unseen and the other one be changed
+            if ($c.itemType -eq -1) { throw "ItemType of '$($t.path)^Axes^$($c.name)' could not be read; the NC axes are unknown" }
             if ($c.itemType -ne $script:TcNcAxisItemType) { continue }
             $out.Add([PSCustomObject]@{ name = $c.name; path = "$($t.path)^Axes^$($c.name)"; task = $t.path })
         }
@@ -492,6 +493,31 @@ function Resolve-TcPlcInstancePath {
     }
     if ($cands.Count -eq 1) { return @{ Path = $cands[0]; Note = $null } }
     return @{ Path = $default; Note = "$($cands.Count) children of '$PlcNodePath' have process images; '$default' is assumed" }
+}
+
+function New-TcCreatedUnreadableResult {
+    <#
+    .SYNOPSIS
+        Failed result of a create whose readback gave no value (nothing read is wrong): the object is kept, not rolled back.
+    .DESCRIPTION
+        Adds data.unreadable (field names), verified = $false, rolledBack = $false. A value that was read and differs is a
+        mismatch: the cmdlets roll that back.
+    .PARAMETER Code
+        Error code (<X>_VERIFY_FAILED of the cmdlet).
+    .PARAMETER Data
+        Data of the cmdlet.
+    .PARAMETER Fields
+        What could not be read.
+    .PARAMETER What
+        The created object(s), for the message.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Code, [Parameter(Mandatory)][object]$Data, [Parameter(Mandatory)][string[]]$Fields, [Parameter(Mandatory)][string]$What)
+    $Data | Add-Member -NotePropertyName unreadable -NotePropertyValue $Fields -Force
+    $Data | Add-Member -NotePropertyName rolledBack -NotePropertyValue $false -Force
+    $Data | Add-Member -NotePropertyName verified -NotePropertyValue $false -Force
+    New-TcResult -Success $false -ErrorCode $Code -Data $Data -Hint (Get-TcErrorHint -Code 'CREATED_NOT_READABLE') `
+        -ErrorMessage "CreateChild returned, but the readback could not be done: no value for $($Fields -join ', '). $What was created and NOT deleted; whether it is right is unknown."
 }
 
 function Invoke-TcNcAxisRollback {

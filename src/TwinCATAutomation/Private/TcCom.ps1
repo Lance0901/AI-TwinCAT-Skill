@@ -185,8 +185,8 @@ function Get-TcComModuleManagerList {
         Module instances of ITcModuleManager: @(@{ instanceName; typeName; oid; parentOid; pathName }).
     .DESCRIPTION
         Modules.Item(i) with i from 0 (foreach enumerates nothing, LookupModule v2 is not callable
-        through late binding; phase3-probe.md question 11). Unreadable fields are $null. IDE_* errors
-        are thrown; a missing GetModuleManager gives an empty list.
+        through late binding; phase3-probe.md question 11). oid / typeName without a value are $null / ''. IDE_* errors
+        are thrown, and 'could not be read' when Count, an item, its name or path has no value (a short list hides a namesake); a missing GetModuleManager gives an empty list.
     .PARAMETER SysManager
         ITcSysManager.
     #>
@@ -195,18 +195,22 @@ function Get-TcComModuleManagerList {
     $out = [System.Collections.Generic.List[object]]::new()
     $mm = Invoke-TcComRetry -OperationName 'GetModuleManager' -ScriptBlock { Write-Output -NoEnumerate $SysManager.GetModuleManager() }
     if ($null -eq $mm) { return $out.ToArray() }
-    $mods = Get-TcTreeItemPropertyNoThrow -Item $mm -Name 'Modules'
-    $count = [int](Get-TcTreeItemPropertyNoThrow -Item $mods -Name 'Count' -Default 0)
-    for ($i = 0; $i -lt $count; $i++) {
-        $mi = $null
-        try { $mi = $mods.Item($i) } catch { continue }
-        if ($null -eq $mi) { continue }
+    # Read-TcComValueRetry keeps the collection whole: unrolled, a project with one instance gave that instance (no Count) and the list
+    # was empty (measured 2027-01-01, VS2022)
+    $mods = Read-TcComValueRetry -Object $mm -Name 'Modules'
+    $count = Read-TcComValueRetry -Object $mods -Name 'Count'
+    if ($null -eq $count) { throw 'ITcModuleManager.Modules.Count could not be read (no value); the TcCOM instances are unknown' }
+    for ($i = 0; $i -lt [int]$count; $i++) {
+        $mi = Invoke-TcComRetry -OperationName "Modules.Item($i)" -ScriptBlock { Write-Output -NoEnumerate $mods.Item($i) }
+        $miName = Get-TcTreeItemPropertyNoThrow -Item $mi -Name 'ModuleInstanceName'
+        $miPath = Get-TcTreeItemPropertyNoThrow -Item $mi -Name 'PathName'
+        if ($null -eq $miName -or $null -eq $miPath) { throw "TcCOM instance $i of ITcModuleManager.Modules could not be read (no value); the list would be incomplete" }
         $oidRaw = Get-TcTreeItemPropertyNoThrow -Item $mi -Name 'oid'
         $out.Add([PSCustomObject]@{
-                instanceName = [string](Get-TcTreeItemPropertyNoThrow -Item $mi -Name 'ModuleInstanceName' -Default '')
+                instanceName = [string]$miName
                 typeName     = [string](Get-TcTreeItemPropertyNoThrow -Item $mi -Name 'ModuleTypeName' -Default '')
                 oid          = $(if ($null -ne $oidRaw) { ConvertFrom-TcHexId -Value ([long]$oidRaw) } else { $null })
-                pathName     = [string](Get-TcTreeItemPropertyNoThrow -Item $mi -Name 'PathName' -Default '')
+                pathName     = [string]$miPath
             })
     }
     return $out.ToArray()
@@ -247,7 +251,7 @@ function Resolve-TcComModule {
         $cands = [System.Collections.Generic.List[string]]::new()
         $mmList = @()
         try { $mmList = @(Get-TcComModuleManagerList -SysManager $SysManager) }
-        catch { if ($null -ne (Get-TcTreeItemPassThroughError -ErrorRecord $_)) { throw }; $mmList = @() }
+        catch { if ($null -ne (Get-TcTreeItemPassThroughError -ErrorRecord $_) -or $_.Exception.Message -match 'could not be read') { throw }; $mmList = @() }
         $Data | Add-Member -NotePropertyName modules -NotePropertyValue @($mmList | ForEach-Object { $_.instanceName }) -Force
         foreach ($m in @($mmList | Where-Object { $_.instanceName -ieq $Module })) {
             if (-not [string]::IsNullOrWhiteSpace($m.pathName)) { $cands.Add($m.pathName) }

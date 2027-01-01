@@ -232,8 +232,8 @@ function Get-TcTreeItemChildNames {
         Names of the children of a tree item (ITcSmTreeItem.ChildCount / Child(i), 1-based).
     .DESCRIPTION
         At most -Max names, in Child(i) order. Busy COM errors are retried (Invoke-TcComRetry; IDE_* when
-        the IDE stays busy). A Child(i) that fails otherwise is skipped; a ChildCount or Name without a
-        value throws (not with -DirectOnly, which only feeds hints). Returns a string array. Without -DirectOnly every Child(i) is listed as XAE returns it (the CreateChild /
+        the IDE stays busy). A ChildCount, Child(i) or Name without a value throws (not with -DirectOnly,
+        which only feeds hints: skipped there). Returns a string array. Without -DirectOnly every Child(i) is listed as XAE returns it (the CreateChild /
         ImportChild / task program checks compare the same raw list before and after, and the task
         program tools rely on their own parent-mismatch check). -DirectOnly lists only the direct
         children (Get-TcTreeItemDirectChild, #182): used for nearestChildren of TREEITEM_NOT_FOUND.
@@ -266,9 +266,7 @@ function Get-TcTreeItemChildNames {
         else {
             $count = Read-TcChildCount -Item $Item
             for ($i = 1; $i -le $count -and $names.Count -lt $Max; $i++) {
-                $c = $null
-                try { $c = $Item.Child($i) } catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; continue }
-                if ($null -ne $c) { $names.Add((Read-TcChildName -Item $c)) }
+                $names.Add((Read-TcChildName -Item (Get-TcChildItem -Item $Item -Index $i)))
             }
         }
         Write-Output -NoEnumerate $names.ToArray()

@@ -119,6 +119,22 @@ try {
     Check 'S1b LastBuildInfo has no value (no error thrown): the same BUILD_STATUS_UNKNOWN' (-not $r.success -and $r.error.code -eq 'BUILD_STATUS_UNKNOWN' -and $null -eq $r.data.buildSucceeded) (J $r.data)
     $global:LbiThrows = $true; $global:LbiNull = $false
 
+    # PR #366 review: BuildState is polled through Invoke-TcComRetry from the first read (watchdog, call deadline), 3 attempts per poll
+    & $mod {
+        $script:UnitComMember = ${function:Get-TcComMember}; $script:UnitDelay = $script:TcComRetryDelayMs; $script:TcComRetryDelayMs = 1; $global:StateReads = 0; $global:StateMax = 'outside'
+        function script:Get-TcComMember { param($Object, [string]$Name, [object[]]$Arguments, [switch]$Method)
+            if ($Name -eq 'BuildState') {
+                $global:StateReads++
+                $w = @(Get-PSCallStack | Where-Object { $_.Command -eq 'Invoke-TcComRetry' })
+                if ($w.Count -gt 0) { $global:StateMax = [string]$w[0].InvocationInfo.BoundParameters['MaxRetries'] }
+                throw [System.Runtime.InteropServices.COMException]::new('Call was rejected by callee. (0x80010001 (RPC_E_CALL_REJECTED))', [int]0x80010001)
+            }
+            & $script:UnitComMember @PSBoundParameters }
+    }
+    $r = Run-Build
+    Check 'S1c BuildState rejected: IDE_BUSY, the first read is already inside Invoke-TcComRetry (mocked here: one attempt), -MaxRetries 3' ($r.error.code -eq 'IDE_BUSY' -and $global:StateReads -eq 1 -and $global:StateMax -eq '3') "reads=$($global:StateReads) maxRetries=$($global:StateMax) $(J $r.error)"
+    & $mod { Set-Item function:script:Get-TcComMember $script:UnitComMember; $script:TcComRetryDelayMs = $script:UnitDelay }
+
     # --- S2: pane readable but without a summary line (unknown UI language / aborted build): same
     $global:PaneRead = [PSCustomObject]@{ status = 'read'; name = 'Build'; guid = '{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}'; index = 1; matchedBy = 'guid'; text = "Generate code...`r`nsomething"; panes = @(); error = $null }
     $r = Run-Build

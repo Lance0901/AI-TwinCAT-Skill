@@ -94,7 +94,7 @@ function Get-TcTreeItemChildList {
         Direct children of a tree item as @{ name; itemType } (ItemType -1 when unreadable).
     .DESCRIPTION
         Busy COM errors are retried (Invoke-TcComRetry; IDE_* when the IDE stays busy). Throws when
-        ChildCount or a Name cannot be read: a short list would read as "no such child".
+        ChildCount, a Child(i) or a Name cannot be read: a short list would read as "no such child".
     .PARAMETER Item
         ITcSmTreeItem.
     #>
@@ -104,9 +104,7 @@ function Get-TcTreeItemChildList {
         $__list = [System.Collections.Generic.List[object]]::new()
         $__count = Read-TcChildCount -Item $Item
         for ($__i = 1; $__i -le $__count -and $__list.Count -lt $script:TcTreeItemMaxChildNames; $__i++) {
-            $__c = $null
-            try { $__c = $Item.Child($__i) } catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; continue }
-            if ($null -eq $__c) { continue }
+            $__c = Get-TcChildItem -Item $Item -Index $__i
             $__t = Read-TcComValue -Object $__c -Name 'ItemType'
             $__list.Add([PSCustomObject]@{ name = (Read-TcChildName -Item $__c); itemType = $(if ($null -eq $__t) { -1 } else { [int]$__t }) })
         }

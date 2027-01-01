@@ -87,6 +87,28 @@ try {
     $r = Clear-TcProject -TimeoutSec 5
     Check 'clean-timeout' (-not $r.success -and $r.error.code -eq 'CLEAN_TIMEOUT' -and $r.data.buildState -eq 2) "code=$($r.error.code) state=$($r.data.buildState)"
 
+    # PR #366 review: BuildState / IsOpen without a value (a rejected getter). [int]$null = 0 counted as "a not-Done state was seen",
+    # so the Done of the previous build, still there right after Clean, was taken for the end of this clean
+    Set-MockDte -LastBuildInfo 0
+    & $mod {
+        $global:Mock.States = [System.Collections.Queue]::new(@($null, 3, 2, 2, 3)); $global:Mock.Opens = [System.Collections.Queue]::new(@($null, $true))
+        $script:TcDte.Solution.SolutionBuild | Add-Member -Force ScriptProperty BuildState { $global:Mock.Polls++; if ($global:Mock.States.Count -gt 0) { $global:Mock.States.Dequeue() } else { 3 } }
+        $script:TcDte.Solution | Add-Member -Force ScriptProperty IsOpen { if ($global:Mock.Opens.Count -gt 0) { $global:Mock.Opens.Dequeue() } else { $true } }
+    }
+    $r = Clear-TcProject -TimeoutSec 30
+    Check 'isopen-null-is-not-no-solution' ($r.error.code -ne 'NO_SOLUTION' -and $r.data.nullReads -eq 1) "code=$($r.error.code) nullReads=$($r.data.nullReads)"
+    Set-MockDte -LastBuildInfo 0
+    & $mod {
+        $global:Mock.States = [System.Collections.Queue]::new(@($null, 3, 2, 2, 3))
+        $script:TcDte.Solution.SolutionBuild | Add-Member -Force ScriptProperty BuildState { $global:Mock.Polls++; if ($global:Mock.States.Count -gt 0) { $global:Mock.States.Dequeue() } else { 3 } }
+    }
+    $r = Clear-TcProject -TimeoutSec 30
+    Check 'buildstate-null-then-stale-done-not-accepted' ($r.success -and $global:Mock.Polls -eq 5) "polls=$($global:Mock.Polls) (2 = the old Done was taken)"
+    Set-MockDte -LastBuildInfo 0
+    & $mod { $script:TcDte.Solution.SolutionBuild | Add-Member -Force ScriptProperty BuildState { $null } }
+    $r = Clear-TcProject -TimeoutSec 5
+    Check 'buildstate-never-readable-timeout' ($r.error.code -eq 'CLEAN_TIMEOUT' -and $null -eq $r.data.buildState -and $r.error.message -match 'not readable') "code=$($r.error.code) $($r.error.message)"
+
     Set-MockDte -NullSolution
     $r = Clear-TcProject -TimeoutSec 30
     Check 'nullreads-timeout' (-not $r.success -and $r.error.code -eq 'CLEAN_FAILED' -and $r.data.nullReads -gt 0) "code=$($r.error.code) nullReads=$($r.data.nullReads)"

@@ -269,7 +269,7 @@ function Get-TcTreeItemTypeNumber {
         return [int]$v
     }
     catch {
-        if ($_.Exception.Message -match 'IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT') { throw }
+        if ($_.Exception.Message -match 'IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT|CALL_DEADLINE_EXCEEDED') { throw }
         return -1
     }
 }

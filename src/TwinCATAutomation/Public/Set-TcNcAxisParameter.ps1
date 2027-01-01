@@ -206,12 +206,15 @@ function Set-TcNcAxisParameter {
             if (-not $ok) { $mism.Add([PSCustomObject]@{ parameter = $ch.parameter; xpath = $ch.xpath; expected = $ch.planned; actual = $act }) }
         }
         # a changed type must have a name (an unknown number is stored with an empty ItemSubTypeName)
+        # ('' measured 2027-01-01, VS2022, EncType 99); $null = not readable, no reason to send the previous number back
         $unnamed = [System.Collections.Generic.List[object]]::new()
+        $unread = [System.Collections.Generic.List[string]]::new()
         foreach ($ch in @($changes | Where-Object { $_.changed -and $script:TcNcAxisFields[$_.parameter].Kind -eq 'type' })) {
             $childPath = "$axisPath^$($script:TcNcAxisFields[$ch.parameter].Child)"
             $cItem = Find-TcTreeItemNoThrow -SysManager $sm -Path $childPath
-            $nm = [string](Get-TcTreeItemPropertyNoThrow -Item $cItem -Name 'ItemSubTypeName' -Default '')
-            if ([string]::IsNullOrWhiteSpace($nm)) { $unnamed.Add([PSCustomObject]@{ parameter = $ch.parameter; child = $childPath; planned = $ch.planned; previous = $ch.current }) }
+            $nm = Get-TcTreeItemPropertyNoThrow -Item $cItem -Name 'ItemSubTypeName'
+            if ($null -ne $cItem -and $null -eq $nm) { $unread.Add("$childPath ItemSubTypeName") }
+            elseif ([string]::IsNullOrWhiteSpace($nm)) { $unnamed.Add([PSCustomObject]@{ parameter = $ch.parameter; child = $childPath; planned = $ch.planned; previous = $ch.current }) }
         }
         if ($unnamed.Count -gt 0) {
             $restore = [ordered]@{}
@@ -253,6 +256,14 @@ function Set-TcNcAxisParameter {
             $res = New-TcResult -Success $false -ErrorCode 'NC_AXIS_PARAM_VERIFY_FAILED' -Data $data `
                 -ErrorMessage ('ConsumeXml returned, but the readback differs: ' + (($mism | ForEach-Object { "$($_.parameter) expected '$($_.expected)' actual '$($_.actual)'" }) -join '; ')) -Hint (Get-TcErrorHint -Code 'NC_AXIS_PARAM_VERIFY_FAILED')
             return Register-TcCodeChange -Result $res -Change "Set-TcNcAxisParameter $axisPath [failed at verify]"
+        }
+        if ($unread.Count -gt 0) {
+            $data | Add-Member -NotePropertyName unreadable -NotePropertyValue $unread.ToArray()
+            $data | Add-Member -NotePropertyName reverted -NotePropertyValue $false
+            $data | Add-Member -NotePropertyName verified -NotePropertyValue $false
+            $res = New-TcResult -Success $false -ErrorCode 'NC_AXIS_PARAM_VERIFY_FAILED' -Data $data `
+                -ErrorMessage "ConsumeXml returned and the values read back, but $($unread -join ', ') could not be read (no value): whether XAE knows the type is unknown. Nothing was sent back." -Hint (Get-TcErrorHint -Code 'NC_AXIS_PARAM_VERIFY_FAILED')
+            return Register-TcCodeChange -Result $res -Change "Set-TcNcAxisParameter $axisPath [not verified]"
         }
         $types = Get-TcNcAxisChildTypes -SysManager $sm -AxisPath $axisPath
         $data | Add-Member -NotePropertyName encoder -NotePropertyValue $types.encoder

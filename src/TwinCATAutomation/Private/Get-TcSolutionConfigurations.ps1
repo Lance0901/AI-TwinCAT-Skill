@@ -30,7 +30,7 @@
                           order equals the .sln line order (verified on three solutions). Only
                           used when the .sln has exactly as many lines as COM items, every
                           index has the same configuration name, the solution is saved
-                          (Solution.Saved not $false) and the .sln row at the index of the
+                          (Solution.Saved read back $true) and the .sln row at the index of the
                           active configuration equals Solution.Properties('ActiveConfig').
           'unknown'       neither: SolutionPlatform = $null (callers may fall back to the
                           project platform of the contexts). SlnUnusableReason says why the
@@ -49,6 +49,7 @@
                                                SolutionConfigurationPlatforms section
                             'sln-mismatch'     .sln row count or a configuration name at an
                                                index differs from the COM items
+                            'saved-unknown'    Solution.Saved gave no value: may be unsaved
                             'anchor-mismatch'  ActiveConfig not readable, or the .sln row at
                                                the active configuration's index differs from it
                           $null on every item when the .sln was used or not needed.
@@ -59,7 +60,7 @@
         [PSCustomObject[]] @{ Index (0-based); Name; SolutionPlatform;
             SolutionPlatformSource ('PlatformName' | 'sln' | 'unknown');
             SlnUnusableReason ($null | 'unsaved' | 'sln-unreadable' | 'sln-mismatch' |
-                'anchor-mismatch'; the same on every item);
+                'saved-unknown' | 'anchor-mismatch'; the same on every item);
             Contexts = @(@{ ProjectName; ConfigurationName; PlatformName;
                 ShouldBuild ($true / $false, or $null when it was not read as a bool) });
             ContextsRead ($false: SolutionContexts could not be read, Contexts is then empty);
@@ -78,12 +79,16 @@
     $anchor = $null
     if (@($items | Where-Object { [string]::IsNullOrWhiteSpace([string]$_.PlatformName) }).Count -gt 0) {
         $anchor = Invoke-TcComRetry -MaxRetries 2 -OperationName 'Solution (FullName / Saved / ActiveConfig)' -ScriptBlock {
-            $sol = $script:TcDte.Solution
-            $fullName = $null; $saved = $null; $activeConfig = $null; $activeCom = $null
-            try { $fullName = [string]$sol.FullName } catch { }
-            try { $v = $sol.Saved; if ($null -ne $v) { $saved = [bool]$v } } catch { }
-            try { $activeConfig = [string]$sol.Properties.Item('ActiveConfig').Value } catch { }
-            try { $activeCom = $sol.SolutionBuild.ActiveConfiguration } catch { }
+            # Read-TcComValue: a busy IDE is retried; $null = no value
+            $sol = Read-TcComValue -Object $script:TcDte -Name 'Solution'
+            $fullName = [string](Read-TcComValue -Object $sol -Name 'FullName')
+            $saved = Read-TcComValue -Object $sol -Name 'Saved'
+            if ($null -ne $saved) { $saved = [bool]$saved }
+            $activeConfig = $null
+            $props = Read-TcComValue -Object $sol -Name 'Properties'
+            try { if ($null -ne $props) { $activeConfig = [string](Read-TcComValue -Object $props.Item('ActiveConfig') -Name 'Value') } }
+            catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw } }
+            $activeCom = Read-TcComValue -Object (Read-TcComValue -Object $sol -Name 'SolutionBuild') -Name 'ActiveConfiguration'
             [PSCustomObject]@{ FullName = $fullName; Saved = $saved; ActiveConfig = $activeConfig; ActiveCom = $activeCom }
         }
         $slnRows = Get-TcSlnConfigurationPlatforms -Path $anchor.FullName
@@ -103,6 +108,8 @@
     # Unsaved solution: the .sln on disk may not be what the IDE has loaded. Named first: it is
     # also the likely cause of a row count / name difference.
     if ($null -ne $anchor -and $anchor.Saved -eq $false) { $slnUsable = $false; $slnReason = 'unsaved' }
+    # Saved without a value: it may be unsaved, so the .sln is not trusted either.
+    elseif ($null -ne $anchor -and $null -eq $anchor.Saved -and $slnUsable) { $slnUsable = $false; $slnReason = 'saved-unknown' }
     # Anchor: the .sln row at the index of the active configuration must equal ActiveConfig
     # ('<Config>|<SolutionPlatform>', correct on both hosts). The active COM item is found by
     # object identity, else by Name + its contexts (several identical items: the ActiveConfig

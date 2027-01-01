@@ -46,7 +46,7 @@ function Get-TcPlcObjectKind {
         [int]$ItemType = -1
     )
 
-    $ideErrorPattern = 'IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT'
+    $ideErrorPattern = 'IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT|CALL_DEADLINE_EXCEEDED'
     $typeName = $null
     $language = $null
     if ($null -ne $Item) {

@@ -262,6 +262,7 @@ $script:TcErrorHints['NOT_CONNECTED_IDE'] = '先 Connect-TcIde(要開特定 solu
 $script:TcErrorHints['NC_TASK_NOT_FOUND'] = '專案沒有 NC task(或 -Task 不是 NC task):先 Add-TcNcTask -DryRun $false 建一個，再重跑;data.ncTasks 列出現有的 task'
 $script:TcErrorHints['NC_TASK_AMBIGUOUS'] = '有多個 NC task:用 data.ncTasks 其中一個當 -Task 重跑'
 $script:TcErrorHints['NC_TASK_ALREADY_EXISTS'] = '一個 TINC 只能有一個 NC task(實測 0x98510002):直接用 data.existingTasks 的 task,例如 Add-TcNcAxis -Name <axis> -Task <data.existingTasks[0]>'
+$script:TcErrorHints['CREATED_NOT_READABLE'] = '物件已經建立、沒有刪除，只是讀回時 IDE 沒給值(data.unreadable),不代表建錯:不要直接重跑(會變成重複建立)。先用 Get-TcTreeItem 讀 data 裡的路徑,ItemType / subType 正確就可以繼續;確定不要才用 Remove-TcTreeItem 刪掉(先問使用者)'
 $script:TcErrorHints['NC_TASK_VERIFY_FAILED'] = '建立後讀回不到 task 或它的 Axes 節點:看 data.rolledBack;false 時用 Remove-TcTreeItem -Path <data.taskPath> -ConfirmName <名稱> -DryRun $false 刪掉，再用 Get-TcTreeItem -Path TINC 確認後重跑'
 $script:TcErrorHints['NC_AXIS_ALREADY_EXISTS'] = '同名的軸已經存在(XAE 不擋同名，模組擋):換一個 -Name 重跑 Add-TcNcAxis,或直接用現有的軸(Set-TcNcAxisParameter -Axis <名稱>)'
 $script:TcErrorHints['NC_AXIS_NOT_FOUND'] = '找不到這支軸:用 data.ncAxes 裡的名稱或完整 tree path(TINC^<task>^Axes^<axis>)當 -Axis 重跑'
