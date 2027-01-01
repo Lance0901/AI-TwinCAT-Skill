@@ -120,9 +120,21 @@ function Set-PrjMethods($n) {
             $null = Add-MockNode $path $type
             foreach ($m in $o.Members) { $null = Add-MockNode "$path^$m" $memberType }
         }
+        if ($null -ne $global:T.AfterImport) { & $global:T.AfterImport }
     }
 }
+function global:Test-MockBusy([string]$Key) {
+    if ($global:T.Busy[$Key] -isnot [int] -or $global:T.Busy[$Key] -le 0) { return $false }
+    $global:T.Busy[$Key]--; $global:T.BusyHits++
+    $true
+}
+# replaces a property of a mock node by one that answers $null while it is busy / blank
+function global:Set-MockBusyProperty([string]$Path, [string]$Member, $Value, $Busy) {
+    $global:T.Busy["$Path|$Member"] = $Busy
+    $global:T.Nodes[$Path] | Add-Member -Force ScriptProperty $Member ([scriptblock]::Create("`$k = '$Path|$Member'; if (`$global:T.Busy[`$k] -eq 'blank' -or (Test-MockBusy `$k)) { `$null } else { $Value }"))
+}
 function Reset-Mock {
+    $global:T.Busy = @{}; $global:T.BusyHits = 0; $global:T.AfterImport = $null
     Remove-Item -LiteralPath (Join-Path $Root '.tcauto-backup') -Recurse -Force -ErrorAction SilentlyContinue
     Get-ChildItem -LiteralPath $Out -File -ErrorAction SilentlyContinue | Remove-Item -Force
     $global:T.Nodes = @{}
@@ -166,7 +178,16 @@ $global:T.Sm = $sm
     function script:Get-TcSysManager { [CmdletBinding()] param([switch]$Refresh) , $global:T.Sm }
     function script:Find-TcIdeModalDialog { [CmdletBinding()] param([int]$ProcessId = 0, [int]$TimeoutSec = 5, [int]$PrepareTimeoutSec = 0) $global:T.Dialog }
     function script:Get-TcPlcProjectList { [CmdletBinding()] param($SysManager) @([PSCustomObject]@{ name = 'plc'; nodePath = 'TIPC^plc'; projectPath = 'TIPC^plc^plc Project'; adsPort = 851 }) }
+    $script:UtRealResolve = ${function:Resolve-TcPlcProjectPath}
     function script:Resolve-TcPlcProjectPath { [CmdletBinding()] param($SysManager, [switch]$RequireSingle) 'TIPC^plc^plc Project' }
+    # A busy IDE (measured 2027-01-01): the getter is rejected with RPC_E_CALL_REJECTED; InvokeMember throws it, $node.Name gives $null.
+    # $global:T.Busy: '<path>|<member>' -> number of reads that are rejected ('blank': $null without an error, every time)
+    function script:Get-TcComMember {
+        param($Object, [string]$Name, [object[]]$Arguments, [switch]$Method)
+        if ((Test-MockBusy "$($Object.PathName)|$Name")) { throw [System.Runtime.InteropServices.COMException]::new('Call was rejected by callee. (Exception from HRESULT: 0x80010001 (RPC_E_CALL_REJECTED))', [int]0x80010001) }
+        , ($Object.$Name)
+    }
+    $script:TcComRetryDelayMs = 1
     # Save-TcPlcProject without DTE: records what the .plcproj readback must contain
     function script:Save-TcPlcProject {
         [CmdletBinding()] param([string]$PlcName, [string[]]$ExpectFile = @(), [string[]]$ExpectLibrary = @(), [int]$TimeoutSec = 60)
@@ -450,6 +471,27 @@ try {
     $global:T.FileObjects = @(@{ Name = 'FB_New'; Kind = 'POU'; Members = @() })
     $r = Import-TcPlcOpen -FilePath $newOnly -DryRun $false
     Check 'Import live None: success, FB_New added, option 0 passed' ($r.success -and $global:T.ImportCalls[0] -eq '0||True' -and $global:T.Nodes.ContainsKey("$P^POUs^FB_New") -and (Get-CodeChanged) -match '\[None\]') (J $r.data)
+    # a busy IDE rejects a getter (RPC_E_CALL_REJECTED) during the walks: an existing FB came back with the name '' and was
+    # expected as '.TcPOU' in the .plcproj (PROJECT_SAVE_FAILED although everything was saved)
+    Reset-Mock; Reset-BuildRequired; $global:T.AfterImport = { Set-MockBusyProperty "$global:P^POUs^FB_A" 'Name' "'FB_A'" 1 }
+    $r = Import-TcPlcOpen -FilePath $newOnly -DryRun $false
+    Check 'Import live, Name of an existing FB rejected once in the readback -> walk repeated, only FB_New added and expected' ($r.success -and $global:T.BusyHits -eq 1 -and (@($r.data.added | ForEach-Object { $_.name }) -join ',') -eq 'FB_New' -and (@($r.data.expectedProjectFiles) -join ',') -eq 'POUs\FB_New.TcPOU' -and $global:T.Saves[0] -eq 'plc|POUs\FB_New.TcPOU') (J @($r.error, $r.data.added, $r.data.expectedProjectFiles))
+    foreach ($b in @(@{ Path = "$P^POUs"; Member = 'ChildCount'; Value = '$this.Kids.Count' }, @{ Path = "$P^POUs^FB_A"; Member = 'ItemType'; Value = '604' }, @{ Path = "$P^POUs"; Member = 'Name'; Value = "'POUs'" })) {
+        Reset-Mock; Set-MockBusyProperty $b.Path $b.Member $b.Value 1
+        $ix = & $mod { param($s, $pp) Get-TcPlcProjectObjectIndex -SysManager $s -ProjectPath $pp } $sm $P
+        Check "Object index, $($b.Member) of $($b.Path) rejected once -> complete, nothing lost" ($ix.Complete -and $global:T.BusyHits -eq 1 -and (@($ix.Objects | ForEach-Object { $_.path }) -join ',') -eq "$P^POUs^MAIN,$P^POUs^FB_A,$P^POUs^ITF_A") (J $ix)
+        Reset-Mock; Set-MockBusyProperty $b.Path $b.Member $b.Value 'blank'
+        $ix = & $mod { param($s, $pp) Get-TcPlcProjectObjectIndex -SysManager $s -ProjectPath $pp } $sm $P
+        Check "Object index, $($b.Member) of $($b.Path) without a value -> not complete, no object without a name" (-not $ix.Complete -and $ix.Note -match '^1 node' -and @($ix.Objects | Where-Object { [string]::IsNullOrEmpty($_.name) -or $_.path -match '\^(\^|$)' }).Count -eq 0) (J $ix)
+    }
+    Reset-Mock; $global:T.AfterImport = { Set-MockBusyProperty "$global:P^POUs^FB_A" 'Name' "'FB_A'" 'blank' }
+    $r = Import-TcPlcOpen -FilePath $newOnly -DryRun $false
+    Check 'Import live, Name of an existing FB without a value -> success with the readback warning, not in added' ($r.success -and (@($r.data.added | ForEach-Object { $_.name }) -join ',') -eq 'FB_New' -and @($r.data.warnings | Where-Object { $_ -match 'readback is incomplete: 1 node' }).Count -eq 1) (J $r)
+    # same cause right after Connect-TcIde: PLC_PROJECT_NOT_FOUND "Tried: 'TIPC^^ Project'"
+    Reset-Mock; Set-MockBusyProperty 'TIPC^plc' 'Name' "'plc'" 1; $global:T.Nodes['TIPC^plc'].Kids.Clear()   # 4026 lists only '<Plc> Instance' as a child
+    $rp = try { & $mod { param($s) & $script:UtRealResolve -SysManager $s } $sm } catch { $_.Exception.Message }
+    Check 'Resolve-TcPlcProjectPath, Name of the PLC node rejected once -> read again' ($rp -eq $P -and $global:T.BusyHits -eq 1) "$rp"
+
     Reset-Mock; Reset-BuildRequired; $global:T.ImportMode = 'throw-conflict'
     $r = Import-TcPlcOpen -FilePath $newOnly -DryRun $false
     Check 'Import live: XAE "Import conflict!" -> PLCOPEN_CONFLICT with xaeConflicts, BUILD_REQUIRED recorded (API called)' ($r.error.code -eq 'PLCOPEN_CONFLICT' -and (@($r.data.xaeConflicts) -join ',') -eq 'FB_A,ITF_A' -and (Get-CodeChanged) -match 'Import-TcPlcOpen new-only\.xml \[None\] \[failed\]') "$(J $r.data) | $(Get-CodeChanged)"

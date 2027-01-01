@@ -41,7 +41,9 @@ function Resolve-TcPlcProjectPath {
         $tipc = $sm.LookupTreeItem('TIPC')
         Write-Output -NoEnumerate $tipc.Child(1)
     }
-    $plcName = Invoke-TcComRetry -OperationName 'PLC node name' -ScriptBlock { $plcNode.Name }
+    # Read-TcComValue, not $plcNode.Name: a busy IDE rejects the getter and the PowerShell COM adapter answers $null
+    # without an error, which gave "Tried: 'TIPC^^ Project'" (see Get-TcPlcProjectObjectIndex); now it is retried
+    $plcName = Invoke-TcComRetry -OperationName 'PLC node name' -ScriptBlock { Read-TcComValue -Object $plcNode -Name 'Name' }
 
     # Strategy 1: direct LookupTreeItem with constructed path
     $candidatePath = "TIPC^${plcName}^${plcName} Project"
@@ -60,10 +62,11 @@ function Resolve-TcPlcProjectPath {
     # Strategy 2: enumerate children for "Project"
     $found = Invoke-TcComRetry -OperationName 'Enumerate PLC children' -ScriptBlock {
         $hit = $null
-        for ($i = 1; $i -le $plcNode.ChildCount; $i++) {
+        $n = [int](Read-TcComValue -Object $plcNode -Name 'ChildCount')
+        for ($i = 1; $i -le $n; $i++) {
             $child = $plcNode.Child($i)
-            if ($child.Name -match 'Project') {
-                $hit = $child.PathName
+            if ((Read-TcComValue -Object $child -Name 'Name') -match 'Project') {
+                $hit = Read-TcComValue -Object $child -Name 'PathName'
                 break
             }
         }

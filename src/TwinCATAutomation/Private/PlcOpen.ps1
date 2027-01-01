@@ -226,6 +226,13 @@ function Get-TcPlcProjectObjectIndex {
         Children of POUs (methods, actions ...) are not visited. Stops after -MaxNodes nodes
         (Complete = $false, Note says so). A node that cannot be read is skipped (counted in the Note).
         IDE_* errors are rethrown.
+        ChildCount / ItemType / Name are read with Read-TcComValue, never as $node.Name: a busy IDE
+        rejects the getter with RPC_E_CALL_REJECTED and the PowerShell COM adapter turns that into
+        $null without an error (measured 2027-01-01, VS2022 + TwinCAT 3.1.4026.22). An existing FB then
+        got the name '' and counted as added by the import (PROJECT_SAVE_FAILED 'no <Compile Include>
+        for .TcPOU'); a $null ChildCount read as 0 made an empty index look complete. Now the busy error
+        reaches Invoke-TcComRetry, which repeats the walk; a value that is missing without a busy
+        error makes the node unreadable (Complete = $false), never an object without a name.
     .PARAMETER SysManager
         ITcSysManager.
     .PARAMETER ProjectPath
@@ -237,9 +244,8 @@ function Get-TcPlcProjectObjectIndex {
     param([Parameter(Mandatory)]$SysManager, [Parameter(Mandatory)][string]$ProjectPath, [Parameter()][int]$MaxNodes = 3000)
     $sm = $SysManager
     $topLevel = $script:TcPlcTopLevelItemTypes
-    # RPC busy / IDE_* inside the walk: rethrown so Invoke-TcComRetry retries (or reports) the walk,
-    # as in Find-TcPlcNameConflict
-    $retryPattern = '0x80010001|0x8001010A|RPC_E_CALL_REJECTED|RPC_E_SERVERCALL_RETRYLATER|IDE_BUSY|IDE_CRASHED|IDE_MODAL_DIALOG|IDE_TIMEOUT'
+    # RPC busy / dead RPC / IDE_* inside the walk: rethrown (Test-TcComMustRethrow, also by Read-TcComValue)
+    # so Invoke-TcComRetry retries (or reports) the walk
     $walk = Invoke-TcComRetry -OperationName "Object index of $ProjectPath" -ScriptBlock {
         $__list = [System.Collections.Generic.List[object]]::new()
         $__visited = 0; $__skipped = 0; $__over = $false
@@ -247,20 +253,24 @@ function Get-TcPlcProjectObjectIndex {
         $__queue.Enqueue([PSCustomObject]@{ Item = $sm.LookupTreeItem($ProjectPath); Path = $ProjectPath })
         while ($__queue.Count -gt 0 -and -not $__over) {
             $__e = $__queue.Dequeue()
-            $__cnt = 0
-            try { $__cnt = [int]$__e.Item.ChildCount } catch { if ($_.Exception.ToString() -match $retryPattern) { throw }; $__skipped++; continue }
-            for ($__j = 1; $__j -le $__cnt; $__j++) {
+            $__cnt = Read-TcComValue -Object $__e.Item -Name 'ChildCount'
+            if ($null -eq $__cnt) { $__skipped++; continue }
+            for ($__j = 1; $__j -le [int]$__cnt; $__j++) {
                 $__visited++
                 if ($__visited -gt $MaxNodes) { $__over = $true; break }
                 try {
                     $__c = $__e.Item.Child($__j)
-                    $__t = [int]$__c.ItemType
-                    $__n = [string]$__c.Name
+                    $__t = Read-TcComValue -Object $__c -Name 'ItemType'
+                    if ($null -eq $__t) { $__skipped++; continue }
+                    $__t = [int]$__t
+                    if ($__t -ne 601 -and $topLevel -notcontains $__t) { continue }
+                    $__n = [string](Read-TcComValue -Object $__c -Name 'Name')
+                    if ([string]::IsNullOrWhiteSpace($__n)) { $__skipped++; continue }
                     $__p = "$($__e.Path)^$__n"
                     if ($__t -eq 601) { $__queue.Enqueue([PSCustomObject]@{ Item = $__c; Path = $__p }); continue }
-                    if ($topLevel -contains $__t) { $__list.Add([PSCustomObject]@{ name = $__n; path = $__p; itemType = $__t }) }
+                    $__list.Add([PSCustomObject]@{ name = $__n; path = $__p; itemType = $__t })
                 }
-                catch { if ($_.Exception.ToString() -match $retryPattern) { throw }; $__skipped++ }
+                catch { if (Test-TcComMustRethrow -ErrorRecord $_) { throw }; $__skipped++ }
             }
         }
         @{ Objects = $__list.ToArray(); Visited = $__visited; Skipped = $__skipped; Over = $__over }

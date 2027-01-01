@@ -977,6 +977,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **現象**:`Enter-TcPlcOnline` / `Exit-TcPlcOnline` / `Get-TcPouCode` / `Write-TcPouCode` / `Enable-TcConfig` 回 `PLC_PROJECT_NOT_FOUND`。
 - **為什麼**:`TIPC` 下找不到 `<Plc> Project` 節點(solution 沒有 PLC 專案、`-PlcProjectPath` 名稱打錯,或剛 Activate / 重啟後樹還沒就緒)。
 - **下一步**:`Get-TcProjectTree -PlcOnly` 確認 PLC 名稱(`data.plcProjects` 列出候選),`-PlcProjectPath` 給 PLC 名稱(`FrameworkUnitTest`)或樹路徑(`TIPC^FrameworkUnitTest^FrameworkUnitTest Project`);剛重啟可重試一次。
+- **訊息是 `Tried: 'TIPC^^ Project'`**:PLC 節點的名稱讀成空的,原因和 `PROJECT_SAVE_FAILED` 的 `.TcPOU` 誤報相同(IDE 忙碌時拒絕讀屬性);現在會重試。
 
 ### PLC_PROJECT_AMBIGUOUS
 
@@ -1638,6 +1639,7 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 - **現象**:`Add-TcPou` / `Add-TcDut` / `Add-TcGvl` / `Add-TcLibrary` 建好物件後存專案檔失敗,或存完從磁碟讀回的 .plcproj 沒有新的 `<Compile Include>`(含相對路徑,如 `POUs\FB_X.TcPOU`)/ library reference;`data.objectPath`、`createdInMemory = true`、`savedToDisk = false`。找不到該 PLC 的 .plcproj(例如獨立專案檔 .xti,未驗證)時也回此碼,hint 改成請使用者手動存檔。`Reset-TcSolution -SaveProjectChanges` 步驟 (1b) 比對或存檔失敗時也回此碼,solution 沒有關。
 - **為什麼(#76)**:`CreateChild` 只改 XAE 記憶體裡的 .plcproj,不存就關 solution(`Reset-TcSolution -DiscardProjectChanges`、`Disconnect-TcIde -Quit`)物件會消失,所以讀回不到不能回 success。存檔用 DTE `Project.Save()`(見「磁碟改檔的正確做法」的比較表)。
 - **下一步**:不要 `-DiscardProjectChanges`。(1) `Get-TcIdeModalDialog` 看有沒有 dialog,確認 .plcproj / .tsproj 不是唯讀 / 被鎖,再 `Reset-TcSolution -SaveProjectChanges`(只存專案檔並讀回;磁碟也被改過時會拒絕)。(2) 仍失敗:請使用者在 XAE 手動存該 PLC 專案;或 `Build-TcProject`,但它會一併存 editor buffer(可能蓋掉磁碟上的 .TcPOU 改動)。Build 會存 .plcproj 是實測 2026-10-28 的觀察(4026 VisualStudio.DTE.17.0:該副本 .plcproj 的最後寫入時間 = 第一次 Build,見 [#76](https://github.com/Lance0901/AI-TwinCAT-Skill/issues/76)),不是官方說明。最後 `Get-TcProjectTree -PlcOnly` 確認物件還在。
+- **訊息是 `no <Compile Include> for .TcPOU`(只有副檔名、沒有名稱)**:舊版 `Import-TcPlcOpen` 的誤報,專案其實存好了。IDE 忙碌時會用 `RPC_E_CALL_REJECTED`(0x80010001)拒絕讀屬性,PowerShell COM adapter 把它變成 `$null`、不丟例外(實測 2027-01-01,VS2022 + TwinCAT 3.1.4026.22),原本就在的 FB 因此讀成空名稱,被當成這次新增的物件。現在屬性改用 `Read-TcComValue` 讀,忙碌會重試;讀不到值的節點算進 `indexComplete = false` / `data.warnings`,不會變成沒有名稱的物件。舊版遇到時:不要重匯,`Get-TcProjectTree -PlcOnly` 和磁碟上的 .plcproj 對一次即可。
 
 ### PROJECT_SAVE_TIMEOUT
 
