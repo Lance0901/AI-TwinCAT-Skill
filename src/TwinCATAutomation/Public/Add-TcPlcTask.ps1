@@ -299,8 +299,16 @@ function Add-TcPlcTask {
                 $old = if ($null -ne $data.PSObject.Properties['warnings']) { @($data.warnings) } else { @() }
                 $data | Add-Member -NotePropertyName warnings -NotePropertyValue @($old + @("the .tsproj stores task '$Name' in its own file '$($ts.File)' (<Task File=...>, not measured); read back from there")) -Force
             }
+            elseif ($ts.Unreadable) {
+                # saved, but the file cannot be read back (locked, no valid XML): not "the task is missing", so nothing is deleted
+                & $record 'save-verify' ([PSCustomObject]@{ success = $false; error = [PSCustomObject]@{ code = 'TASK_VERIFY_FAILED' } })
+                $data | Add-Member -NotePropertyName steps -NotePropertyValue $steps.ToArray()
+                $data | Add-Member -NotePropertyName step -NotePropertyValue 'save-verify'
+                $res = New-TcCreatedUnreadableResult -Code 'TASK_VERIFY_FAILED' -Data $data -Fields @('.tsproj TIRT task') -What "'$tirtPath' and '$plcPath' (project saved; reading '$($save.Saved.tsproj)' back failed: $($ts.Error))"
+                return Register-TcCodeChange -Result $res -Change "$change [not verified]"
+            }
             elseif (-not $ts.Found) {
-                $why = if ($ts.Error) { "could not be read ($($ts.Error))" } else { 'has no <Task><Name>' + $Name + '</Name>' }
+                $why = if ($ts.Error) { "does not confirm it ($($ts.Error))" } else { 'has no <Task><Name>' + $Name + '</Name>' }
                 $data | Add-Member -NotePropertyName mismatches -NotePropertyValue @([PSCustomObject]@{ field = '.tsproj TIRT task'; expected = $Name; actual = "'$($save.Saved.tsproj)' $why" }) -Force
                 $failure = @{ Step = 'save-verify'; Code = 'TASK_VERIFY_FAILED'; Inner = $null
                     Message = "the project was saved, but '$($save.Saved.tsproj)' read back from disk $why" }

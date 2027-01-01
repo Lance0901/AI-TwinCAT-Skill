@@ -1320,12 +1320,8 @@ function Connect-TcIde {
         # (the same for a FullName without a value: with no solution open it is '', never $null, measured 2027-01-01 on VS2022)
         $currentSln = $null
         try {
-            for ($slnTry = 1; $slnTry -le 3; $slnTry++) {
-                $currentSln = Read-TcComValueRetry -Object (Read-TcComValueRetry -Object $dte -Name 'Solution') -Name 'FullName'
-                if ($null -ne $currentSln) { break }
-                if ($slnTry -lt 3) { Start-Sleep -Milliseconds ([int][math]::Max(1, 300 * (Get-TcTimeScale -Value $script:TcContextRereadTimeScale))) }
-            }
-            if ($null -eq $currentSln) { throw 'Solution.FullName could not be read (no value in 3 reads): whether a solution is open, perhaps with unsaved changes, is unknown' }
+            $currentSln = Read-TcComValueRetry -Object (Read-TcComValueRetry -Object $dte -Name 'Solution') -Name 'FullName'
+            if ($null -eq $currentSln) { throw 'Solution.FullName could not be read (no value): whether a solution is open, perhaps with unsaved changes, is unknown' }
         }
         catch {
             if ($null -ne $orphan) { Reset-TcOrphanTakeoverAttach }   # #196 review: nothing stays attached

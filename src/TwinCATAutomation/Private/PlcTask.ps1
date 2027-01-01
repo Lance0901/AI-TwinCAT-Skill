@@ -309,7 +309,7 @@ function Format-TcPlcTaskRollback {
 function Test-TcTsProjHasTask {
     <#
     .SYNOPSIS
-        Does the .tsproj on disk list the real-time task -Name? @{ Found; Separate; File; Error }.
+        Does the .tsproj on disk list the real-time task -Name? @{ Found; Separate; File; Error; Unreadable }.
     .DESCRIPTION
         Add-TcPlcTask readback after the project save (phase2-3.8.md P4): the TIRT task lives in the project file
         (.tsproj) as <Task ...><Name>..</Name></Task> (measured 2026-10-31 4026 VS2022, registered
@@ -319,6 +319,9 @@ function Test-TcTsProjHasTask {
         the .tsproj, then by its file name below <tsproj folder>\_Config, read with Read-TcXmlFile and
         must contain a <Name> of -Name (Separate = $true, File = the file read). Not found / not
         readable -> Found = $false with Error.
+        Unreadable = $true: whether the task is there is unknown (a file is locked or no valid XML, or the .tsproj
+        names a file for the task that is not at the places looked at). Found = $false with Unreadable = $false:
+        everything was read and the task is not there.
         Read with Read-TcXmlFile (no DTD). Name comparison is case-sensitive (XAE keeps the name as given).
     .PARAMETER Path
         Path of the .tsproj.
@@ -335,16 +338,16 @@ function Test-TcTsProjHasTask {
         $false
     }
     try { $xml = Read-TcXmlFile -Path $Path }
-    catch { return @{ Found = $false; Separate = $false; File = $null; Error = $_.Exception.Message } }
+    catch { return @{ Found = $false; Separate = $false; File = $null; Error = $_.Exception.Message; Unreadable = $true } }
     $sepFile = $null
     foreach ($t in @($xml.SelectNodes("//*[local-name()='Task']"))) {
         foreach ($c in @($t.ChildNodes)) {
-            if ($c.get_LocalName() -eq 'Name' -and ([string]$c.get_InnerText()).Trim() -ceq $Name) { return @{ Found = $true; Separate = $false; File = $Path; Error = $null } }
+            if ($c.get_LocalName() -eq 'Name' -and ([string]$c.get_InnerText()).Trim() -ceq $Name) { return @{ Found = $true; Separate = $false; File = $Path; Error = $null; Unreadable = $false } }
         }
         $f = [string]$t.GetAttribute('File')
         if (-not [string]::IsNullOrWhiteSpace($f) -and [System.IO.Path]::GetFileNameWithoutExtension($f) -ceq $Name) { $sepFile = $f }
     }
-    if ($null -eq $sepFile) { return @{ Found = $false; Separate = $false; File = $null; Error = $null } }
+    if ($null -eq $sepFile) { return @{ Found = $false; Separate = $false; File = $null; Error = $null; Unreadable = $false } }
     # <Task File=...>: read that file (location rule not measured)
     $dir = Split-Path -Parent $Path
     $candidates = [System.Collections.Generic.List[string]]::new()
@@ -356,9 +359,9 @@ function Test-TcTsProjHasTask {
     foreach ($cand in $candidates) {
         if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { continue }
         try { $doc = Read-TcXmlFile -Path $cand }
-        catch { return @{ Found = $false; Separate = $true; File = $cand; Error = $_.Exception.Message } }
-        if (& $hasName $doc) { return @{ Found = $true; Separate = $true; File = $cand; Error = $null } }
-        return @{ Found = $false; Separate = $true; File = $cand; Error = "'$cand' has no <Name>$Name</Name>" }
+        catch { return @{ Found = $false; Separate = $true; File = $cand; Error = $_.Exception.Message; Unreadable = $true } }
+        if (& $hasName $doc) { return @{ Found = $true; Separate = $true; File = $cand; Error = $null; Unreadable = $false } }
+        return @{ Found = $false; Separate = $true; File = $cand; Error = "'$cand' has no <Name>$Name</Name>"; Unreadable = $false }
     }
-    @{ Found = $false; Separate = $true; File = $null; Error = "the .tsproj names '$sepFile' for task '$Name', but no such file was found (tried $($candidates -join ', '))" }
+    @{ Found = $false; Separate = $true; File = $null; Error = "the .tsproj names '$sepFile' for task '$Name', but no such file was found (tried $($candidates -join ', '))"; Unreadable = $true }
 }

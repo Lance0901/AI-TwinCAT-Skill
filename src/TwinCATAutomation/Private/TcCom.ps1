@@ -186,7 +186,7 @@ function Get-TcComModuleManagerList {
     .DESCRIPTION
         Modules.Item(i) with i from 0 (foreach enumerates nothing, LookupModule v2 is not callable
         through late binding; phase3-probe.md question 11). oid / typeName without a value are $null / ''. IDE_* errors
-        are thrown, and 'could not be read' when Count, an item, its name or path has no value (a short list hides a namesake); a missing GetModuleManager gives an empty list.
+        are thrown, and 'could not be read' when the manager, Count, an item, its name or path has no value (a short list hides a namesake).
     .PARAMETER SysManager
         ITcSysManager.
     #>
@@ -194,7 +194,7 @@ function Get-TcComModuleManagerList {
     param([Parameter(Mandatory)][object]$SysManager)
     $out = [System.Collections.Generic.List[object]]::new()
     $mm = Invoke-TcComRetry -OperationName 'GetModuleManager' -ScriptBlock { Write-Output -NoEnumerate $SysManager.GetModuleManager() }
-    if ($null -eq $mm) { return $out.ToArray() }
+    if ($null -eq $mm) { throw 'ITcModuleManager could not be read (GetModuleManager gave no value); the TcCOM instances are unknown' }
     # Read-TcComValueRetry keeps the collection whole: unrolled, a project with one instance gave that instance (no Count) and the list
     # was empty (measured 2027-01-01, VS2022)
     $mods = Read-TcComValueRetry -Object $mm -Name 'Modules'
@@ -225,7 +225,9 @@ function Resolve-TcComModule {
         (ModuleInstanceName, case-insensitive) and the children of 'TIRC^TcCOM Objects' (the full
         child name, or '<name> (<type>)', because XAE renames every instance that way; question 9).
         The item must carry a TcModuleInstance in its ProduceXml, else TCCOM_MODULE_NOT_FOUND
-        (data.modules lists the instances).
+        (data.modules lists the instances). When the ModuleManager list cannot be read, whatever the error, it throws: a
+        namesake that only the manager lists (PR #366 review) would be missed and the caller would write to the wrong module.
+        A tree path does not need that list.
     .PARAMETER SysManager
         ITcSysManager.
     .PARAMETER Module
@@ -251,7 +253,10 @@ function Resolve-TcComModule {
         $cands = [System.Collections.Generic.List[string]]::new()
         $mmList = @()
         try { $mmList = @(Get-TcComModuleManagerList -SysManager $SysManager) }
-        catch { if ($null -ne (Get-TcTreeItemPassThroughError -ErrorRecord $_) -or $_.Exception.Message -match 'could not be read') { throw }; $mmList = @() }
+        catch {
+            if ($null -ne (Get-TcTreeItemPassThroughError -ErrorRecord $_) -or $_.Exception.Message -match 'CALL_DEADLINE_EXCEEDED') { throw }
+            throw "The list of TcCOM instances could not be read, so it is unknown whether '$Module' is the only instance of that name; nothing was changed. Give the tree path as -Module instead. Error: $($_.Exception.Message)"
+        }
         $Data | Add-Member -NotePropertyName modules -NotePropertyValue @($mmList | ForEach-Object { $_.instanceName }) -Force
         foreach ($m in @($mmList | Where-Object { $_.instanceName -ieq $Module })) {
             if (-not [string]::IsNullOrWhiteSpace($m.pathName)) { $cands.Add($m.pathName) }

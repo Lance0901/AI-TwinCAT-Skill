@@ -127,10 +127,13 @@ function Reset-Mock {
 }
 $sm = New-MockSysManager
 $sm | Add-Member ScriptMethod GetModuleManager {
+    if ($global:T.Mode -eq 'mm-null') { return $null }
+    if ($global:T.Mode -eq 'mm-throw') { throw (New-ComError 'Unspecified error' ([int]0x80004005)) }
     $mods = [PSCustomObject]@{}
     $mods | Add-Member ScriptProperty Count { if ($global:T.Mode -eq 'mm-count') { return $null }; @($global:T.Nodes.Values | Where-Object { $_.ItemType -eq 48 }).Count }
     $mods | Add-Member ScriptMethod Item {
         param($i)
+        if ($global:T.Mode -eq 'mm-item' -and $i -eq 0) { throw (New-ComError 'Unspecified error' ([int]0x80004005)) }
         $n = @($global:T.Nodes.Values | Where-Object { $_.ItemType -eq 48 } | Sort-Object PathName)[$i]
         [PSCustomObject]@{ ModuleInstanceName = $(if ($global:T.Mode -ne 'mm-name') { $n.Name -replace ' \(.*\)$', '' }); ModuleTypeName = 'TcNtpExternalTimeProvider'; oid = $n.Props.Oid; ParentOID = 0; ClassID = ''; PathName = $(if ($global:T.Mode -ne 'mm-path') { $n.PathName }) }
     }
@@ -219,6 +222,19 @@ try {
         Reset-Mock; $global:T.Mode = $m
         $r = Get-TcComModuleParameter -Module NtpProbe
         Check "module manager $m without a value -> error, the instance found elsewhere is not taken" ((-not $r.success) -and $r.error.message -match 'could not be read') (J $r)
+    }
+    # PR #366 review 2: a namesake only the manager lists (index 0). Whatever error hides it, the one in the folder is not written to
+    foreach ($m in 'ok', 'mm-item', 'mm-throw', 'mm-null') {
+        Reset-Mock; Reset-BuildRequired
+        $null = Add-MockNode 'TIPC' 0; $null = Add-MockNode 'TIPC^plc' 56
+        $null = Add-MockModule 'TIPC^plc^NtpProbe' '#x01010040' @(1)
+        $global:T.Mode = $m
+        $want = if ($m -eq 'ok') { 'matches several instances' } else { 'could not be read.*nothing was changed.*tree path' }
+        $r = Set-TcComModuleParameter -Module NtpProbe -Name PollInterval -Value 5000 -DryRun $false
+        $r2 = Set-TcComModuleContext -Module NtpProbe -ContextId 1 -Task 'TIRT^PlcTask' -DryRun $false
+        Check "namesake only in the module manager, $m -> parameter and context not written" ((-not $r.success) -and (-not $r2.success) -and $r.error.message -match $want -and $r2.error.message -match $want -and (Get-Sets).Count -eq 0) "$(J $r.error) $(J $r2.error) $((Get-Sets) -join ';')"
+        $r = Set-TcComModuleParameter -Module $Ntp -Name PollInterval -Value 5000 -DryRun $false
+        Check "namesake, $m -> the tree path still works" ($r.success -and (Get-Sets).Count -eq 1) (J $r)
     }
     Reset-Mock; Reset-BuildRequired; $global:T.Dialog = New-MockDialog
     $r = Add-TcComModule -Name NtpD -ClassId $NtpGuid -DryRun $false
