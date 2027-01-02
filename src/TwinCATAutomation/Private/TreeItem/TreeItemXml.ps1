@@ -354,26 +354,37 @@ function Compare-TcTreeItemFragment {
     }
 }
 
-function Remove-TcXmlProjectStates {
+function Clear-TcXmlProjectStates {
     <#
     .SYNOPSIS
-        Removes the read-only 'Project States' VSProperty elements from a parsed ProduceXml (in memory only).
+        Empties the VSProperty elements that are a read-only 'Project States' property in both parsed
+        ProduceXml documents (in memory only), so a comparison of the two skips them.
     .DESCRIPTION
         The PLC project lists status there, not configuration: <VSProperty category="Project States"
         readonly="true"> MultiuserActive and CodeState (ProduceXml backup of a PLC project, XAE 4026).
         XAE itself sets CodeState from 'Code unchanged' to 'Code download necessary' when a child is
         added after a download (registered tcauto 2027-01-02, TcXaeShell 64-bit, local UmRT target, AddPlcTask). Selected by category
-        and readonly, never by value; every other VSProperty (LinkAlways, ...) stays. A VSProperties
-        element left without children is removed too, so it does not turn into a leaf.
-    .PARAMETER Document
-        The XmlDocument to change.
+        and readonly, never by value, and paired by <Name>: a property that is gone, or no longer a
+        read-only state on one side, stays as it is and is compared, like every other VSProperty
+        (LinkAlways, ...). The element itself stays (empty) in both documents, so the VSProperties
+        container and its attributes are compared as usual.
+    .PARAMETER Before
+        XmlDocument before the write; changed.
+    .PARAMETER After
+        XmlDocument after the write; changed.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][System.Xml.XmlDocument]$Document)
-    foreach ($n in @($Document.SelectNodes('/TreeItem/VSProperties/VSProperty[@category="Project States" and @readonly="true"]'))) {
-        $box = $n.get_ParentNode()
-        $null = $box.RemoveChild($n)
-        if (-not $box.get_HasChildNodes()) { $null = $box.get_ParentNode().RemoveChild($box) }
+    param([Parameter(Mandatory)][System.Xml.XmlDocument]$Before, [Parameter(Mandatory)][System.Xml.XmlDocument]$After)
+    $xpath = '/TreeItem/VSProperties/VSProperty[@category="Project States" and @readonly="true" and Name]'
+    $left = [System.Collections.Generic.List[object]]::new()
+    foreach ($n in @($After.SelectNodes($xpath))) { $left.Add($n) }
+    foreach ($b in @($Before.SelectNodes($xpath))) {
+        $name = $b.SelectSingleNode('Name').get_InnerText()
+        $a = @($left | Where-Object { $_.SelectSingleNode('Name').get_InnerText() -ceq $name } | Select-Object -First 1)
+        if ($a.Count -eq 0) { continue }
+        $null = $left.Remove($a[0])
+        $b.RemoveAll()
+        $a[0].RemoveAll()
     }
 }
 
@@ -408,7 +419,7 @@ function Compare-TcTreeItemXmlFull {
         With -AdditionsOnly: index-free key -> the exact numeric increase allowed for it, e.g.
         @{ 'TreeItem/ChildCount' = 1 } (Test-TcTreeItemParentUnchanged).
     .PARAMETER IgnoreProjectStates
-        Leave the read-only 'Project States' VSProperties out on both sides (Remove-TcXmlProjectStates).
+        Skip the VSProperties that are read-only 'Project States' on both sides (Clear-TcXmlProjectStates).
     #>
     [CmdletBinding()]
     param(
@@ -424,7 +435,7 @@ function Compare-TcTreeItemXmlFull {
     $db.LoadXml($BeforeXml)
     $da = New-Object System.Xml.XmlDocument
     $da.LoadXml($AfterXml)
-    if ($IgnoreProjectStates) { Remove-TcXmlProjectStates -Document $db; Remove-TcXmlProjectStates -Document $da }
+    if ($IgnoreProjectStates) { Clear-TcXmlProjectStates -Before $db -After $da }
     $skip = @{}
     foreach ($p in @($ExcludePaths)) { if (-not [string]::IsNullOrEmpty($p)) { $skip[$p] = $true } }
     $lb = @(Get-TcXmlLeafList -Root $db.DocumentElement -IncludeAttributes | Where-Object { -not $_.derived -and -not $_.secret -and -not $skip.ContainsKey($_.path) })
@@ -550,7 +561,7 @@ function Test-TcTreeItemParentUnchanged {
         still be there; extra values are allowed). TreeItem/ChildCount may grow by exactly 1: XAE counts
         the new child there (registered tcauto measured 2026-10-30, 4026 VS2022 XAE 3.1.4026.22, TIRT
         and TIPC parents, CreateChild and ImportChild; phase1-2.8.md issue #1). The read-only 'Project States' VSProperties (CodeState) are
-        status and not compared (Remove-TcXmlProjectStates). Sets data.parentUnchanged; on a difference
+        status and not compared (Clear-TcXmlProjectStates). Sets data.parentUnchanged; on a difference
         data.verified = false and data.unexpectedChanges. A read-back error is TREEITEM_VERIFY_FAILED too
         (codes of $script:TcTreeItemPassThroughCodes are rethrown).
     .PARAMETER Parent

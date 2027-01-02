@@ -248,6 +248,14 @@ try {
     Check 'full-compare-project-state-plus-new-property-ok' (@(& $cmp $b ($vs -f 'Project States', $ro, 'B', '<VSProperty category="Misc"><Name>N</Name><Value>1</Value></VSProperty>') $true).Count -eq 0) ''
     Check 'full-compare-project-state-editable-flagged' (@(& $cmp ($vs -f 'Project States', '', 'A', '') ($vs -f 'Project States', '', 'B', '') $true).Count -eq 1) ''
     Check 'full-compare-other-readonly-category-flagged' (@(& $cmp ($vs -f 'Misc', $ro, 'A', '') ($vs -f 'Misc', $ro, 'B', '') $true).Count -eq 1) ''
+    # only a property that is a read-only state on BOTH sides is skipped
+    $d = @(& $cmp $b ($vs -f 'Project States', ' readonly="false"', 'B', '') $true)
+    Check 'full-compare-project-state-turned-editable-flagged' (@($d | Where-Object { $_.path -like '*/VSProperty/@readonly' }).Count -eq 1 -and @($d | Where-Object { $_.path -like '*/VSProperty/Value' -and $_.before -eq 'A' -and $_.after -eq 'B' }).Count -eq 1) ($d | ConvertTo-Json -Compress)
+    $d = @(& $cmp $b '<TreeItem><ItemName>P</ItemName></TreeItem>' $true)
+    Check 'full-compare-project-state-gone-flagged' ($d.Count -ge 1) ($d | ConvertTo-Json -Compress)
+    # the container's own attributes are compared, also when it holds only state properties
+    $d = @(& $cmp $b.Replace('<VSProperties>', '<VSProperties mode="1">') $a.Replace('<VSProperties>', '<VSProperties mode="2">') $true)
+    Check 'full-compare-project-state-container-attribute-flagged' ($d.Count -eq 1 -and $d[0].path -eq 'TreeItem/VSProperties/@mode' -and $d[0].before -eq '1' -and $d[0].after -eq '2') ($d | ConvertTo-Json -Compress)
     $pinc = & $mod { $script:TcTreeItemParentIncrements }
     Check 'parent-increments-childcount' ($pinc['TreeItem/ChildCount'] -eq 1 -and $pinc.Count -eq 1) ($pinc | ConvertTo-Json -Compress)
 
