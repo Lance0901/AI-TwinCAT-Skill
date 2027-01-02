@@ -1522,14 +1522,14 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 ### TASK_CREATE_FAILED
 
-- **現象**:`Add-TcPlcTask` 在 `data.step` 失敗:`tirt-create`(TIRT 底下 CreateChild)、`cycle-time`(ConsumeXml 或它的讀回)、`plc-create`(`<Plc> Project` 底下 CreateChild 621)。`data.stepError` 是那一步的原始錯誤，`data.steps` 是每一步的結果。已建的物件已回滾(`data.rollback[]`;`data.rolledBack = false` 表示有東西沒刪掉，message 會寫 `ROLLBACK INCOMPLETE`;PLC task 刪不掉時 TIRT task 標 `SKIPPED_DEPENDENT`,沒有刪)。IDE_* / PLC_LOGGED_IN 保留原碼，不用這個碼。
-- **下一步**:`rolledBack = true`:排除 `stepError` 的原因後重跑 `Add-TcPlcTask`。`false`:**先刪 PLC task**(`data.rollback` 裡 removed = false、code 不是 `SKIPPED_DEPENDENT` 的 path),再刪 `SKIPPED_DEPENDENT` 的 TIRT task,都用 `Remove-TcTreeItem -Path <path> -ConfirmName <Name> -DryRun $false -AllowNoExport`,再重跑。
+- **現象**:`Add-TcPlcTask` 在 `data.step` 失敗:`tirt-create`(TIRT 底下 CreateChild)、`cycle-time`(ConsumeXml 或它的讀回)、`plc-create`(`<Plc> Project` 底下 CreateChild 621)。`data.stepError` 是那一步的原始錯誤，`data.steps` 是每一步的結果。已建的物件已回滾(`data.rollback[]`;`data.rolledBack = false` 表示有東西沒刪掉，message 會寫 `ROLLBACK INCOMPLETE`;PLC task 刪不掉時 TIRT task 標 `SKIPPED_DEPENDENT`,沒有刪)。IDE_* / PLC_LOGGED_IN 保留原碼，不用這個碼。這個碼只用在建立步驟:兩個 task 都建好之後才失敗的，回 `TASK_VERIFY_FAILED` 或存檔的錯誤碼，不會回這個碼。
+- **下一步**:`rolledBack = true`:排除 `stepError` 的原因後重跑 `Add-TcPlcTask`。`false` 而且 `data.rollback` 列出 `removed = false`(回滾沒刪乾淨):**先刪 PLC task**(`data.rollback` 裡 removed = false、code 不是 `SKIPPED_DEPENDENT` 的 path),再刪 `SKIPPED_DEPENDENT` 的 TIRT task,都用 `Remove-TcTreeItem -Path <path> -ConfirmName <Name> -DryRun $false -AllowNoExport`,再重跑。
 
 ### TASK_VERIFY_FAILED / TASK_VERIFY_FAILED_DISK
 
-- **save-verify 之後的回滾**(檔案讀得到、確定沒有這個 task 才會回滾;`TASK_VERIFY_FAILED_DISK` 是這種情況用的 hint key,錯誤碼仍是 `TASK_VERIFY_FAILED`):失敗前專案已存檔，磁碟上的 `.plcproj` 已列出 `<Name>.TcTTO`。回滾刪掉物件後模組再存一次檔，從磁碟讀回 `.plcproj` 確認已沒有 `<Name>.TcTTO`(`data.diskState`:plcproj、tcttoListed、saved、saveError)。存檔失敗或還列著 → `data.rolledBack = false`,hint 改成：先 `Get-TcProjectTree -PlcOnly` 確認 task 已不在，再 `Reset-TcSolution -SaveProjectChanges` 存回磁碟並確認 `.plcproj`。只有單元測試，未實測。`.tsproj` 用 `<Task File=...>` 把 task 存在獨立檔案時，模組從 `.tsproj` 資料夾和 `_Config` 底下找參照指的那個檔案讀回(位置規則未實測);找不到，或有多份同名檔、分不出是哪一份時，當成讀不回來:兩個 task 保留，不回滾，`error.message` 列出那些檔案。
-- **現象**:`Add-TcPlcTask` 每一步都返回了，但讀回不符(`data.mismatches`:`TaskDef/CycleTime`、`TaskDef/Priority`、`PLC task ItemType`、`PlcTaskDef/LinkedTask`,或物件找不到;`data.step = save-verify`:專案已存檔，但磁碟上的 `.tsproj` 沒有 `<Task><Name><Name></Name>`,field `.tsproj TIRT task`)。已建的物件已回滾，同 `TASK_CREATE_FAILED`。有 `data.unreadable` 時是讀不到、不是不符,物件保留,見「CREATED_NOT_READABLE」。
-- **下一步**:先看 `data.mismatches`(field / expected / actual);要看完整 XML 用 `Get-TcTreeItemXml -Path <data.tirtTaskPath>` / `<data.plcTaskPath>`。`rolledBack = false` 而且沒有 `data.unreadable` 時，照 `TASK_CREATE_FAILED` 的順序(先 PLC task 再 TIRT task)刪掉留下的 path,再重跑 `Add-TcPlcTask`。
+- **save-verify 之後的回滾**(檔案讀得到、確定沒有這個 task 才會回滾;`TASK_VERIFY_FAILED_DISK` 是這種情況用的 hint key,錯誤碼仍是 `TASK_VERIFY_FAILED`):失敗前專案已存檔，磁碟上的 `.plcproj` 已列出 `<Name>.TcTTO`。回滾刪掉物件後模組再存一次檔，從磁碟讀回 `.plcproj` 確認已沒有 `<Name>.TcTTO`(`data.diskState`:plcproj、tcttoListed、saved、saveError)。存檔失敗或還列著 → `data.rolledBack = false`,hint 改成：先 `Get-TcProjectTree -PlcOnly` 確認 task 已不在，再 `Reset-TcSolution -SaveProjectChanges` 存回磁碟並確認 `.plcproj`。只有單元測試，未實測。`.tsproj` 用 `<Task File=...>` 把 task 存在獨立檔案時，模組從 `.tsproj` 資料夾和 `_Config` 底下找參照指的那個檔案讀回(位置規則未實測);隱藏的檔案和資料夾也會找，檔名不分大小寫，參照開頭的 `./` 和中間的 `..` 會先整理掉。找不到、沒有權限、有多份同名檔分不出是哪一份，或檔案裡沒有 `<Task><Name>` 時，當成讀不回來:兩個 task 保留，不回滾，`error.message` 寫明原因。檔案裡只認 task 自己的 `<Name>`(`__FILENAME__` 等於檔名),不認底下變數的。
+- **現象**:`Add-TcPlcTask` 每一步都返回了，但讀回不符(`data.mismatches`:`TaskDef/CycleTime`、`TaskDef/Priority`、`PLC task ItemType`、`PlcTaskDef/LinkedTask`,或物件找不到;`data.step = save-verify`:專案已存檔，但磁碟上的 `.tsproj` 沒有 `<Task><Name><Name></Name>`,field `.tsproj TIRT task`)。已建的物件已回滾，同 `TASK_CREATE_FAILED`。有 `data.unreadable` 時是讀不到或驗證時丟例外、不是不符,物件保留,見「CREATED_NOT_READABLE」。
+- **下一步**:先看 `data.mismatches`(field / expected / actual);要看完整 XML 用 `Get-TcTreeItemXml -Path <data.tirtTaskPath>` / `<data.plcTaskPath>`。`rolledBack = false`、沒有 `data.unreadable`,而且 `data.rollback` 列出 `removed = false` 時，照 `TASK_CREATE_FAILED` 的順序(先 PLC task 再 TIRT task)刪掉留下的 path,再重跑 `Add-TcPlcTask`。
 
 ### PLCopen XML(task 3.3):做法與共同規則
 
@@ -2121,9 +2121,9 @@ Set-TcPlcState Stop / Exit-TcPlcOnline / Disconnect-TcAds
 
 ### CREATED_NOT_READABLE
 
-- **現象**:hint key,錯誤碼仍是 `NC_TASK_VERIFY_FAILED` / `NC_AXIS_VERIFY_FAILED` / `TASK_VERIFY_FAILED` / `TCCOM_VERIFY_FAILED`。物件已經建立,但讀回時 IDE 沒給值(`data.unreadable` 列出欄位,沒有 `data.mismatches`)。`data.rolledBack = false`:物件**保留**,沒有刪除。
+- **現象**:hint key,錯誤碼仍是 `NC_TASK_VERIFY_FAILED` / `NC_AXIS_VERIFY_FAILED` / `TASK_VERIFY_FAILED` / `TCCOM_VERIFY_FAILED`。物件已經建立,但讀回時 IDE 沒給值(`data.unreadable` 列出欄位,沒有 `data.mismatches`)。`Add-TcPlcTask` 在兩個 task 都建好之後丟例外也一樣處理,原因在 `error.message`;`IDE_*` / `PLC_LOGGED_IN` 保留原碼,但同樣有 `data.unreadable`、不刪物件。`data.rolledBack = false`:物件**保留**,沒有刪除。
 - **為什麼**:讀不到不代表建錯。以前把它當成「不符」,會刪掉剛建好、其實正確的物件(PR #366)。讀到的值真的不符時,仍然照原本的規則刪掉。
-- **下一步**:不要直接重跑(物件已經在了)。用 `Get-TcTreeItem` 讀 `data` 裡的路徑,ItemType / subType 正確就繼續。`Add-TcPlcTask` 的兩個 task 在 `data.step = verify` 時只在 XAE 記憶體裡,還沒存進專案檔,確認後要存檔(Build 或 Save All);`data.step = save-verify` 時專案已存檔,只是磁碟上的 `.tsproj`(或 task 自己的檔案)讀不回來(被鎖住、不是完整的 XML、找不到、有多份同名檔分不出是哪一份),`error.message` 有檔案與原因,排除後打開檔案確認有這個 task。確定不要才用 `Remove-TcTreeItem` 刪掉,先問使用者。
+- **下一步**:不要直接重跑(物件已經在了)。用 `Get-TcTreeItem` 讀 `data` 裡的路徑,ItemType / subType 正確就繼續。`Add-TcPlcTask` 的兩個 task 在 `data.step = verify` 時只在 XAE 記憶體裡,還沒存進專案檔(`data.step = save` 則是存檔時丟例外,不確定有沒有存到),確認後要存檔(Build 或 Save All);`data.step = save-verify` 時專案已存檔,只是磁碟上的 `.tsproj`(或 task 自己的檔案)讀不回來(被鎖住、沒有權限、不是完整的 XML、找不到、有多份同名檔分不出是哪一份),`error.message` 有檔案與原因,排除後打開檔案確認有這個 task。確定不要才用 `Remove-TcTreeItem` 刪掉,先問使用者。
 
 ### NC_AXIS_ALREADY_EXISTS
 

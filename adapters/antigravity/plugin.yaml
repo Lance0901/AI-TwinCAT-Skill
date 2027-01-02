@@ -640,7 +640,7 @@ actions:
         required: false
 
   - name: AddPlcTask
-    description: "Adds a PLC task: a real-time task TIRT^<Name> with CycleTimeUs / Priority plus the PLC task object '<Plc> Project^<Name>' linked to it. Dry-run by default; rolls back what it created when a step fails, keeps it when only the readback could not be done."
+    description: "Adds a PLC task: a real-time task TIRT^<Name> with CycleTimeUs / Priority plus the PLC task object '<Plc> Project^<Name>' linked to it. Dry-run by default; rolls back what it created when a step fails, keeps it when only the project save or the readback could not be done."
     parameters:
       Name:
         type: string
