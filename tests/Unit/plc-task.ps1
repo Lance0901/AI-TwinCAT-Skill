@@ -73,6 +73,9 @@ function Add-MockNode([string]$Path, [int]$ItemType = 0, [string]$Xml = '') {
             if (-not $global:T.Nodes.ContainsKey("TIRT^$cname")) { throw [System.Runtime.InteropServices.COMException]::new("No task '$cname' found in Realtime-Settings!", -2147467259) }
             $linked = if ($global:T.Mode -eq 'badlink' -or $global:T.Mode -eq 'badlink-nodelete') { 'TIRT^PlcTask' } else { "TIRT^$cname" }
             if ($global:T.Mode -eq 'rename-plc') { $cp = "$cp (1)" }
+            # XAE: after a download the PLC project's read-only state property CodeState changes with the new task
+            if ($global:T.Mode -in 'code-state', 'code-state-edit') { $this.Xml = $this.Xml.Replace('Code unchanged', 'Code download necessary') }
+            if ($global:T.Mode -eq 'code-state-edit') { $this.Xml = $this.Xml.Replace('<Name>LinkAlways</Name><Value>False<', '<Name>LinkAlways</Name><Value>True<') }
             $c = Add-MockNode $cp 621 (New-PlcTaskXml $cp $linked)
             if ($global:T.Mode -eq 'nolink') { $c.Xml = $c.Xml -replace '<LinkedTask>.*</LinkedTask>', '' }
             if ($global:T.Mode -eq 'notype') { $c.ItemType = $null }
@@ -252,6 +255,16 @@ try {
     Check 'AddPlcTask live: BUILD_REQUIRED code-changed recorded' ((Get-CodeChanged) -match 'Add-TcPlcTask FastTask' -and $r.data.buildRequired -match 'Add-TcPlcTask') "$(Get-CodeChanged)"
     Check 'P4 AddPlcTask live: project saved for <Name>.TcTTO, .tsproj read back' (@($global:T.Saves).Count -eq 1 -and $global:T.Saves[0] -eq "$P^FastTask|FastTask.TcTTO" -and $null -ne $r.data.projectSaved -and @($r.data.steps | Where-Object { $_.step -eq 'save' -and $_.success }).Count -eq 1) "$(J $r.data) $($global:T.Saves -join ';')"
     Check 'AddPlcTask live: steps recorded' (@($r.data.steps).Count -eq 5 -and @($r.data.steps | Where-Object { -not $_.success }).Count -eq 0) (J $r.data.steps)
+
+    # the PLC was downloaded before: the new task turns CodeState of the PLC project into 'Code download necessary'.
+    # VSProperties as in a real ProduceXml of a PLC project (category / readonly attributes); LinkAlways is an editable one.
+    $stateXml = "<TreeItem><ItemName>plc Project</ItemName><PathName>$P</PathName><VSProperties><VSProperty category=`"Project States`" readonly=`"true`"><Name>MultiuserActive</Name><Value>Not Active</Value></VSProperty><VSProperty category=`"Project States`" readonly=`"true`"><Name>CodeState</Name><Value>Code unchanged</Value></VSProperty><VSProperty category=`"Advanced`"><Name>LinkAlways</Name><Value>False</Value></VSProperty></VSProperties></TreeItem>"
+    Reset-Mock; Reset-BuildRequired; $global:T.Mode = 'code-state'; $global:T.Nodes[$P].Xml = $stateXml
+    $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 5000 -Priority 10 -DryRun $false
+    Check 'AddPlcTask live: CodeState of the PLC project changes -> success, verified, both tasks kept, nothing deleted' ($r.success -and $r.data.verified -and $global:T.Nodes[$P].Xml -match 'Code download necessary' -and $global:T.Nodes.ContainsKey('TIRT^FastTask') -and $global:T.Nodes.ContainsKey("$P^FastTask") -and @(Get-Writes | Where-Object { $_ -like 'DeleteChild*' }).Count -eq 0) (J $r)
+    Reset-Mock; Reset-BuildRequired; $global:T.Mode = 'code-state-edit'; $global:T.Nodes[$P].Xml = $stateXml
+    $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 5000 -Priority 10 -DryRun $false
+    Check 'AddPlcTask live: an editable property of the PLC project changes too -> still TASK_CREATE_FAILED, rolled back, only that change listed' ($r.error.code -eq 'TASK_CREATE_FAILED' -and $r.data.step -eq 'plc-create' -and $r.data.stepError.code -eq 'TREEITEM_VERIFY_FAILED' -and $r.data.stepError.message -match "'False' -> " -and $r.data.stepError.message -notmatch 'Code unchanged' -and $r.data.rolledBack -and -not $global:T.Nodes.ContainsKey("$P^FastTask")) (J $r)
 
     # P4: the save fails -> its error, objects kept in XAE memory (as Add-TcPou), task paths in data, recorded
     Reset-Mock; Reset-BuildRequired; $global:T.SaveMode = 'fail'
