@@ -354,6 +354,29 @@ function Compare-TcTreeItemFragment {
     }
 }
 
+function Remove-TcXmlProjectStates {
+    <#
+    .SYNOPSIS
+        Removes the read-only 'Project States' VSProperty elements from a parsed ProduceXml (in memory only).
+    .DESCRIPTION
+        The PLC project lists status there, not configuration: <VSProperty category="Project States"
+        readonly="true"> MultiuserActive and CodeState (ProduceXml backup of a PLC project, XAE 4026).
+        XAE itself sets CodeState from 'Code unchanged' to 'Code download necessary' when a child is
+        added after a download (registered tcauto 2027-01-02, TcXaeShell 64-bit, local UmRT target, AddPlcTask). Selected by category
+        and readonly, never by value; every other VSProperty (LinkAlways, ...) stays. A VSProperties
+        element left without children is removed too, so it does not turn into a leaf.
+    .PARAMETER Document
+        The XmlDocument to change.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Xml.XmlDocument]$Document)
+    foreach ($n in @($Document.SelectNodes('/TreeItem/VSProperties/VSProperty[@category="Project States" and @readonly="true"]'))) {
+        $box = $n.get_ParentNode()
+        $null = $box.RemoveChild($n)
+        if (-not $box.get_HasChildNodes()) { $null = $box.get_ParentNode().RemoveChild($box) }
+    }
+}
+
 function Compare-TcTreeItemXmlFull {
     <#
     .SYNOPSIS
@@ -384,6 +407,8 @@ function Compare-TcTreeItemXmlFull {
     .PARAMETER AllowedIncrements
         With -AdditionsOnly: index-free key -> the exact numeric increase allowed for it, e.g.
         @{ 'TreeItem/ChildCount' = 1 } (Test-TcTreeItemParentUnchanged).
+    .PARAMETER IgnoreProjectStates
+        Leave the read-only 'Project States' VSProperties out on both sides (Remove-TcXmlProjectStates).
     #>
     [CmdletBinding()]
     param(
@@ -391,13 +416,15 @@ function Compare-TcTreeItemXmlFull {
         [Parameter(Mandatory)][AllowEmptyString()][string]$AfterXml,
         [Parameter()][AllowEmptyCollection()][string[]]$ExcludePaths = @(),
         [switch]$AdditionsOnly,
-        [Parameter()][hashtable]$AllowedIncrements = @{}
+        [Parameter()][hashtable]$AllowedIncrements = @{},
+        [switch]$IgnoreProjectStates
     )
     if ([string]::IsNullOrWhiteSpace($BeforeXml) -or [string]::IsNullOrWhiteSpace($AfterXml)) { throw 'ProduceXml returned no XML' }
     $db = New-Object System.Xml.XmlDocument
     $db.LoadXml($BeforeXml)
     $da = New-Object System.Xml.XmlDocument
     $da.LoadXml($AfterXml)
+    if ($IgnoreProjectStates) { Remove-TcXmlProjectStates -Document $db; Remove-TcXmlProjectStates -Document $da }
     $skip = @{}
     foreach ($p in @($ExcludePaths)) { if (-not [string]::IsNullOrEmpty($p)) { $skip[$p] = $true } }
     $lb = @(Get-TcXmlLeafList -Root $db.DocumentElement -IncludeAttributes | Where-Object { -not $_.derived -and -not $_.secret -and -not $skip.ContainsKey($_.path) })
@@ -522,7 +549,8 @@ function Test-TcTreeItemParentUnchanged {
         (Compare-TcTreeItemXmlFull -AdditionsOnly: every non-derived leaf / attribute value before must
         still be there; extra values are allowed). TreeItem/ChildCount may grow by exactly 1: XAE counts
         the new child there (registered tcauto measured 2026-10-30, 4026 VS2022 XAE 3.1.4026.22, TIRT
-        and TIPC parents, CreateChild and ImportChild; phase1-2.8.md issue #1). Sets data.parentUnchanged; on a difference
+        and TIPC parents, CreateChild and ImportChild; phase1-2.8.md issue #1). The read-only 'Project States' VSProperties (CodeState) are
+        status and not compared (Remove-TcXmlProjectStates). Sets data.parentUnchanged; on a difference
         data.verified = false and data.unexpectedChanges. A read-back error is TREEITEM_VERIFY_FAILED too
         (codes of $script:TcTreeItemPassThroughCodes are rethrown).
     .PARAMETER Parent
@@ -548,7 +576,7 @@ function Test-TcTreeItemParentUnchanged {
     $why = $null
     try {
         $afterXml = Get-TcTreeItemXmlText -Item $Parent -Path $Path
-        $unexpected = @(Compare-TcTreeItemXmlFull -BeforeXml $BeforeXml -AfterXml $afterXml -AdditionsOnly -AllowedIncrements $script:TcTreeItemParentIncrements)
+        $unexpected = @(Compare-TcTreeItemXmlFull -BeforeXml $BeforeXml -AfterXml $afterXml -AdditionsOnly -AllowedIncrements $script:TcTreeItemParentIncrements -IgnoreProjectStates)
     }
     catch {
         if ($null -ne (Get-TcTreeItemPassThroughError -ErrorRecord $_)) { throw }
