@@ -29,7 +29,7 @@ function Add-TcPlcTask {
              - the file could not be read back (locked, access denied, no valid XML): both tasks are
                kept, no second save, data.rolledBack = false, data.unreadable
              A <Task File=...> entry is read back from that file (not measured); no such file, or several
-             files it can mean, counts as not read back.
+             files it can mean of which not every one has the task, counts as not read back.
              Add-TcTaskProgram / Remove-TcTaskProgram need no save: CreateChild / DeleteChild 650
              rewrite <task>.TcTTO on disk at once (measured 2026-10-31, phase2-probe.md 3.5).
         Each step uses the generic tree cmdlets with their backup, modal dialog check and readback.
@@ -125,6 +125,7 @@ function Add-TcPlcTask {
     $change = "Add-TcPlcTask $Name"
     $called = $false
     $verifying = $null   # all create steps done: the step that runs now (verify / save / save-verify)
+    $rollback = $null   # result of the rollback, once it ran
     $created = [System.Collections.Generic.List[string]]::new()
     $steps = [System.Collections.Generic.List[object]]::new()
     # Rollback: delete what this call created, PLC task first (-AllowNoExport: the object was created
@@ -331,6 +332,7 @@ function Add-TcPlcTask {
             return Register-TcCodeChange -Result (New-TcResult -Success $true -Data $data) -Change $change
         }
 
+        $verifying = $null   # from here on the tasks are being deleted: no later error may report them as kept
         $rollback = & $doRollback
         $rolledBack = (@($rollback | Where-Object { -not $_.removed }).Count -eq 0)
         # review S1: after save-verify the project file on disk already lists <Name>.TcTTO. Save again
@@ -339,8 +341,11 @@ function Add-TcPlcTask {
         $diskHint = $null
         if ($failure.Step -eq 'save-verify') {
             $ds = [ordered]@{ plcproj = $null; tcttoListed = $null; saved = $false; saveError = $null }
-            $s2 = Invoke-TcPlcObjectSave -ObjectPath $prjPath -What "rollback of PLC task '$Name'" -Done 'removed'
-            if ($null -ne $s2.Error) { $ds.saveError = [string]$s2.Error.error.message }
+            $s2 = $null
+            try { $s2 = Invoke-TcPlcObjectSave -ObjectPath $prjPath -What "rollback of PLC task '$Name'" -Done 'removed' }
+            catch { $ds.saveError = $_.Exception.Message }
+            if ($null -eq $s2) { $ds.saved = $false }
+            elseif ($null -ne $s2.Error) { $ds.saveError = [string]$s2.Error.error.message }
             else {
                 $ds.saved = $true
                 $ds.plcproj = [string]$s2.Saved.plcproj
@@ -393,7 +398,7 @@ function Add-TcPlcTask {
         }
         $res.data | Add-Member -NotePropertyName steps -NotePropertyValue $steps.ToArray() -Force
         if ($created.Count -gt 0) {
-            $rb = & $doRollback
+            $rb = if ($null -ne $rollback) { $rollback } else { & $doRollback }   # never a second time
             $res.data | Add-Member -NotePropertyName rollback -NotePropertyValue $rb -Force
             $res.data | Add-Member -NotePropertyName rolledBack -NotePropertyValue (@($rb | Where-Object { -not $_.removed }).Count -eq 0) -Force
             $res.error.message = "$($res.error.message); $(Format-TcPlcTaskRollback -Rollback $rb)"

@@ -176,6 +176,7 @@ $global:T.Sm = $sm
         if ($global:T.SaveMode -eq 'no-tsproj-savefail2' -and @($global:T.Saves).Count -ge 2) {
             return @{ Saved = $null; Error = (New-TcResult -Success $false -ErrorCode 'PROJECT_SAVE_FAILED' -ErrorMessage "$What not saved (mock, second save)" -Data ([PSCustomObject]@{ objectPath = $ObjectPath })) }
         }
+        if ($global:T.SaveMode -eq 'no-tsproj-savethrow2' -and @($global:T.Saves).Count -ge 2) { throw 'second save threw (mock)' }
         $names = if ($global:T.SaveMode -like 'no-tsproj*') { @('PlcTask') } else { @($global:T.Nodes['TIRT'].Kids | ForEach-Object { ($_ -split '\^')[-1] }) }
         $taskXml = foreach ($n in $names) {
             if ($global:T.SaveMode -like 'separate*' -and $n -ne 'PlcTask') { "<Task File=`"$n.xti`" />" } else { "<Task Id=`"1`"><Name>$n</Name></Task>" }
@@ -268,6 +269,9 @@ try {
     Reset-Mock; Reset-BuildRequired; $global:T.SaveMode = 'no-tsproj-savefail2'
     $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
     Check 'S1 the rollback save fails -> rolledBack false, diskState.saveError, disk hint' ((-not $r.success) -and $r.data.rolledBack -eq $false -and $r.data.diskState.saved -eq $false -and $r.data.diskState.saveError -match 'second save' -and $r.error.hint -eq $hd) "$(J $r.data.diskState)"
+    Reset-Mock; Reset-BuildRequired; $global:T.SaveMode = 'no-tsproj-savethrow2'
+    $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
+    Check 'S1 the rollback save throws -> reported as rolled back tasks with an unknown .plcproj, never as kept tasks' ((-not $r.success) -and $r.error.code -eq 'TASK_VERIFY_FAILED' -and $r.data.step -eq 'save-verify' -and $r.data.rolledBack -eq $false -and @($r.data.rollback | Where-Object { $_.removed }).Count -eq 2 -and -not $global:T.Nodes.ContainsKey('TIRT^FastTask') -and -not $global:T.Nodes.ContainsKey("$P^FastTask") -and $r.data.diskState.saved -eq $false -and $r.data.diskState.saveError -match 'second save threw' -and $null -eq $r.data.PSObject.Properties['unreadable'] -and $r.error.message -match 'rolled back: removed' -and $r.error.message -notmatch 'NOT deleted' -and $r.error.hint -eq $hd) "$(J $r)"
     # N2: <Task File=...>: read back from that file
     Reset-Mock; Reset-BuildRequired; $global:T.SaveMode = 'separate'
     $r = Add-TcPlcTask -Name FastTask -CycleTimeUs 1000 -DryRun $false
@@ -305,6 +309,12 @@ try {
         @{ N = 'file name on disk in another case than the reference'; Refs = @('FastTask.xti'); Files = @{ '_Config\RT\fasttask.xti' = 'FastTask' }; Want = '_Config\RT\FastTask.xti' }
         @{ N = 'name written as __FILENAME__ (as ExportChild does)'; Refs = @('FastTask.xti'); Files = @{ '_Config\RT\fasttask.xti' = '__FILENAME__' }; Want = '_Config\RT\FastTask.xti' }
         @{ N = 'another task with a variable of that name'; Refs = @('FastTask.xti'); Files = @{ '_Config\RT\FastTask.xti' = (& $nested '<Name>Other</Name>') }; Want = 'rollback' }
+        @{ N = 'task with an empty name'; Refs = @('FastTask.xti'); Files = @{ '_Config\RT\FastTask.xti' = '<TcSmItem><Task Id="6"><Name/></Task></TcSmItem>' }; Want = 'kept' }
+        @{ N = 'task with a blank name'; Refs = @('FastTask.xti'); Files = @{ '_Config\RT\FastTask.xti' = "<TcSmItem><Task Id=`"6`"><Name> `t </Name></Task></TcSmItem>" }; Want = 'kept' }
+        @{ N = 'reference with folder, wrong file next to the .tsproj, right one below _Config'; Refs = @('RT\FastTask.xti'); Files = @{ 'RT\FastTask.xti' = 'Other'; '_Config\RT\FastTask.xti' = 'FastTask' }; Want = 'kept' }
+        @{ N = 'reference with folder, right file next to the .tsproj, wrong one below _Config'; Refs = @('RT\FastTask.xti'); Files = @{ 'RT\FastTask.xti' = 'FastTask'; '_Config\RT\FastTask.xti' = 'Other' }; Want = 'kept' }
+        @{ N = 'reference with folder, one of two files is no valid XML'; Refs = @('RT\FastTask.xti'); Files = @{ 'RT\FastTask.xti' = 'FastTask'; '_Config\RT\FastTask.xti' = '<TcSmItem>' }; Want = 'kept' }
+        @{ N = 'reference with folder, both files have the task'; Refs = @('RT\FastTask.xti'); Files = @{ 'RT\FastTask.xti' = 'FastTask'; '_Config\RT\FastTask.xti' = 'FastTask' }; Want = '_Config\RT\FastTask.xti' }
         @{ N = 'task without a name of its own'; Refs = @('FastTask.xti'); Files = @{ '_Config\RT\FastTask.xti' = (& $nested '') }; Want = 'kept' }
         @{ N = 'reference with its folder below _Config'; Refs = @('RT\FastTask.xti'); Files = @{ '_Config\A\FastTask.xti' = 'Other'; '_Config\RT\FastTask.xti' = 'FastTask' }; Want = '_Config\RT\FastTask.xti' }
         @{ N = 'reference relative to the .tsproj'; Refs = @('_Config/RT/FastTask.xti'); Files = @{ '_Config\A\FastTask.xti' = 'Other'; '_Config\RT\FastTask.xti' = 'FastTask' }; Want = '_Config\RT\FastTask.xti' }
@@ -317,6 +327,7 @@ try {
         finally { if ($c.Deny) { . $mod { Remove-Item function:Get-ChildItem } }; $global:T.TaskFiles = $null; $global:T.TaskHidden = $null; $global:T.TaskNoAccess = $null
             if ($c.NoAccess) { Set-NoAccess (Join-Path $Root $c.NoAccess) $false; Remove-Item -LiteralPath (Join-Path $Root $c.NoAccess) -Recurse -Force }
             Remove-Item -LiteralPath (Join-Path $Root 'FastTask.xti') -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $Root 'RT') -Recurse -Force -ErrorAction SilentlyContinue
         }
         $deletes = @(Get-Writes | Where-Object { $_ -like 'DeleteChild*' }).Count
         $ok = switch ($c.Want) {
