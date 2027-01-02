@@ -1,7 +1,7 @@
 function Add-TcPlcTask {
     <#
     .SYNOPSIS
-        Adds a PLC task: a real-time task TIRT^<Name> with CycleTimeUs / Priority plus the PLC task object '<Plc> Project^<Name>' linked to it. Dry-run by default; rolls back what it created when a step fails.
+        Adds a PLC task: a real-time task TIRT^<Name> with CycleTimeUs / Priority plus the PLC task object '<Plc> Project^<Name>' linked to it. Dry-run by default; rolls back what it created when a step fails, keeps it when only the project save or the readback could not be done.
     .DESCRIPTION
         Two objects, created in this order (measured 2026-10-31 4026 VS2022 XAE 3.1.4026.18, self-built
         client, openspec/changes/complete-automation-interface/verification/phase2-probe.md 3.5):
@@ -22,10 +22,14 @@ function Add-TcPlcTask {
              verification/phase2-3.8.md P4). Invoke-TcPlcObjectSave (DTE Project.Save), then the project file
              (.plcproj) read back from disk must list <Compile Include="<Name>.TcTTO"> (else
              PROJECT_SAVE_FAILED / IDE_MODAL_DIALOG / PROJECT_SAVE_TIMEOUT, objects kept in XAE memory
-             as with Add-TcPou) and the .tsproj a <Task><Name><Name></Name> (else TASK_VERIFY_FAILED
-             step save-verify, rolled back, then saved again: the .plcproj read back must no longer
-             list <Name>.TcTTO, else data.rolledBack = false and data.diskState). A <Task File=...>
-             entry is read back from that file (not measured). data.projectSaved.
+             as with Add-TcPou) and the .tsproj a <Task><Name><Name></Name>. data.projectSaved. Else
+             TASK_VERIFY_FAILED step save-verify:
+             - the file was read and has no such task: rolled back, then saved again; the .plcproj read
+               back must no longer list <Name>.TcTTO, else data.rolledBack = false and data.diskState
+             - the file could not be read back (locked, access denied, no valid XML): both tasks are
+               kept, no second save, data.rolledBack = false, data.unreadable
+             A <Task File=...> entry is read back from that file (not measured); no such file, or several
+             files it can mean of which not every one has the task, counts as not read back.
              Add-TcTaskProgram / Remove-TcTaskProgram need no save: CreateChild / DeleteChild 650
              rewrite <task>.TcTTO on disk at once (measured 2026-10-31, phase2-probe.md 3.5).
         Each step uses the generic tree cmdlets with their backup, modal dialog check and readback.
@@ -34,13 +38,16 @@ function Add-TcPlcTask {
         VS2022 XAE 3.1.4026.18, self-built client, task 2.1);
         no TIRT task and no object below '<Plc> Project' with that name (case-insensitive), else
         TASK_ALREADY_EXISTS (data.existingIn; the hint differs when only TIRT has the name).
-        A failed step: what this call created is deleted again (Remove-TcTreeItem on the path the
+        An exception after the create steps (data.step verify / save / save-verify) keeps both tasks like a
+        readback without a value: data.unreadable, data.rolledBack = false, TASK_VERIFY_FAILED with the
+        reason in the message (IDE_* / PLC_LOGGED_IN keep their code). So does a failed save.
+        Any other failed step: what this call created is deleted again (Remove-TcTreeItem on the path the
         generic cmdlet reported as created (data.createdPath), PLC task first, -AllowNoExport because
         it is the object just created); when the PLC task cannot be deleted the TIRT task it is linked
         to is left alone (rollback code SKIPPED_DEPENDENT: delete the PLC task first). data.step,
         data.stepError, data.steps, data.rollback[] (path, removed, code, message), data.rolledBack;
         also on an exception. Code TASK_CREATE_FAILED
-        (step tirt-create / cycle-time / plc-create) or TASK_VERIFY_FAILED (step verify);
+        (step tirt-create / cycle-time / plc-create) or TASK_VERIFY_FAILED (step verify / save-verify);
         IDE_MODAL_DIALOG / IDE_BUSY / IDE_CRASHED / PLC_LOGGED_IN keep their code.
         DryRun (default true): nothing is created; data.plannedSteps, data.xml, data.cycleTime.
         BUILD_REQUIRED: recorded (code-changed) as soon as a CreateChild / ConsumeXml was called
@@ -117,7 +124,8 @@ function Add-TcPlcTask {
 
     $change = "Add-TcPlcTask $Name"
     $called = $false
-    $verifying = $false   # all create steps done
+    $verifying = $null   # all create steps done: the step that runs now (verify / save / save-verify)
+    $rollback = $null   # result of the rollback, once it ran
     $created = [System.Collections.Generic.List[string]]::new()
     $steps = [System.Collections.Generic.List[object]]::new()
     # Rollback: delete what this call created, PLC task first (-AllowNoExport: the object was created
@@ -234,7 +242,7 @@ function Add-TcPlcTask {
 
         # 4. readback
         if ($null -eq $failure) {
-            $verifying = $true
+            $verifying = 'verify'
             $mism = [System.Collections.Generic.List[object]]::new()
             $unread = [System.Collections.Generic.List[string]]::new()   # no value: not a mismatch, never a reason to delete the tasks
             $tItem = Find-TcTreeItemNoThrow -SysManager $sm -Path $tirtPath
@@ -284,6 +292,7 @@ function Add-TcPlcTask {
         # only live in XAE memory until the project is saved (measured 2026-10-31 4026 VS2022,
         # registered tcauto: ResetSolution dropped the tasks). Save, then read both files back.
         if ($null -eq $failure) {
+            $verifying = 'save'
             $save = Invoke-TcPlcObjectSave -ObjectPath $plcPath -ExpectFile "$Name.TcTTO" -What "PLC task '$Name'"
             & $record 'save' ([PSCustomObject]@{ success = ($null -eq $save.Error); error = $(if ($null -ne $save.Error) { $save.Error.error } else { $null }) })
             if ($null -ne $save.Error) {
@@ -294,6 +303,7 @@ function Add-TcPlcTask {
                 return Register-TcCodeChange -Result $res -Change "$change [created, project file not saved]"
             }
             $data | Add-Member -NotePropertyName projectSaved -NotePropertyValue $save.Saved
+            $verifying = 'save-verify'
             $ts = Test-TcTsProjHasTask -Path ([string]$save.Saved.tsproj) -Name $Name
             if ($ts.Separate -and $ts.Found) {
                 $old = if ($null -ne $data.PSObject.Properties['warnings']) { @($data.warnings) } else { @() }
@@ -322,6 +332,7 @@ function Add-TcPlcTask {
             return Register-TcCodeChange -Result (New-TcResult -Success $true -Data $data) -Change $change
         }
 
+        $verifying = $null   # from here on the tasks are being deleted: no later error may report them as kept
         $rollback = & $doRollback
         $rolledBack = (@($rollback | Where-Object { -not $_.removed }).Count -eq 0)
         # review S1: after save-verify the project file on disk already lists <Name>.TcTTO. Save again
@@ -330,8 +341,11 @@ function Add-TcPlcTask {
         $diskHint = $null
         if ($failure.Step -eq 'save-verify') {
             $ds = [ordered]@{ plcproj = $null; tcttoListed = $null; saved = $false; saveError = $null }
-            $s2 = Invoke-TcPlcObjectSave -ObjectPath $prjPath -What "rollback of PLC task '$Name'" -Done 'removed'
-            if ($null -ne $s2.Error) { $ds.saveError = [string]$s2.Error.error.message }
+            $s2 = $null
+            try { $s2 = Invoke-TcPlcObjectSave -ObjectPath $prjPath -What "rollback of PLC task '$Name'" -Done 'removed' }
+            catch { $ds.saveError = $_.Exception.Message }
+            if ($null -eq $s2) { $ds.saved = $false }
+            elseif ($null -ne $s2.Error) { $ds.saveError = [string]$s2.Error.error.message }
             else {
                 $ds.saved = $true
                 $ds.plcproj = [string]$s2.Saved.plcproj
@@ -365,14 +379,26 @@ function Add-TcPlcTask {
     }
     catch {
         $res = New-TcTreeItemErrorResult -ErrorRecord $_ -DefaultCode 'TASK_CREATE_FAILED' -Data $data -Operation 'Add-TcPlcTask'
-        $res.data | Add-Member -NotePropertyName steps -NotePropertyValue $steps.ToArray() -Force
-        if ($verifying) {
-            # every create step was done; only the readback / save failed (e.g. IDE_BUSY): nothing says the tasks are wrong
-            $res.data | Add-Member -NotePropertyName rolledBack -NotePropertyValue $false -Force
-            $res.error.message = "$($res.error.message); created and NOT deleted: $($created -join ', ')"
+        if ($null -ne $verifying) {
+            # every create step was done; only the readback / save failed: nothing says the tasks are wrong, so they are
+            # kept as after a readback without a value. IDE_* / PLC_LOGGED_IN keep their code and hint.
+            $field = @{ 'verify' = 'task readback'; 'save' = 'project save'; 'save-verify' = '.tsproj TIRT task' }[$verifying]
+            if ($script:TcTreeItemPassThroughCodes -notcontains [string]$res.error.code) {
+                $res = New-TcCreatedUnreadableResult -Code 'TASK_VERIFY_FAILED' -Data $data -Fields @($field) -What "'$($created -join "' and '")' (step ${verifying}: $($res.error.message))"
+            }
+            else {
+                $res.data | Add-Member -NotePropertyName unreadable -NotePropertyValue @($field) -Force
+                $res.data | Add-Member -NotePropertyName rolledBack -NotePropertyValue $false -Force
+                $res.data | Add-Member -NotePropertyName verified -NotePropertyValue $false -Force
+                $res.error.message = "$($res.error.message); created and NOT deleted: $($created -join ', ')"
+            }
+            $res.data | Add-Member -NotePropertyName step -NotePropertyValue $verifying -Force
+            $res.data | Add-Member -NotePropertyName steps -NotePropertyValue $steps.ToArray() -Force
+            return Register-TcCodeChange -Result $res -Change "$change [not verified]"
         }
-        elseif ($created.Count -gt 0) {
-            $rb = & $doRollback
+        $res.data | Add-Member -NotePropertyName steps -NotePropertyValue $steps.ToArray() -Force
+        if ($created.Count -gt 0) {
+            $rb = if ($null -ne $rollback) { $rollback } else { & $doRollback }   # never a second time
             $res.data | Add-Member -NotePropertyName rollback -NotePropertyValue $rb -Force
             $res.data | Add-Member -NotePropertyName rolledBack -NotePropertyValue (@($rb | Where-Object { -not $_.removed }).Count -eq 0) -Force
             $res.error.message = "$($res.error.message); $(Format-TcPlcTaskRollback -Rollback $rb)"

@@ -306,6 +306,58 @@ function Format-TcPlcTaskRollback {
     return $text
 }
 
+function Resolve-TcTaskFile {
+    <#
+    .SYNOPSIS
+        The files on disk that a <Task File="..."> entry of a .tsproj can mean: @{ Files; Error }. Files is empty with Error
+        when there is none or the search failed.
+    .DESCRIPTION
+        XAE writes only the file name for an item in its own file and puts the file in a folder of its kind below _Config
+        (<Axis File="AxisT46.xti"/> = _Config\NC\Axes\AxisT46.xti, measured 2026-11-01 4026 VS2022; not measured for tasks).
+        So a reference does not say which of several files is meant, and none is preferred: the caller gets them all.
+        The reference is normalized first ('./X.xti' is the name X.xti alone, 'RT/../RT/X.xti' is RT\X.xti).
+        The files are that path relative to the .tsproj and every file below _Config (Hidden ones too) whose path ends with the reference. A path that cannot be
+        checked (access denied) is an Error, never "no such file".
+    .PARAMETER TsProjPath
+        Path of the .tsproj.
+    .PARAMETER Reference
+        Value of the File attribute.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$TsProjPath, [Parameter(Mandatory)][string]$Reference)
+    $dir = Split-Path -Parent $TsProjPath
+    $ref = $Reference.Trim().Replace('/', '\')
+    $files = [System.Collections.Generic.List[string]]::new()
+    # [File]::Exists / Test-Path say "no" when access is denied too: only "not found" means there is none, the rest throws
+    $attributes = {
+        param([string]$Path)
+        try { [System.IO.File]::GetAttributes($Path) }
+        catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { $null }
+    }
+    try {
+        # one spelling for both searches: no '.\', no '..' (a reference that leaves the folder of the .tsproj keeps its own)
+        $base = [System.IO.Path]::GetFullPath($dir).TrimEnd('\') + '\'
+        $direct = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($base, $ref))
+        if ($direct.StartsWith($base, [System.StringComparison]::OrdinalIgnoreCase)) { $ref = $direct.Substring($base.Length) }
+        $a = & $attributes $direct
+        if ($null -ne $a -and -not ($a -band [System.IO.FileAttributes]::Directory)) {
+            $files.Add($direct)
+        }
+        $cfg = Join-Path $base '_Config'
+        $a = & $attributes $cfg
+        if ($null -ne $a -and ($a -band [System.IO.FileAttributes]::Directory)) {
+            # a folder that cannot be listed may hold another file of that name: an error, not a shorter list;
+            # -Force: a Hidden file or folder counts too, else a visible file of that name looks like the only one
+            foreach ($hit in @(Get-ChildItem -LiteralPath $cfg -Recurse -File -Force -Filter ([System.IO.Path]::GetFileName($ref)) -ErrorAction Stop)) {
+                if ($hit.FullName.EndsWith("\$ref", [System.StringComparison]::OrdinalIgnoreCase) -and $files -notcontains $hit.FullName) { $files.Add($hit.FullName) }
+            }
+        }
+    }
+    catch { return @{ Files = @(); Error = "the search for '$Reference' failed: $($_.Exception.Message)" } }
+    if ($files.Count -eq 0) { return @{ Files = @(); Error = "no such file was found ('$Reference', relative to '$dir' and below its _Config)" } }
+    @{ Files = $files.ToArray(); Error = $null }
+}
+
 function Test-TcTsProjHasTask {
     <#
     .SYNOPSIS
@@ -315,14 +367,17 @@ function Test-TcTsProjHasTask {
         (.tsproj) as <Task ...><Name>..</Name></Task> (measured 2026-10-31 4026 VS2022, registered
         tcauto: <Name>P38Task</Name> appeared only after a Project.Save).
         A <Task File="..."> entry whose file is named after the task is stored in its own file
-        (independent project file; NOT measured): that file is looked up relative to the folder of
-        the .tsproj, then by its file name below <tsproj folder>\_Config, read with Read-TcXmlFile and
-        must contain a <Name> of -Name (Separate = $true, File = the file read). Not found / not
-        readable -> Found = $false with Error.
-        Unreadable = $true: whether the task is there is unknown (a file is locked or no valid XML, or the .tsproj
-        names a file for the task that is not at the places looked at). Found = $false with Unreadable = $false:
+        (independent project file; NOT measured for tasks): Resolve-TcTaskFile finds the files the entry
+        can mean, each is read with Read-TcXmlFile and must contain a <Name> of -Name (Separate = $true,
+        File = the file(s) read). Not found / not readable -> Found = $false with Error. Several files of
+        which not every one has the task: Unreadable, which one XAE uses is not known.
+        The file name is compared without case, as Windows does. In that file only the <Name> of the <Task> itself
+        counts, not one of its variables; <Name>__FILENAME__</Name> is the name of the file (ExportChild writes an
+        .xti so, measured 2026-10-30 4026 VS2022, phase1-2.8.md). A file without such a <Name>, or with an empty one, is Unreadable.
+        Unreadable = $true: whether the task is there is unknown (a file is locked or no valid XML, or the file the
+        .tsproj names for the task is not found, or several files can be meant and not all have the task). Found = $false with Unreadable = $false:
         everything was read and the task is not there.
-        Read with Read-TcXmlFile (no DTD). Name comparison is case-sensitive (XAE keeps the name as given).
+        Read with Read-TcXmlFile (no DTD). The <Name> comparison is case-sensitive (XAE keeps the name as given).
     .PARAMETER Path
         Path of the .tsproj.
     .PARAMETER Name
@@ -330,38 +385,32 @@ function Test-TcTsProjHasTask {
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Name)
-    $hasName = {
-        param($node)
-        foreach ($n in @($node.SelectNodes(".//*[local-name()='Name']"))) {
-            if (([string]$n.get_InnerText()).Trim() -ceq $Name) { return $true }
-        }
-        $false
-    }
     try { $xml = Read-TcXmlFile -Path $Path }
     catch { return @{ Found = $false; Separate = $false; File = $null; Error = $_.Exception.Message; Unreadable = $true } }
-    $sepFile = $null
+    $sepFiles = [System.Collections.Generic.List[string]]::new()
     foreach ($t in @($xml.SelectNodes("//*[local-name()='Task']"))) {
         foreach ($c in @($t.ChildNodes)) {
             if ($c.get_LocalName() -eq 'Name' -and ([string]$c.get_InnerText()).Trim() -ceq $Name) { return @{ Found = $true; Separate = $false; File = $Path; Error = $null; Unreadable = $false } }
         }
         $f = [string]$t.GetAttribute('File')
-        if (-not [string]::IsNullOrWhiteSpace($f) -and [System.IO.Path]::GetFileNameWithoutExtension($f) -ceq $Name) { $sepFile = $f }
+        if (-not [string]::IsNullOrWhiteSpace($f) -and [System.IO.Path]::GetFileNameWithoutExtension($f) -ieq $Name -and $sepFiles -notcontains $f) { $sepFiles.Add($f) }
     }
-    if ($null -eq $sepFile) { return @{ Found = $false; Separate = $false; File = $null; Error = $null; Unreadable = $false } }
-    # <Task File=...>: read that file (location rule not measured)
-    $dir = Split-Path -Parent $Path
-    $candidates = [System.Collections.Generic.List[string]]::new()
-    $candidates.Add((Join-Path $dir $sepFile))
-    $cfg = Join-Path $dir '_Config'
-    if (Test-Path -LiteralPath $cfg -PathType Container) {
-        foreach ($hit in @(Get-ChildItem -LiteralPath $cfg -Recurse -File -Filter ([System.IO.Path]::GetFileName($sepFile)) -ErrorAction SilentlyContinue)) { $candidates.Add($hit.FullName) }
+    if ($sepFiles.Count -eq 0) { return @{ Found = $false; Separate = $false; File = $null; Error = $null; Unreadable = $false } }
+    # <Task File=...>: read the files it can mean
+    $unknown = { param($File, [string]$Why) @{ Found = $false; Separate = $true; File = $File; Error = $Why; Unreadable = $true } }
+    if ($sepFiles.Count -gt 1) { return & $unknown $null "task '$Name' is stored in its own file, but the .tsproj has several <Task File=...> entries of that name ($($sepFiles -join ', '))" }
+    $res = Resolve-TcTaskFile -TsProjPath $Path -Reference $sepFiles[0]
+    if (@($res.Files).Count -eq 0) { return & $unknown $null "task '$Name' is stored in its own file, but $($res.Error)" }
+    $without = [System.Collections.Generic.List[string]]::new()
+    foreach ($file in $res.Files) {
+        try { $doc = Read-TcXmlFile -Path $file }
+        catch { return & $unknown $file "'$file': $($_.Exception.Message)" }
+        $own = @($doc.SelectNodes("//*[local-name()='Task'][not(ancestor::*[local-name()='Task'])]/*[local-name()='Name']") | ForEach-Object { ([string]$_.get_InnerText()).Trim() } | Where-Object { $_ -ne '' })
+        if ($own.Count -eq 0) { return & $unknown $file "'$file' has no <Task><Name> with a value, so it does not say which task it holds" }
+        if (-not ($own -ccontains $Name -or ($own -ccontains '__FILENAME__' -and [System.IO.Path]::GetFileNameWithoutExtension($file) -ieq $Name))) { $without.Add($file) }
     }
-    foreach ($cand in $candidates) {
-        if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { continue }
-        try { $doc = Read-TcXmlFile -Path $cand }
-        catch { return @{ Found = $false; Separate = $true; File = $cand; Error = $_.Exception.Message; Unreadable = $true } }
-        if (& $hasName $doc) { return @{ Found = $true; Separate = $true; File = $cand; Error = $null; Unreadable = $false } }
-        return @{ Found = $false; Separate = $true; File = $cand; Error = "'$cand' has no <Name>$Name</Name>"; Unreadable = $false }
-    }
-    @{ Found = $false; Separate = $true; File = $null; Error = "the .tsproj names '$sepFile' for task '$Name', but no such file was found (tried $($candidates -join ', '))"; Unreadable = $true }
+    $all = $res.Files -join "', '"
+    if ($without.Count -eq 0) { return @{ Found = $true; Separate = $true; File = $all; Error = $null; Unreadable = $false } }
+    if (@($res.Files).Count -gt 1) { return & $unknown $null "'$($sepFiles[0])' can mean several files ('$all') and not all of them have <Task><Name>$Name</Name> (not in '$($without -join "', '")')" }
+    @{ Found = $false; Separate = $true; File = $all; Error = "'$all' has no <Task><Name>$Name</Name>"; Unreadable = $false }
 }
